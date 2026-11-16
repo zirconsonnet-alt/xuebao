@@ -92,7 +92,9 @@ class SoloTurtleSoupGame(TurtleSoupGame):
             return {'status': 'preparing', 'player_id': self.player_id}
         value = dict(status='running' if self.game_is_running else 'ended', player_id=self.player_id,
                      puzzle_id=self.puzzle.id, title=self.puzzle.title, surface=self.puzzle.surface,
-                     sources=self.puzzle.sources, records=self.records[-30:])
+                     sources=self.puzzle.sources, records=self.records[-30:],
+                     end_conditions=['已确认线索和本次提问合起来还原核心真相时自动结束',
+                                     '发起者要求结束', '连续10分钟没有有效游戏操作自动结束'])
         if self._revealed:
             value['published_bottom'] = self.puzzle.bottom
         return value

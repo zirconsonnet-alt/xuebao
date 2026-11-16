@@ -373,6 +373,31 @@ async def test_solved_closes_and_reveals(solo_module, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('text', ['低语声是风声吗？', '这还没恭喜吗'])
+async def test_cumulative_confirmed_clues_and_guess_check_reach_same_auto_finish(solo_module, monkeypatch, text):
+    game, sent = game_with_output(solo_module)
+    game.puzzle = puzzle(surface='墙角有低语却没人说话', bottom='外面的风通过墙缝形成低语声')
+    game.records = [{'user_id': 7, 'question': '墙角有问题吗？', 'answer': '是'},
+                    {'user_id': 8, 'question': '墙角是漏风吗？', 'answer': '是'}]
+    original_records = list(game.records)
+    async def classify(public, message):
+        assert public['end_conditions'] and message == text
+        return 'question'
+    async def request(instruction, payload):
+        assert payload['history'] == original_records
+        assert payload['question'] == text and payload['puzzle']['bottom'] == game.puzzle.bottom
+        return {'answer': '是', 'solved': True}
+    monkeypatch.setattr(ai_host, 'classify_message', classify)
+    monkeypatch.setattr(ai_host, 'request_json', request)
+    state = {}
+    incoming = event(text, user=8)
+    assert await game.route_message(incoming, state)
+    await game.handle_message(incoming, state)
+    assert not game.game_is_running and game.winner == 8
+    assert len(sent) == 1 and '猜中了' in sent[-1] and game.puzzle.bottom in sent[-1]
+
+
+@pytest.mark.asyncio
 async def test_failure_does_not_end_or_reveal(solo_module, monkeypatch):
     game, sent = game_with_output(solo_module)
 

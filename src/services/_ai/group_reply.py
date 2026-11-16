@@ -235,6 +235,7 @@ class GroupReplyMixin(GroupStateMixin):
                     '涉及本题提问、提示、重看汤面/线索、放弃或公布汤底时调用 play_turtle_soup，'
                     '由游戏模块校验权限并发送真实结果，绝不自行猜测或编造汤底。'
                     '其他聊天和画图等请求照常处理并调用实际工具，不假称没有工具。'
+                    '游戏具备 end_conditions 中列出的自动收尾能力，解释规则时以这些实际条件为准。'
                     '已结束时 published_bottom 才是已公布的真实答案，后续解释以此为准。\n'
                     + json.dumps(game, ensure_ascii=False)))
             if service_config.get('_reference_target_id'):
