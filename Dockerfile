@@ -43,6 +43,7 @@ RUN sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=dependencies /opt/venv /opt/venv
+ARG PLAYWRIGHT_CHROMIUM_DOWNLOAD_HOST
 RUN python -m playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 
