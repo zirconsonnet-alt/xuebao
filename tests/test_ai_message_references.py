@@ -322,8 +322,24 @@ def test_window_image_question_uses_tool_capable_route(monkeypatch):
     monkeypatch.setattr(conversation_runtime, '_is_command', lambda *a: False)
     monkeypatch.setattr(conversation_runtime, 'get_conversation_state', lambda *a: state)
     monkeypatch.setattr(conversation_runtime, 'DEBOUNCE_SECONDS', 0)
+    async def decision(*_args):
+        return {'respond': True}
+    monkeypatch.setattr(conversation_runtime, '_judge_and_reply', decision)
     asyncio.run(conversation_runtime.handle_group_message(service, event(2, '我刚刚发的图是什么')))
     assert len(captured) == 1 and captured[0]['tools_enable']
+
+
+@pytest.mark.parametrize('status', ['running', 'ended'])
+def test_authoritative_game_context_reaches_actual_group_reply_prompt(status):
+    assistant = Assistant(Bot())
+    game = {'status': status, 'title': '杯子', 'surface': '每天多一个杯子', 'records': []}
+    if status == 'ended':
+        game['published_bottom'] = '朋友有钥匙，半夜来喝水。'
+    asyncio.run(assistant.reply(event(70, '雪豹，刚刚的题是怎么回事'),
+                               {'_conversation_records': [], '_turtle_soup': game}))
+    instruction = next(item['content'] for item in assistant.msg_list if '海龟汤权威状态' in item['content'])
+    assert 'play_turtle_soup' in instruction and '未提供汤底不代表没有保存答案' in instruction
+    assert json.loads(instruction.split('\n', 1)[1]) == game
 
 
 def test_queued_request_keeps_its_image_source_after_later_messages_evict_it(monkeypatch):

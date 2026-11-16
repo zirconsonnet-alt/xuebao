@@ -1,18 +1,42 @@
 """一个群友即可开始的雪豹主持模式。"""
 
 import asyncio
+from dataclasses import asdict
+import json
+from pathlib import Path
 import random
 import re
+import tempfile
 import time
 
 import nonebot
 from nonebot import on_message
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message, MessageSegment
 from nonebot.internal.rule import Rule
+from nonebot.typing import T_State
 
 from . import ai_host
 from .game import TurtleSoupGame, TurtleSoupGameManager
-from .question_bank import load_puzzles
+from .question_bank import Puzzle, load_puzzles
+
+
+STATE_DIR = Path('data/turtle_soup/games')
+
+
+def public_game_state(group_id, self_id):
+    game = TurtleSoupGameManager().active_games.get(int(group_id))
+    if isinstance(game, SoloTurtleSoupGame) and game.self_id == str(self_id):
+        return game.public_state()
+    if game is not None:
+        return None
+    path = STATE_DIR / f'{int(self_id)}-{int(group_id)}.json'
+    try:
+        game = SoloTurtleSoupGame.restore(path)
+        if not game.game_is_running:
+            return game.public_state()
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
 
 
 class SoloTurtleSoupGame(TurtleSoupGame):
@@ -23,14 +47,59 @@ class SoloTurtleSoupGame(TurtleSoupGame):
         self.puzzle = None
         self.records = []
         self.hint_index = 0
-        self.last_player_activity = time.monotonic()
+        self.last_player_activity = time.time()
         self._lock = asyncio.Lock()
         self._ended = asyncio.Event()
         self._revealed = False
 
+    @property
+    def state_path(self):
+        return STATE_DIR / f'{int(self.self_id)}-{self.group_id}.json'
+
+    def save_state(self):
+        if self.puzzle is None:
+            return
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        value = dict(group_id=self.group_id, self_id=self.self_id, player_id=self.player_id,
+                     puzzle=asdict(self.puzzle), records=self.records, hint_index=self.hint_index,
+                     last_player_activity=self.last_player_activity, running=self.game_is_running,
+                     revealed=self._revealed, winner=self.winner)
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=STATE_DIR, delete=False) as output:
+            json.dump(value, output, ensure_ascii=False)
+            temporary = Path(output.name)
+        temporary.replace(self.state_path)
+
+    @classmethod
+    def restore(cls, path):
+        value = json.loads(path.read_text(encoding='utf-8'))
+        game = cls(int(value['group_id']), int(value['player_id']), str(value['self_id']))
+        fields = value['puzzle']
+        fields['hints'] = tuple(fields.get('hints', []))
+        fields['sources'] = tuple(fields.get('sources', []))
+        game.puzzle = Puzzle(**fields)
+        if not game.puzzle.surface or not game.puzzle.bottom:
+            raise ValueError('游戏快照缺少题目')
+        game.records = value['records']
+        game.hint_index = int(value['hint_index'])
+        game.last_player_activity = float(value['last_player_activity'])
+        game.game_is_running = bool(value['running'])
+        game._revealed = bool(value['revealed'])
+        game.winner = value.get('winner')
+        return game
+
+    def public_state(self):
+        if self.puzzle is None:
+            return {'status': 'preparing', 'player_id': self.player_id}
+        value = dict(status='running' if self.game_is_running else 'ended', player_id=self.player_id,
+                     puzzle_id=self.puzzle.id, title=self.puzzle.title, surface=self.puzzle.surface,
+                     sources=self.puzzle.sources, records=self.records[-30:])
+        if self._revealed:
+            value['published_bottom'] = self.puzzle.bottom
+        return value
+
     @staticmethod
     def intent(text: str) -> str:
-        text = text.strip().lstrip("/").strip()
+        text = text.strip().lstrip("/*／").strip()
         plain = text.rstrip("。！!？?～~ ")
         if re.fullmatch(r"(?:结束(?:游戏)?|不玩了|不想玩了|停止(?:游戏)?|退出(?:游戏)?)(?:吧|了)?", plain):
             return "end"
@@ -38,39 +107,74 @@ class SoloTurtleSoupGame(TurtleSoupGame):
             return "hint"
         if plain in {"汤面", "线索"}:
             return plain
-        if text.endswith(("?", "？")):
+        if re.search(r'[\w\u3400-\u9fff]', text) and text.endswith(("?", "？")):
             return "question"
         return ""
 
     def accepts(self, event) -> bool:
+        return self.in_scope(event) and bool(self.intent(event.get_plaintext()))
+
+    def in_scope(self, event) -> bool:
         return (isinstance(event, GroupMessageEvent)
                 and event.group_id == self.group_id and str(event.self_id) == self.self_id
-                and event.user_id != self.host_id and self.game_is_running
-                and bool(self.intent(event.get_plaintext())))
+                and event.user_id != self.host_id and self.game_is_running)
+
+    async def resolve_action(self, event):
+        text = event.get_plaintext().strip()
+        action = self.intent(text)
+        if text.startswith(('/', '*', '／')):
+            return action if action in {'end', 'hint', '汤面', '线索'} else ''
+        if not re.search(r'[\w\u3400-\u9fff]', text):
+            return ''
+        if action in {'end', 'hint', '汤面', '线索'}:
+            return action
+        # 其他已注册指令也优先交给原有处理器。
+        from src.services._ai.conversation_runtime import _is_command
+        if _is_command(None, text):
+            return ''
+        return await ai_host.classify_message(self.public_state(), text)
+
+    async def route_message(self, event: GroupMessageEvent, state: T_State):
+        if not self.in_scope(event):
+            return False
+        try:
+            action = await self.resolve_action(event)
+        except Exception:
+            # 本局仍在，不允许问答故障退回普通聊天后编造汤底。
+            if self.intent(event.get_plaintext()) == 'question' or re.search(r'汤底|公布.*答案', event.get_plaintext()):
+                action = 'unavailable'
+            else:
+                return False
+        state['_turtle_soup_action'] = action
+        return bool(action)
 
     async def start_game(self):
         matcher = None
         try:
-            puzzles = await asyncio.to_thread(load_puzzles)
-            if not puzzles:
-                raise ValueError("没有可用题目")
-            self.puzzle = await ai_host.prepare_chinese(random.choice(puzzles))
+            restored = self.puzzle is not None
+            if not restored:
+                puzzles = await asyncio.to_thread(load_puzzles)
+                if not puzzles:
+                    raise ValueError("没有可用题目")
+                self.puzzle = await ai_host.prepare_chinese(random.choice(puzzles))
             # 在公开汤面前确认主持模型已配置。
             from src.support.ai import get_llm_models_to_try, has_llm_upstream_for_model
             if not any(has_llm_upstream_for_model(model) for model in get_llm_models_to_try()):
                 raise ValueError("未配置主持模型")
-            matcher = on_message(rule=Rule(self.accepts), priority=0, block=True)
+            matcher = on_message(rule=Rule(self.route_message), priority=0, block=True)
             matcher.append_handler(self.handle_message)
-            await self.send(MessageSegment.text(
-                f"🐢 {self.puzzle.title}\n{self.puzzle.surface}\n\n"
-                "雪豹主持，大家都可提问，句尾加问号。\n"
-                "提示：/提示；记录：/线索；题面：/汤面。\n"
-                "发起者说“结束吧”可结束并公布汤底。"
-            ))
-            self.last_player_activity = time.monotonic()
+            if not restored:
+                self.last_player_activity = time.time()
+                self.save_state()
+                await self.send(MessageSegment.text(
+                    f"🐢 {self.puzzle.title}\n{self.puzzle.surface}\n\n"
+                    "雪豹主持，大家都可直接提问，不必加问号。\n"
+                    "提示：/提示；记录：/线索；题面：/汤面。\n"
+                    "发起者说“结束吧”或“公布汤底”可结束并公布答案。"
+                ))
             warned = False
             while self.game_is_running:
-                inactive = time.monotonic() - self.last_player_activity
+                inactive = time.time() - self.last_player_activity
                 if inactive >= 600:
                     await self.finish_game("10分钟无人参与，游戏结束。")
                     break
@@ -85,6 +189,8 @@ class SoloTurtleSoupGame(TurtleSoupGame):
                     pass
             await self._ended.wait()
         except Exception:
+            self.game_is_running = False
+            self.save_state()
             # 不把含汤底的上游响应或异常文本发到群中。
             await self.send("海龟汤启动失败，请检查题库和 DeepSeek 配置后重试。")
         finally:
@@ -100,24 +206,33 @@ class SoloTurtleSoupGame(TurtleSoupGame):
             return
         self.game_is_running = False
         self._revealed = True
+        self.save_state()
         try:
             await self.send(MessageSegment.text(f"{reason}\n\n汤底：\n{self.puzzle.bottom}"))
         finally:
             self._ended.set()
 
-    async def handle_message(self, event: GroupMessageEvent):
-        if not self.accepts(event):
+    async def handle_message(self, event: GroupMessageEvent, state: T_State = None):
+        if not self.in_scope(event):
             return
-        text = event.get_plaintext().strip()
-        action = self.intent(text)
+        action = (state or {}).get('_turtle_soup_action') or await self.resolve_action(event)
+        await self.perform_action(event, action)
+
+    async def perform_action(self, event, action):
+        if not self.in_scope(event) or not action:
+            return
+        if action == 'unavailable':
+            await self.send('暂时无法判断本局操作，请稍后重试；也可用 /提示 或 /结束。')
+            return
         if action == "end":
             if event.user_id != self.player_id:
                 await self.send("只有本局发起者可以主动结束。")
                 return
-            self.last_player_activity = time.monotonic()
+            self.last_player_activity = time.time()
             await self.finish_game("游戏结束。")
             return
-        self.last_player_activity = time.monotonic()
+        self.last_player_activity = time.time()
+        self.save_state()
         async with self._lock:
             if not self.game_is_running:
                 return
@@ -141,6 +256,7 @@ class SoloTurtleSoupGame(TurtleSoupGame):
         if not self.game_is_running:
             return
         self.records.append({"user_id": event.user_id, "question": question, "answer": result["answer"]})
+        self.save_state()
         if result["solved"]:
             self.winner = event.user_id
             await self.finish_game("猜中了，游戏结束！")
@@ -159,6 +275,7 @@ class SoloTurtleSoupGame(TurtleSoupGame):
             return
         self.hint_index += 1
         self.records.append({"hint": hint})
+        self.save_state()
         await self.send(MessageSegment.text(f"提示：{hint}"))
 
     async def soup_handler(self):

@@ -117,3 +117,20 @@ async def generate_hint(puzzle: Puzzle, records: list[dict]) -> str:
     if not isinstance(hint, str) or not hint.strip() or needs_translation(hint) or puzzle.bottom in hint:
         raise ValueError("主持提示格式无效")
     return hint.strip()
+
+
+async def classify_message(public_state: dict, text: str) -> str:
+    result = await request_json(
+        '判断群消息是否在操作正在进行的海龟汤，只分类，不回答、不执行操作。'
+        '返回 {"action":"question|hint|end|汤面|线索|chat"} 中一个值。'
+        'question：针对本题事实提问或尝试还原真相，不要求问号；'
+        'hint：求本题提示；end：要求结束、放弃或公布本题汤底/答案；'
+        '汤面：重看题目；线索：查看已有问答。'
+        '闲聊、感想、单独的问号、谈论别的故事、问机器人能力、画图、点歌等其他操作均为 chat。'
+        '不得把“不要结束/不要公布答案”当作 end。不能仅凭出现题目中的某个词就判定为游戏操作。',
+        {'game': public_state, 'message': text},
+    )
+    action = result.get('action')
+    if action not in {'question', 'hint', 'end', '汤面', '线索', 'chat'}:
+        raise ValueError('游戏意图格式无效')
+    return '' if action == 'chat' else action

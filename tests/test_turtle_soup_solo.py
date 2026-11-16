@@ -27,6 +27,21 @@ def solo_module():
     return solo
 
 
+@pytest.fixture(autouse=True)
+def isolate_game_storage(tmp_path, monkeypatch):
+    try:
+        nonebot.get_driver()
+    except ValueError:
+        nonebot.init()
+    from src.vendors.nonebot_plugin_sp import solo
+    monkeypatch.setattr(solo, 'STATE_DIR', tmp_path / 'games', raising=False)
+    async def classify(_game, text):
+        if '公布汤底' in text:
+            return 'end'
+        return solo.SoloTurtleSoupGame.intent(text)
+    monkeypatch.setattr(ai_host, 'classify_message', classify)
+
+
 def puzzle(**overrides):
     fields = dict(id=fingerprint("完整汤面", "完整汤底"), title="测试题", surface="完整汤面",
                   bottom="完整汤底", hints=("先想想时间",))
@@ -203,6 +218,95 @@ async def test_others_can_hint_but_only_owner_can_end(solo_module):
     assert len(sent) == count
 
 
+@pytest.mark.asyncio
+async def test_natural_reveal_request_uses_saved_bottom_and_owner_permission(solo_module):
+    game, sent = game_with_output(solo_module)
+    text = '雪豹，我猜不出来，你公布汤底'
+    await game.handle_message(event(text, user=8))
+    assert game.game_is_running and '只有本局发起者' in sent[-1]
+    await game.handle_message(event(text))
+    assert not game.game_is_running and game.puzzle.bottom in sent[-1]
+
+
+def test_restart_snapshot_keeps_puzzle_records_and_wall_clock_deadline(solo_module):
+    game, _ = game_with_output(solo_module)
+    game.records = [{'question': '是朋友吗', 'answer': '是'}, {'hint': '看钥匙'}]
+    game.hint_index = 1
+    game.save_state()
+    restored = solo_module.SoloTurtleSoupGame.restore(game.state_path)
+    assert restored.puzzle == game.puzzle and restored.records == game.records
+    assert restored.hint_index == 1
+    assert restored.last_player_activity == game.last_player_activity
+    assert restored.public_state()['status'] == 'running'
+    assert game.puzzle.bottom not in json.dumps(restored.public_state(), ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_bot_reconnect_recovers_once_and_isolates_other_bots(solo_module, monkeypatch):
+    from src.services.registry import service_manager
+    game, _ = game_with_output(solo_module)
+    game.save_state()
+    other = solo_module.SoloTurtleSoupGame(456, 8, '100')
+    other.puzzle = puzzle()
+    other.save_state()
+    manager = solo_module.TurtleSoupGameManager()
+    monkeypatch.setattr(manager, 'active_games', {})
+    calls, release = [], asyncio.Event()
+    async def start(restored):
+        calls.append(restored)
+        await release.wait()
+    async def service(*args, **kwargs):
+        return SimpleNamespace(enabled=True)
+    monkeypatch.setattr(solo_module.SoloTurtleSoupGame, 'start_game', start)
+    monkeypatch.setattr(service_manager, 'get_service', service)
+    await manager.restore_solo_games(SimpleNamespace(self_id='99'))
+    await asyncio.sleep(0)
+    await manager.restore_solo_games(SimpleNamespace(self_id='99'))
+    assert list(manager.active_games) == [123] and len(calls) == 1
+    assert calls[0].puzzle == game.puzzle
+    release.set()
+    await calls[0].task
+
+
+@pytest.mark.asyncio
+async def test_expired_restored_game_reveals_without_redraw_or_new_deadline(solo_module, monkeypatch):
+    from src.support import ai
+    game, sent = game_with_output(solo_module)
+    game.last_player_activity = 100
+    monkeypatch.setattr(solo_module.time, 'time', lambda: 701)
+    monkeypatch.setattr(ai, 'get_llm_models_to_try', lambda: ['deepseek-flash'])
+    monkeypatch.setattr(ai, 'has_llm_upstream_for_model', lambda _: True)
+    async def redraw(*_args):
+        pytest.fail('恢复游戏不得重新抽题或翻译')
+    monkeypatch.setattr(ai_host, 'prepare_chinese', redraw)
+    await game.start_game()
+    assert len(sent) == 1 and '10分钟' in sent[0] and game.puzzle.bottom in sent[0]
+    assert game.last_player_activity == 100
+    assert solo_module.public_game_state(123, '99')['published_bottom'] == game.puzzle.bottom
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancellation_preserves_running_snapshot(solo_module, monkeypatch):
+    from src.support import ai
+    game, _ = game_with_output(solo_module)
+    game.save_state()
+    monkeypatch.setattr(ai, 'get_llm_models_to_try', lambda: ['deepseek-flash'])
+    monkeypatch.setattr(ai, 'has_llm_upstream_for_model', lambda _: True)
+    started = asyncio.Event()
+    class Matcher:
+        def append_handler(self, _handler): started.set()
+        def destroy(self): pass
+    monkeypatch.setattr(solo_module, 'on_message', lambda **kwargs: Matcher())
+    task = asyncio.create_task(game.start_game())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    restored = solo_module.SoloTurtleSoupGame.restore(game.state_path)
+    assert restored.game_is_running and not restored._revealed
+    assert restored.last_player_activity == game.last_player_activity
+
+
 def test_group_bot_and_private_message_isolation(solo_module):
     game, _ = game_with_output(solo_module)
     assert game.accepts(event("提问？？", user=8))
@@ -211,6 +315,17 @@ def test_group_bot_and_private_message_isolation(solo_module):
     assert not game.accepts(event("提问？？", user=99))
     assert not game.accepts(SimpleNamespace(group_id=123))
     assert not game.accepts(event("这是普通群聊"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text', ['*提示', '/提示', '／提示'])
+async def test_game_prefix_commands_bypass_semantic_model(solo_module, monkeypatch, text):
+    game, sent = game_with_output(solo_module)
+    async def forbidden(*_args):
+        pytest.fail('显式游戏指令不应请求意图模型')
+    monkeypatch.setattr(ai_host, 'classify_message', forbidden)
+    await game.handle_message(event(text, user=8))
+    assert sent == ['提示：先想想时间']
 
 
 @pytest.mark.asyncio
@@ -277,7 +392,8 @@ async def test_idle_warning_does_not_extend_ten_minute_deadline(solo_module, mon
     manager = solo_module.TurtleSoupGameManager()
     monkeypatch.setattr(manager, "active_games", {123: game})
     clock = [0]
-    monkeypatch.setattr(solo_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(solo_module.time, "time", lambda: clock[0])
+    game.last_player_activity = clock[0]
     monkeypatch.setattr(solo_module, "load_puzzles", lambda: [puzzle()])
     monkeypatch.setattr(ai, "get_llm_models_to_try", lambda: ["deepseek-flash"])
     monkeypatch.setattr(ai, "has_llm_upstream_for_model", lambda _model: True)
@@ -338,10 +454,12 @@ async def test_start_failure_releases_group_reservation(solo_module, monkeypatch
     manager = solo_module.TurtleSoupGameManager()
     monkeypatch.setattr(manager, "active_games", {123: game})
     monkeypatch.setattr(solo_module, "load_puzzles", lambda: [])
+    original_bottom = game.puzzle.bottom
+    game.puzzle = None
     await game.start_game()
     assert not manager.is_game_active(123)
     assert not game.game_is_running
-    assert game.puzzle.bottom not in "".join(sent)
+    assert original_bottom not in "".join(sent)
 
 
 @pytest.mark.asyncio
@@ -395,12 +513,23 @@ async def test_natural_language_tool_can_start_without_command_matcher(solo_modu
     bridge._scan_service_class(TurtleSoupService, Services.TurtleSoup)
     names = [item['function']['name'] for item in tool_registry.get_openai_tools_schema()]
     assert "start_turtle_soup" in names
+    assert "play_turtle_soup" in names
     result = await tool_registry.execute_tool("start_turtle_soup", {}, {
         "group_id": 123, "user_id": 7, "self_id": 99, "message": "我要玩海龟汤",
     })
     assert result['success'], result
     assert result['pending'] and result['terminal']
     assert calls == [(123, 7, 99)]
+    game, sent = game_with_output(solo_module)
+    monkeypatch.setattr(manager, 'active_games', {123: game})
+    result = await tool_registry.execute_tool('play_turtle_soup', {'action': 'end'}, {
+        'group_id': 123, 'user_id': 8, 'self_id': 99, 'message': '公布汤底',
+    })
+    assert game.game_is_running and '只有本局发起者' in sent[-1]
+    result = await tool_registry.execute_tool('play_turtle_soup', {'action': 'end'}, {
+        'group_id': 123, 'user_id': 7, 'self_id': 99, 'message': '公布汤底',
+    })
+    assert result['terminal'] and game.puzzle.bottom in sent[-1]
 
 
 @pytest.mark.parametrize("text", ["不玩海龟汤", "我不想玩海龟汤", "海龟汤是什么", "他要玩海龟汤", "如果我说我要玩海龟汤呢"])

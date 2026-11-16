@@ -70,6 +70,27 @@ class TurtleSoupService(BaseService):
     async def solo_turtle_soup(self, event: GroupMessageEvent, matcher: Matcher = None):
         return await _TurtleSoupCommandHandler(matcher, event, "").start_solo_game()
 
+    @service_action(cmd="海龟汤操作", visible=False, tool_callable=True, tool_name="play_turtle_soup",
+                    desc="操作本群正在进行的海龟汤。action 为 question（提问或还原真相）、hint（提示）、end（结束并公布保存的真实汤底，仅发起者）、surface（汤面）、records（线索）。不得自行编造本题答案。")
+    @check_enabled
+    async def play_turtle_soup(self, event: GroupMessageEvent, action: str):
+        # ServiceBridge 的工具事件是轻量对象，转成与原生消息相同的游戏入口。
+        if not isinstance(event, GroupMessageEvent):
+            text = event.get_message().extract_plain_text()
+            event = GroupMessageEvent(time=0, self_id=int(event.self_id), post_type='message',
+                message_type='group', sub_type='normal', user_id=int(event.user_id),
+                group_id=int(event.group_id), message_id=int(event.message_id), message=Message(text),
+                raw_message=text, font=0, sender={'user_id': int(event.user_id)})
+        actions = {'question': 'question', 'hint': 'hint', 'end': 'end', 'surface': '汤面', 'records': '线索'}
+        game = TurtleSoupGameManager().active_games.get(event.group_id)
+        from src.vendors.nonebot_plugin_sp.solo import SoloTurtleSoupGame
+        if not isinstance(game, SoloTurtleSoupGame) or not game.in_scope(event):
+            return {'success': False, 'message': '本群没有正在进行的雪豹主持海龟汤。'}
+        if action not in actions:
+            return {'success': False, 'message': '不支持的游戏操作。'}
+        await game.perform_action(event, actions[action])
+        return {'success': True, 'message': '本局操作结果已直接发送。', 'terminal': True}
+
     @service_action(cmd="海龟汤", need_arg=True, desc="打开海龟汤菜单")
     @check_enabled
     async def turtle_soup_menu(self, event: GroupMessageEvent, matcher: Matcher, arg: Message):
@@ -81,4 +102,15 @@ class TurtleSoupService(BaseService):
         await handler.execute()
 
 
-__all__ = ["TurtleSoupService"]
+_recovery_registered = False
+
+
+def activate_owned_vendor():
+    global _recovery_registered
+    if _recovery_registered:
+        return
+    nonebot.get_driver().on_bot_connect(TurtleSoupGameManager().restore_solo_games)
+    _recovery_registered = True
+
+
+__all__ = ["TurtleSoupService", "activate_owned_vendor"]

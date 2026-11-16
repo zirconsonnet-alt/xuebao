@@ -387,3 +387,20 @@ class TurtleSoupGameManager:
 
     def is_game_active(self, group_id: int) -> bool:
         return group_id in self.active_games
+
+    async def restore_solo_games(self, bot):
+        from .solo import SoloTurtleSoupGame, STATE_DIR
+        for path in STATE_DIR.glob(f'{int(bot.self_id)}-*.json'):
+            try:
+                game = SoloTurtleSoupGame.restore(path)
+                if game.self_id != str(bot.self_id) or not game.game_is_running or game._revealed or game.group_id in self.active_games:
+                    continue
+                from src.services.registry import service_manager
+                from src.support.core import Services
+                service = await service_manager.get_service(game.group_id, Services.TurtleSoup, self_id=bot.self_id)
+                if not service.enabled or game.group_id in self.active_games:
+                    continue
+                self.active_games[game.group_id] = game
+                game.task = asyncio.create_task(game.start_game())
+            except Exception:
+                nonebot.logger.warning('海龟汤快照恢复失败，请检查本地游戏状态文件。')
