@@ -13,6 +13,7 @@ services:
       - ${XUEBAO_DATA_DIR:-./data}:/app/data
       - ${XUEBAO_CACHE_DIR:-./cache}:/app/cache
       - ${XUEBAO_CONFIG_DIR:-./config}:/app/config
+      - ${XUEBAO_DATA_DIR:-./data}/meme-generator-resources:/root/.meme_generator
     restart: unless-stopped
 
   ops-panel:
