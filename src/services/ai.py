@@ -8,6 +8,7 @@ from src.support.group import run_flow
 
 from src.services.base import BaseService, config_property, service_action
 from ._ai import runtime
+from ._ai.config_runtime import use_text_reply_defaults
 from ._ai.ai_service_actions import AIServiceActionMixin
 from ._ai.ai_service_handlers import AIServiceHandlerMixin
 from ._ai.assistant import (
@@ -50,7 +51,7 @@ class AIService(AIServiceHandlerMixin, AIServiceActionMixin, BaseService):
     default_config = {
         "enabled": False,
         'participation_mode': 'natural',
-        "voice_enable": True,
+        "voice_enable": False,
         "music_enable": True,
         "tools_enable": True,
         "rate_limit_enable": True,
@@ -78,6 +79,11 @@ class AIService(AIServiceHandlerMixin, AIServiceActionMixin, BaseService):
     group_mode = config_property("group_mode")
 
     _ai_manager = None
+
+    def _load_config(self):
+        self._config = use_text_reply_defaults(super()._load_config())
+        self._save_config()
+        return self._config
 
     def __init__(self, group):
         super().__init__(group)

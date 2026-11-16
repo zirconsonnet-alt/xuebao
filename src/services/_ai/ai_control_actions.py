@@ -157,24 +157,7 @@ class AIControlActionMixin:
             if not msg:
                 return
 
-        if not ai_assistant.speech_generator:
-            await ai_assistant.send_text("当前角色不支持语音")
-            return
-
-        speech_text = process_text(msg, for_speech=True)
-        if not speech_text:
-            await ai_assistant.send_text("没有可朗读的内容。")
-            return
-
-        path = await ai_assistant.speech_generator.gen_speech(
-            text=speech_text,
-            voice_id=ai_assistant.character.voice_id,
-            music_enable=self.music_enable,
-        )
-        if path:
-            await ai_assistant.send_audio(path)
-            return
-        await ai_assistant.send_text("语音生成失败")
+        await ai_assistant.send(msg, {'voice_enable': True, 'music_enable': self.music_enable})
 
 
 __all__ = ["AIControlActionMixin"]

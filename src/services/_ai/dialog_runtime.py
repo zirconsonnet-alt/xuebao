@@ -1,11 +1,9 @@
 """AI 助手对话与菜单运行时。"""
 
-import json
 import random
 from pathlib import Path
 from typing import Any, Dict, List
 
-import aiohttp
 import nonebot
 from nonebot.adapters.onebot.v11 import ActionFailed, Message, MessageSegment
 from nonebot_plugin_alconna import UniMessage
@@ -186,30 +184,16 @@ class AIAssistantDialogRuntimeMixin:
         *,
         record_history: bool = True,
     ):
-        async with aiohttp.ClientSession() as session:
-            payload = {
-                "group_id": self.server_id,
-                "character": character_id,
-                "text": message,
-            }
-            async with session.post(
-                "http://127.0.0.1:3005/send_group_ai_record",
-                headers={"Content-Type": "application/json"},
-                json=payload,
-            ) as response:
-                response_text = await response.text()
-                response_payload: Any = None
-                if response_text:
-                    try:
-                        response_payload = json.loads(response_text)
-                    except Exception:
-                        response_payload = response_text
-                self._record_group_audio_output(
-                    transcript=transcript or message,
-                    message_result=response_payload,
-                    remember_only=(not record_history),
-                )
-                return response_payload if response.status == 200 else None
+        if self.server_type != ServerType.GROUP.value:
+            return None  # QQ 的腾讯角色语音接口仅支持群聊，不把私聊 QQ 号当群号。
+        runtime_bot = self._get_runtime_bot()
+        if runtime_bot is None:
+            return None
+        receipt = await runtime_bot.call_api('send_group_ai_record', group_id=str(self.server_id),
+                                             character=character_id, text=message)
+        self._record_group_audio_output(transcript=transcript or message, message_result=receipt,
+                                        remember_only=(not record_history))
+        return receipt
 
     async def send(
         self,
@@ -239,12 +223,18 @@ class AIAssistantDialogRuntimeMixin:
                 )
 
             if self.character.tts_type == TTSType.TENCENT:
-                return await self.send_voice_tencent(
-                    self.character.voice_id,
-                    speech_text,
-                    transcript=display_text or message,
-                    record_history=record_history,
-                )
+                try:
+                    receipt = await self.send_voice_tencent(
+                        self.character.voice_id,
+                        speech_text,
+                        transcript=display_text or message,
+                        record_history=record_history,
+                    )
+                except Exception:
+                    receipt = None
+                if receipt is not None:
+                    return receipt
+                return await self.send_text(display_text, at_user_id=at_user_id, record_history=record_history)
             elif self.speech_generator:
                 audio_path = await self.speech_generator.gen_speech(
                     speech_text,
@@ -252,11 +242,14 @@ class AIAssistantDialogRuntimeMixin:
                     music_enable,
                 )
                 if audio_path:
-                    return await self.send_audio(
+                    receipt = await self.send_audio(
                         audio_path,
                         transcript=display_text or message,
                         record_history=record_history,
                     )
+                    if receipt is not None:
+                        return receipt
+                    return await self.send_text(display_text, at_user_id=at_user_id, record_history=record_history)
                 else:
                     return await self.send_text(display_text, at_user_id=at_user_id, record_history=record_history)
             else:

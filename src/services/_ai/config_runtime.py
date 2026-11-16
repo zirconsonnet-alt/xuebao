@@ -20,6 +20,47 @@ from src.support.db import AIAssistantStateDatabase
 from .common import Character, DEFAULT_CHARACTERS, _get_assistant_config_db
 
 
+TEXT_REPLY_DEFAULTS_KEY = '_text_reply_defaults_v1'
+
+
+def use_text_reply_defaults(config: dict) -> dict:
+    config = dict(config)
+    if not config.get(TEXT_REPLY_DEFAULTS_KEY):
+        config.update(voice_enable=False)
+        config[TEXT_REPLY_DEFAULTS_KEY] = True
+    return config
+
+
+def migrate_text_reply_defaults(data_root: Path = Path('data')) -> int:
+    """旧群、旧私聊只重置一次，之后保留用户重新开启的选择。"""
+    from src.support.db import GroupDatabase
+    changed = 0
+    path = data_root / 'ai_assistant' / 'assistant_state.db'
+    if path.exists():
+        db = AIAssistantStateDatabase(db_path=path)
+        try:
+            rows = db.conn.execute('SELECT scope_type, scope_id FROM assistant_configs').fetchall()
+            for scope, scope_id in rows:
+                config = db.get_config(scope, scope_id)
+                if scope in {'group', 'private'} and config is not None and not config.get(TEXT_REPLY_DEFAULTS_KEY):
+                    db.upsert_config(scope, scope_id, use_text_reply_defaults(config))
+                    changed += 1
+        finally:
+            db.close()
+    for path in (data_root / 'group_management').glob('*/group_data.db'):
+        if not path.parent.name.isdigit():
+            continue
+        db = GroupDatabase(group_id=int(path.parent.name), data_root=data_root)
+        try:
+            config = db.get_service_config('ai')
+            if config is not None and not config.get(TEXT_REPLY_DEFAULTS_KEY):
+                db.upsert_service_config('ai', use_text_reply_defaults(config))
+                changed += 1
+        finally:
+            db.conn.close()
+    return changed
+
+
 def _get_legacy_ai_config_backup_path(path: Path) -> Path:
     return path.with_name(f"{path.stem}.legacy_backup{path.suffix}")
 
@@ -113,7 +154,7 @@ class AIAssistantConfigRuntimeMixin:
 
     def _load_config(self) -> Dict[str, Any]:
         default_config = {
-            "voice_enable": True,
+            "voice_enable": False,
             "music_enable": True,
             "tools_enable": True,
             "tarot_enable": True,
@@ -131,8 +172,7 @@ class AIAssistantConfigRuntimeMixin:
         data = _get_assistant_config_db().get_config(self.server_type, self.server_id)
         if data is None:
             data = {}
-        if data:
-            default_config.update(data)
+        default_config.update(use_text_reply_defaults(data))
         allowed_models = set(get_llm_models_to_try())
         current_model = default_config.get("model")
         if current_model not in allowed_models:
@@ -176,7 +216,7 @@ class AIAssistantConfigRuntimeMixin:
 
     @property
     def voice_enable(self) -> bool:
-        return self._config.get("voice_enable", True)
+        return self._config.get("voice_enable", False)
 
     @voice_enable.setter
     def voice_enable(self, value: bool):

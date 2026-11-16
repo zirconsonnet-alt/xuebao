@@ -151,6 +151,20 @@ def test_ai_speaks_and_votes_through_real_player_commands(runtime, monkeypatch):
     assert any('我怀疑2号' in str(call.args[0]) for call in runtime.tx.send.call_args_list)
 
 
+def test_ai_speech_finishes_immediately_even_if_following_command_is_invalid(runtime, monkeypatch):
+    pm, ai = make_players(runtime, monkeypatch, [runtime.Role.WITCH, runtime.Role.WEREWOLF],
+        complete=AsyncMock(return_value='{"speech":"我怀疑2号", "commands":["发言完毕"]}'))
+    actor = pm.all_players[0]
+    async def run():
+        await pm.set_players_able_to_act([actor], runtime.Phase.MORNING)
+        await ai.act_pending(pm, runtime.Phase.MORNING)
+    asyncio.run(run())
+    assert actor.handled
+    public = '\n'.join(str(call.args[0]) for call in runtime.tx.send.call_args_list)
+    assert '我怀疑2号' in public and '发言完毕！' in public
+    assert ai.complete.await_count == 1
+
+
 @pytest.mark.parametrize('role_name,command', [
     ('WEREWOLF', '杀害2'), ('SEER', '预言2'), ('WITCH', '毒害2'), ('GUARD', '守护2'),
 ])

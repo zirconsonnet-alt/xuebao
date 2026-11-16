@@ -71,6 +71,7 @@ class AIPlayers:
             for _ in range(3):
                 if player.handled or manager.phase != phase:
                     break
+                speech_sent = False
                 try:
                     raw = await asyncio.wait_for(self.complete(self.request(player, phase)), timeout=self.DECISION_TIMEOUT)
                     if player.handled or manager.phase != phase:
@@ -84,6 +85,7 @@ class AIPlayers:
                         raise ValueError('无效的 AI 游戏决策')
                     if speech.strip() and phase in (Phase.MORNING, Phase.DAWN):
                         await manager.transmitter.send(MessageSegment.text(f'{player.name}：{speech.strip()[:300]}'))
+                        speech_sent = True
                     for command in commands:
                         if player.handled:
                             break
@@ -98,6 +100,10 @@ class AIPlayers:
                     raise
                 except Exception as exc:
                     logger.warning(f'AI 候补决策失败：{type(exc).__name__}')
+                    if speech_sent and phase in (Phase.MORNING, Phase.DAWN) and manager.phase == phase and not player.handled:
+                        await player.handle_command('完毕', phase, funcs)
+                        if player.handled:
+                            break
                     self.failure_pending = True
                     break
             else:

@@ -614,11 +614,11 @@ class Werewolf(Player):
         if phase == Phase.NIGHT:
             content = "请选择要杀害的玩家，或与队友交流" if other_werewolves else "请选择要杀害的玩家"
             commands = [
-                ("杀害『』", "杀害序号为『』的玩家"),
+                ("杀害 玩家序号", "按上方名单填写，例如：杀害1"),
                 ("chat 『』", "向队友发送消息：『』"),
                 ("跳过", "跳过本次操作")
             ] if other_werewolves else [
-                ("杀害『』", "杀害序号为『』的玩家"),
+                ("杀害 玩家序号", "按上方名单填写，例如：杀害1"),
                 ("跳过", "跳过本次操作")
             ]
             await self.send(alive_players)
@@ -730,11 +730,11 @@ class WhiteWolf(Player):
             other_werewolves = info.get('other_werewolves')
             content = "请选择要杀害的玩家，或与队友交流" if other_werewolves else "请选择要杀害的玩家"
             commands = [
-                ("杀害『』", "杀害序号为『』的玩家"),
+                ("杀害 玩家序号", "按上方名单填写，例如：杀害1"),
                 ("chat 『』", "向队友发送消息：『』"),
                 ("跳过", "跳过本次操作")
             ] if other_werewolves else [
-                ("杀害『』", "杀害序号为『』的玩家"),
+                ("杀害 玩家序号", "按上方名单填写，例如：杀害1"),
                 ("跳过", "跳过本次操作")
             ]
             await self.send(alive_players)

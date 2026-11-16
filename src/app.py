@@ -22,14 +22,14 @@ from nonebot.adapters.onebot.v11 import (
     PrivateMessageEvent,
 )
 from nonebot.internal.matcher import Matcher
-from nonebot.params import CommandArg
+from nonebot.params import Command, CommandArg
 from nonebot.rule import Rule
 from nonebot_plugin_alconna import UniMessage
 from nonebot_plugin_apscheduler import scheduler
 
 from src.services import load_internal_services
 from src.services._schedule import restore_scheduled_tool_jobs_to_runtime
-from src.services._ai.config_runtime import migrate_all_legacy_ai_assistant_configs
+from src.services._ai.config_runtime import migrate_all_legacy_ai_assistant_configs, migrate_text_reply_defaults
 from src.services.ai import AIAssistantManager
 from src.services.base import ServiceConfigOption, migrate_all_legacy_service_configs
 from src.services.reminder import register_reminder_scheduler_jobs
@@ -1291,6 +1291,20 @@ async def _(event: PokeNotifyEvent):
 ai_private_speak = on_command("说", priority=2, block=True)
 
 
+ai_private_voice = on_command('语音开关', aliases={'开启语音', '关闭语音'},
+                             rule=Rule(lambda event: isinstance(event, PrivateMessageEvent)), priority=2, block=True)
+
+
+@ai_private_voice.handle()
+async def _(event: PrivateMessageEvent, command: tuple = Command()):
+    assistant = get_private_ai_manager().get_private_server(event.user_id)
+    if event.user_id in assistant.black_list:
+        return
+    name = command[0]
+    assistant.voice_enable = True if name == '开启语音' else False if name == '关闭语音' else not assistant.voice_enable
+    await ai_private_voice.send('语音回复已开启。' if assistant.voice_enable else '文字回复已开启。')
+
+
 @ai_private_speak.handle()
 async def _(event: PrivateMessageEvent, arg: Message = CommandArg()):
     ai_manager = get_private_ai_manager()
@@ -1307,23 +1321,7 @@ async def _(event: PrivateMessageEvent, arg: Message = CommandArg()):
         if msg is None:
             return
 
-    if ai_assistant.speech_generator:
-        speech_text = process_text(msg, for_speech=True)
-        if not speech_text:
-            await _send_text_message("没有可朗读的内容。")
-            return
-
-        path = await ai_assistant.speech_generator.gen_speech(
-            text=speech_text,
-            voice_id=ai_assistant.character.voice_id,
-            music_enable=ai_assistant.music_enable,
-        )
-        if path:
-            await _send_audio_message(path)
-        else:
-            await _send_text_message("语音生成失败")
-    else:
-        await _send_text_message("当前角色不支持语音")
+    await ai_assistant.send(msg, {'voice_enable': True})
 
 
 codex_command = on_command("codex", priority=2, block=True)
@@ -1456,6 +1454,9 @@ def init_scheduled_callbacks() -> None:
     try:
         migrated_service_config_count = migrate_all_legacy_service_configs()
         migrated_ai_config_count = migrate_all_legacy_ai_assistant_configs()
+        reset_voice_config_count = migrate_text_reply_defaults()
+        if reset_voice_config_count:
+            print(f'已将 {reset_voice_config_count} 份旧会话语音配置一次性重置为文字回复。')
         restored_count, pruned_count = _restore_service_state_tasks_to_scheduler()
         tool_restored_count, tool_pruned_count = restore_scheduled_tool_jobs_to_runtime()
         runtime_tasks = iter_runtime_tasks()
