@@ -1,4 +1,5 @@
 from typing import Union
+from nonebot.matcher import Matcher
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, PrivateMessageEvent
 from .enum import Phase
 from .player import Player
@@ -8,9 +9,13 @@ from .player_manager import PlayerManager
 class FormalHandler:
     @staticmethod
     def handler(player_manager: PlayerManager, phase: Phase):
-        async def _(event: Union[GroupMessageEvent, PrivateMessageEvent]):
+        async def _(event: Union[GroupMessageEvent, PrivateMessageEvent], matcher: Matcher = None):
             raw_message = str(event.get_message()).strip()
             this_player: Player = player_manager.get_target_player(event.user_id)
+            # 夜间 matcher 允许其他消息继续传播，但已识别的游戏指令只能由游戏处理。
+            if matcher is not None and any(raw_message.startswith(trigger)
+                    for command in this_player.command_dict.get(phase, []) for trigger in command['triggers']):
+                matcher.stop_propagation()
             funcs = {
                 'get_target_player': player_manager.get_target_player,
                 'get_target_players': player_manager.get_target_players,

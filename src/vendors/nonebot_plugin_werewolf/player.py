@@ -615,7 +615,7 @@ class Werewolf(Player):
             content = "请选择要杀害的玩家，或与队友交流" if other_werewolves else "请选择要杀害的玩家"
             commands = [
                 ("杀害 玩家序号", "按上方名单填写，例如：杀害1"),
-                ("chat 『』", "向队友发送消息：『』"),
+                ("chat 聊天内容", "例如：chat 我建议选择2号"),
                 ("跳过", "跳过本次操作")
             ] if other_werewolves else [
                 ("杀害 玩家序号", "按上方名单填写，例如：杀害1"),
@@ -731,7 +731,7 @@ class WhiteWolf(Player):
             content = "请选择要杀害的玩家，或与队友交流" if other_werewolves else "请选择要杀害的玩家"
             commands = [
                 ("杀害 玩家序号", "按上方名单填写，例如：杀害1"),
-                ("chat 『』", "向队友发送消息：『』"),
+                ("chat 聊天内容", "例如：chat 我建议选择2号"),
                 ("跳过", "跳过本次操作")
             ] if other_werewolves else [
                 ("杀害 玩家序号", "按上方名单填写，例如：杀害1"),
@@ -742,7 +742,7 @@ class WhiteWolf(Player):
         elif phase == Phase.MORNING:
             content = "您可以选择自爆带走一名玩家"
             commands = [
-                ("自爆『』", "自爆带走序号为『』的玩家"),
+                ("自爆 玩家序号", "按上方名单填写，例如：自爆1"),
                 ("完毕", "正常结束发言")
             ]
             await self.send(alive_players)
@@ -803,7 +803,7 @@ class Seer(Player):
         if phase == Phase.NIGHT:
             content = "请选择要查验身份的玩家"
             commands = [
-                ("预言『』", "查验序号为『』的玩家的身份"),
+                ("预言 玩家序号", "按上方名单填写，例如：预言1"),
                 ("跳过", "跳过本次操作")
             ]
             await self.send(alive_players)
@@ -905,10 +905,10 @@ class Witch(Player):
             content = ''
             if victims and not self.have_saved:
                 content += f"玩家 {', '.join(v.name for v in victims)} 遇害，您可以使用解药\n"
-                commands.append(("治疗『』", "治疗序号为『』的玩家"))
+                commands.append(("治疗 玩家序号", "按上方名单填写，例如：治疗1"))
             if not self.have_poisoned:
                 content += "您可以使用毒药，毒害一名玩家"
-                commands.append(("毒害『』", "毒害序号为『』的玩家"))
+                commands.append(("毒害 玩家序号", "按上方名单填写，例如：毒害1"))
             commands.append(("跳过", "放弃操作"))
             await self.send(alive_players)
             await self.send_prompt(content, commands)
@@ -996,7 +996,7 @@ class Hunter(Player):
         if phase == Phase.NIGHT:
             content = "您已死亡，可以肘击带走一名玩家"
             commands = [
-                ("肘击『』", "肘击带走序号为『』的玩家"),
+                ("肘击 玩家序号", "按上方名单填写，例如：肘击3"),
                 ("跳过", "跳过本次操作")
             ]
             await self.send(alive_players)
@@ -1004,7 +1004,7 @@ class Hunter(Player):
         if phase == Phase.DUSK:
             content = "您已被放逐，可以肘击带走一名玩家"
             commands = [
-                ("肘击X", "肘击带走序号为『』的玩家"),
+                ("肘击 玩家序号", "按上方名单填写，例如：肘击3"),
                 ("跳过", "跳过本次操作")
             ]
             await self.transmitter.send(alive_players)
@@ -1070,7 +1070,7 @@ class Guard(Player):
         if phase == Phase.NIGHT:
             content = "您可以守护一名玩家"
             commands = [
-                ("守护『』", "守护序号为『』的玩家"),
+                ("守护 玩家序号", "按上方名单填写，例如：守护1"),
                 ("跳过", "跳过本次操作")
             ]
             await self.send(alive_players)
@@ -1140,7 +1140,7 @@ class Rider(Player):
         if phase == Phase.MORNING:
             content = "您可以选择一名玩家决斗"
             commands = [
-                ("决斗『』", "与序号为『』的玩家决斗"),
+                ("决斗 玩家序号", "按上方名单填写，例如：决斗1"),
                 ("完毕", "正常结束发言")
             ]
             await self.send(alive_players)

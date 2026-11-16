@@ -429,6 +429,47 @@ def test_commands_keep_same_group_and_private_support(runtime, monkeypatch):
     assert asyncio.run(checker(event))
 
 
+@pytest.mark.parametrize('text,dead,handled,chat_reply', [
+    ('肘击3', True, True, []), ('肘击99', False, False, []),
+    ('跳过', False, True, []), ('你好', False, False, ['你好']),
+])
+def test_private_night_skill_is_not_replied_to_again_by_normal_chat(runtime, monkeypatch, text, dead, handled, chat_reply):
+    from nonebot import on_message
+    from nonebot.adapters.onebot.v11 import Bot, PrivateMessageEvent, Message
+    import nonebot.message as dispatch
+    from src.vendors.nonebot_plugin_werewolf.handler import FormalHandler
+    pm, _ = make_players(runtime, monkeypatch,
+        [runtime.Role.HUNTER, runtime.Role.VILLAGER, runtime.Role.WEREWOLF], ai_indexes=(1, 2))
+    hunter, _, target = pm.all_players
+    hunter.set_dead(True)
+    hunter.set_handled(False)
+    pm.phase = runtime.Phase.NIGHT
+    chat = []
+    async def api(_bot, name, **data): return {'message_id': 99}
+    bot = Bot(SimpleNamespace(config=nonebot.get_driver().config, _call_api=api,
+                              get_name=lambda: 'OneBot V11'), '99')
+    monkeypatch.setattr(nonebot, 'get_bot', lambda *args: bot)
+    action = on_message(rule=runtime.game.command_checker(pm), priority=1, block=False)
+    action.append_handler(FormalHandler.handler(pm, runtime.Phase.NIGHT))
+    normal = on_message(priority=20, block=True)
+    @normal.handle()
+    async def reply(event: PrivateMessageEvent):
+        chat.append(event.get_plaintext())
+    monkeypatch.setattr(dispatch, 'matchers', {1: [action], 20: [normal]})
+    for name in ('_event_preprocessors', '_event_postprocessors', '_run_preprocessors', '_run_postprocessors'):
+        monkeypatch.setattr(dispatch, name, set())
+    incoming = PrivateMessageEvent(time=0,self_id=99,post_type='message',message_type='private',
+        sub_type='friend',user_id=hunter.id,message_id=12,message=Message(text),
+        raw_message=text,font=0,sender={'user_id':hunter.id,'nickname':'玩家'})
+    try:
+        asyncio.run(dispatch.handle_event(bot, incoming))
+        assert target.dead is dead and hunter.handled is handled
+        assert chat == chat_reply
+    finally:
+        action.destroy()
+        normal.destroy()
+
+
 def test_same_human_cannot_enter_two_games_during_async_initialization(runtime, monkeypatch):
     from src.vendors.nonebot_plugin_werewolf import player_manager
     async def update(*args):
