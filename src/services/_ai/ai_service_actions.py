@@ -155,11 +155,11 @@ class AIServiceActionMixin(AICharacterActionMixin, AIControlActionMixin):
         except Exception:
             pass
 
-    @service_action(cmd="切换人格", desc="切换AI人格角色", tool_callable=True)
+    @service_action(cmd="切换人格", desc="切换AI人格角色", tool_callable=True, require_admin=True)
     async def switch_character(self, event: GroupMessageEvent):
         await self.get_ai_assistant(event).switch_character_menu()
 
-    @service_action(cmd="重置对话", desc="清空对话历史", tool_callable=True)
+    @service_action(cmd="重置对话", desc="清空对话历史", tool_callable=True, require_admin=True)
     async def reset_conversation(self, event: GroupMessageEvent):
         await self.get_ai_assistant(event).clear_conversation()
 

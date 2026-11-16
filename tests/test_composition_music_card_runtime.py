@@ -150,7 +150,7 @@ def test_composition_music_card_transcodes_flac_and_uploads_to_cache_group(tmp_p
     assert "老师发布了新作品" in str(matcher.sent[1])
 
 
-def test_composition_music_card_falls_back_to_current_group_when_cache_upload_fails(
+def test_composition_music_card_does_not_fallback_to_current_group_when_cache_upload_fails(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -197,11 +197,211 @@ def test_composition_music_card_falls_back_to_current_group_when_cache_upload_fa
 
     assert gateway.upload_attempts == [
         (888, "origin-m4a.mp3", "composition_origin-m4a.mp3", "/"),
-        (123, "origin-m4a.mp3", "composition_origin-m4a.mp3", "/"),
+    ]
+    assert matcher.sent == []
+
+
+def test_composition_music_card_uses_default_tool_group_when_cache_group_is_zero(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import src.services.composition as composition_module
+
+    gateway = DummyGateway()
+    group = DummyGroup(
+        tmp_path,
+        gateway,
+        uploaded_files=[
+            {
+                "file_id": "origin-m4a",
+                "busid": 1,
+                "file_name": "作品.m4a",
+                "uploader": 456,
+            }
+        ],
+    )
+    service = _make_service(tmp_path, group, cache_group_id=0)
+    matcher = DummyMatcher()
+    event = SimpleNamespace(
+        user_id=456,
+        group_id=123,
+        file=SimpleNamespace(name="作品.m4a"),
+    )
+
+    async def fake_get_name(_event):
+        return "测试用户"
+
+    async def fake_convert(source_path: Path, target_path: Path):
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(b"converted-mp3")
+        return target_path
+
+    monkeypatch.setattr(composition_module, "get_name", fake_get_name)
+    monkeypatch.setattr(
+        composition_module.CompositionService,
+        "_convert_audio_to_mp3",
+        staticmethod(fake_convert),
+    )
+
+    asyncio.run(service._send_music_card(event, matcher))
+
+    assert gateway.upload_attempts == [
+        (750932711, "origin-m4a.mp3", "composition_origin-m4a.mp3", "/")
     ]
     music_card = matcher.sent[0]
-    assert music_card.data["audio"] == "https://example.com/123/123-composition_origin-m4a.mp3"
+    assert music_card.data["audio"] == "https://example.com/750932711/750932711-composition_origin-m4a.mp3"
     assert music_card.data["title"] == "作品.m4a"
+
+
+def test_composition_music_card_transcodes_mp4_and_uploads_to_tool_group(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import src.services.composition as composition_module
+
+    gateway = DummyGateway()
+    group = DummyGroup(
+        tmp_path,
+        gateway,
+        uploaded_files=[
+            {
+                "file_id": "origin-mp4",
+                "busid": 1,
+                "file_name": "作品.mp4",
+                "uploader": 456,
+                "file_size": 10 * 1024 * 1024,
+            }
+        ],
+    )
+    service = _make_service(tmp_path, group, cache_group_id=0)
+    matcher = DummyMatcher()
+    event = SimpleNamespace(
+        user_id=456,
+        group_id=123,
+        file=SimpleNamespace(name="作品.mp4", size=10 * 1024 * 1024),
+    )
+
+    async def fake_get_name(_event):
+        return "测试用户"
+
+    async def fake_probe(source_path: Path):
+        assert source_path.name == "作品.mp4"
+        return 120.0
+
+    async def fake_convert(source_path: Path, target_path: Path):
+        assert source_path.name == "作品.mp4"
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(b"converted-video-mp3")
+        return target_path
+
+    monkeypatch.setattr(composition_module, "get_name", fake_get_name)
+    monkeypatch.setattr(
+        composition_module.CompositionService,
+        "_probe_media_duration_seconds",
+        staticmethod(fake_probe),
+    )
+    monkeypatch.setattr(
+        composition_module.CompositionService,
+        "_convert_audio_to_mp3",
+        staticmethod(fake_convert),
+    )
+
+    asyncio.run(service._send_music_card(event, matcher))
+
+    assert gateway.upload_attempts == [
+        (750932711, "origin-mp4.mp3", "composition_origin-mp4.mp3", "/")
+    ]
+    assert len(matcher.sent) == 2
+    music_card = matcher.sent[0]
+    assert getattr(music_card, "type", "") == "music"
+    assert music_card.data["audio"] == "https://example.com/750932711/750932711-composition_origin-mp4.mp3"
+    assert music_card.data["title"] == "作品.mp4"
+    assert "老师发布了新作品" in str(matcher.sent[1])
+
+
+def test_composition_music_card_rejects_large_mp4_with_prompt(tmp_path: Path) -> None:
+    gateway = DummyGateway()
+    group = DummyGroup(
+        tmp_path,
+        gateway,
+        uploaded_files=[
+            {
+                "file_id": "origin-mp4",
+                "busid": 1,
+                "file_name": "作品.mp4",
+                "uploader": 456,
+                "file_size": 100 * 1024 * 1024 + 1,
+            }
+        ],
+    )
+    service = _make_service(tmp_path, group, cache_group_id=0)
+    matcher = DummyMatcher()
+    event = SimpleNamespace(
+        user_id=456,
+        group_id=123,
+        file=SimpleNamespace(name="作品.mp4", size=100 * 1024 * 1024 + 1),
+    )
+
+    async def fail_download(_file_entry):
+        raise AssertionError("超大视频不应下载")
+
+    group.download_file = fail_download
+
+    asyncio.run(service._send_music_card(event, matcher))
+
+    assert gateway.upload_attempts == []
+    assert matcher.sent == ["视频超过 100MB，未生成音乐卡片。"]
+
+
+def test_composition_music_card_rejects_long_mp4_with_prompt(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import src.services.composition as composition_module
+
+    gateway = DummyGateway()
+    group = DummyGroup(
+        tmp_path,
+        gateway,
+        uploaded_files=[
+            {
+                "file_id": "origin-mp4",
+                "busid": 1,
+                "file_name": "作品.mp4",
+                "uploader": 456,
+                "file_size": 10 * 1024 * 1024,
+            }
+        ],
+    )
+    service = _make_service(tmp_path, group, cache_group_id=0)
+    matcher = DummyMatcher()
+    event = SimpleNamespace(
+        user_id=456,
+        group_id=123,
+        file=SimpleNamespace(name="作品.mp4", size=10 * 1024 * 1024),
+    )
+
+    async def fake_probe(_source_path: Path):
+        return 601.0
+
+    async def fail_convert(_source_path: Path, _target_path: Path):
+        raise AssertionError("超时长视频不应转码")
+
+    monkeypatch.setattr(
+        composition_module.CompositionService,
+        "_probe_media_duration_seconds",
+        staticmethod(fake_probe),
+    )
+    monkeypatch.setattr(
+        composition_module.CompositionService,
+        "_convert_audio_to_mp3",
+        staticmethod(fail_convert),
+    )
+
+    asyncio.run(service._send_music_card(event, matcher))
+
+    assert gateway.upload_attempts == []
+    assert matcher.sent == ["视频超过 10 分钟，未生成音乐卡片。"]
 
 
 def test_composition_music_card_keeps_direct_url_for_mp3_upload(tmp_path: Path) -> None:
@@ -226,7 +426,7 @@ def test_composition_music_card_keeps_direct_url_for_mp3_upload(tmp_path: Path) 
     assert audio_url == "https://example.com/direct.mp3"
 
 
-def test_composition_service_migrates_legacy_supported_formats_to_include_m4a_flac(tmp_path: Path) -> None:
+def test_composition_service_migrates_legacy_supported_formats_to_include_m4a_flac_mp4(tmp_path: Path) -> None:
     service = _make_service(tmp_path, DummyGroup(tmp_path, DummyGateway()))
     service._config["supported_formats"] = [".wav", ".mp3"]
     save_calls: list[list[str]] = []
@@ -238,9 +438,26 @@ def test_composition_service_migrates_legacy_supported_formats_to_include_m4a_fl
 
     supported_formats = service._ensure_supported_formats_config()
 
-    assert supported_formats == [".wav", ".mp3", ".m4a", ".flac"]
-    assert service._config["supported_formats"] == [".wav", ".mp3", ".m4a", ".flac"]
-    assert save_calls == [[".wav", ".mp3", ".m4a", ".flac"]]
+    assert supported_formats == [".wav", ".mp3", ".m4a", ".flac", ".mp4"]
+    assert service._config["supported_formats"] == [".wav", ".mp3", ".m4a", ".flac", ".mp4"]
+    assert save_calls == [[".wav", ".mp3", ".m4a", ".flac", ".mp4"]]
+
+
+def test_composition_service_migrates_previous_default_supported_formats_to_include_mp4(tmp_path: Path) -> None:
+    service = _make_service(tmp_path, DummyGroup(tmp_path, DummyGateway()))
+    service._config["supported_formats"] = [".wav", ".mp3", ".m4a", ".flac"]
+    save_calls: list[list[str]] = []
+
+    def fake_save_config():
+        save_calls.append(list(service._config["supported_formats"]))
+
+    service._save_config = fake_save_config
+
+    supported_formats = service._ensure_supported_formats_config()
+
+    assert supported_formats == [".wav", ".mp3", ".m4a", ".flac", ".mp4"]
+    assert service._config["supported_formats"] == [".wav", ".mp3", ".m4a", ".flac", ".mp4"]
+    assert save_calls == [[".wav", ".mp3", ".m4a", ".flac", ".mp4"]]
 
 
 def test_composition_service_accepts_uppercase_m4a_suffix(tmp_path: Path) -> None:
@@ -258,6 +475,63 @@ def test_composition_service_accepts_uppercase_m4a_suffix(tmp_path: Path) -> Non
     asyncio.run(service.on_file_upload(event, matcher))
 
     assert sent_events == ["作品.M4A"]
+
+
+def test_composition_service_accepts_uppercase_mp4_suffix(tmp_path: Path) -> None:
+    service = _make_service(tmp_path, DummyGroup(tmp_path, DummyGateway()))
+    matcher = DummyMatcher()
+    event = SimpleNamespace(file=SimpleNamespace(name="作品.MP4"))
+    sent_events: list[str] = []
+
+    async def fake_send_music_card(current_event, current_matcher):
+        assert current_matcher is matcher
+        sent_events.append(current_event.file.name)
+
+    service._send_music_card = fake_send_music_card
+
+    asyncio.run(service.on_file_upload(event, matcher))
+
+    assert sent_events == ["作品.MP4"]
+
+
+def test_composition_service_ignores_own_music_card_cache_upload(tmp_path: Path) -> None:
+    service = _make_service(tmp_path, DummyGroup(tmp_path, DummyGateway()))
+    matcher = DummyMatcher()
+    event = SimpleNamespace(
+        user_id=346241182,
+        self_id=346241182,
+        file=SimpleNamespace(name="composition_origin-m4a.mp3"),
+    )
+    sent_events: list[str] = []
+
+    async def fake_send_music_card(current_event, current_matcher):
+        sent_events.append(current_event.file.name)
+
+    service._send_music_card = fake_send_music_card
+
+    asyncio.run(service.on_file_upload(event, matcher))
+
+    assert sent_events == []
+
+
+def test_composition_service_ignores_own_video_upload(tmp_path: Path) -> None:
+    service = _make_service(tmp_path, DummyGroup(tmp_path, DummyGateway()))
+    matcher = DummyMatcher()
+    event = SimpleNamespace(
+        user_id=346241182,
+        self_id=346241182,
+        file=SimpleNamespace(name="作品.mp4"),
+    )
+    sent_events: list[str] = []
+
+    async def fake_send_music_card(current_event, current_matcher):
+        sent_events.append(current_event.file.name)
+
+    service._send_music_card = fake_send_music_card
+
+    asyncio.run(service.on_file_upload(event, matcher))
+
+    assert sent_events == []
 
 
 def test_composition_service_essence_window_extends_to_24_hours(tmp_path: Path) -> None:

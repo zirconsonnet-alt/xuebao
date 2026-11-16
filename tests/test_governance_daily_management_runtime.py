@@ -11,6 +11,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from src.support.db import GroupDatabase  # noqa: E402
 from src.vendors.nonebot_plugin_law.service import build_governance_manager  # noqa: E402
 from src.vendors.nonebot_plugin_law.spec import GOVERNANCE_DEFAULT_CONFIG  # noqa: E402
+from nonebot.adapters.onebot.v11 import Message  # noqa: E402
 
 
 class _FakeGroup:
@@ -22,6 +23,8 @@ class _FakeGroup:
         self.laws_path.mkdir(parents=True, exist_ok=True)
         self.sent_messages: list[str] = []
         self.ban_actions: list[tuple[int, int]] = []
+        self.member_role = "owner"
+        self.member_list: list[dict] = [{"user_id": self._self_id, "role": "owner"}]
         self._is_voting = False
 
     @property
@@ -49,16 +52,20 @@ class _FakeGroup:
         return None
 
     async def get_group_member_info(self, user_id):
+        if int(user_id) == int(self._self_id):
+            role = self.member_role
+        else:
+            role = "member"
         return {
             "user_id": int(user_id),
             "nickname": f"U{user_id}",
             "card": "",
-            "role": "member",
+            "role": role,
             "title": "",
         }
 
     async def get_group_member_list(self):
-        return []
+        return list(self.member_list)
 
 
 class _FakeService:
@@ -141,6 +148,39 @@ def test_daily_management_short_mute_creates_record_and_executes_ban() -> None:
         assert group.sent_messages
         assert "短期禁言" in group.sent_messages[-1]
         assert "后续衔接" in group.sent_messages[-1]
+    finally:
+        if db is not None:
+            db.conn.close()
+        tmp.cleanup()
+
+
+def test_governance_ban_handoffs_to_platform_owner_when_bot_is_not_owner() -> None:
+    tmp = TemporaryDirectory()
+    db = None
+    try:
+        root = Path(tmp.name)
+        db = GroupDatabase(9527, root)
+        group = _FakeGroup(db, root)
+        group.member_role = "admin"
+        group.member_list = [
+            {"user_id": 114514, "role": "admin"},
+            {"user_id": 300, "role": "owner"},
+        ]
+        service = _FakeService(group)
+        manager = build_governance_manager(service)
+        storage = manager.storage
+
+        joined_at = int((datetime.now() - timedelta(days=30)).timestamp())
+        _add_member(storage, 100, role="admin", join_time=joined_at)
+        _add_member(storage, 200, join_time=joined_at)
+        _seed_honor_owner(storage, 100)
+
+        asyncio.run(manager.govern_ban_command(_make_event(100, role="admin"), Message("[CQ:at,qq=200] 30 持续刷屏")))
+
+        assert group.ban_actions == []
+        assert group.sent_messages
+        assert "[CQ:at,qq=300]" in group.sent_messages[-1]
+        assert "无法直接执行治理禁言" in group.sent_messages[-1]
     finally:
         if db is not None:
             db.conn.close()

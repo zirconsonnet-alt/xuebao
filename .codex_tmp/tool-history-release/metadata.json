@@ -1,0 +1,24 @@
+{
+  "release": "tool-history-20261116033530",
+  "stage": "/tmp/xuebao-tool-history-pamdpyu6",
+  "backup": "/home/bylou/xuebao/backups/tool-history-20261116033530",
+  "old_image": "sha256:23c90c17a5cb63ba4e1660f9443c23e82cca770503e111a9ba6a074e49157fb6",
+  "image": "xuebao-bot:tool-history-20261116033530",
+  "files": [
+    "src/services/_ai/message_history.py",
+    "src/services/_ai/dialog_runtime.py",
+    "src/services/_ai/api_runtime.py",
+    "src/services/_ai/tool_execution.py",
+    "src/services/_ai/tool_orchestration.py",
+    "src/services/_ai/tool_backends.py"
+  ],
+  "hashes": {
+    "src/services/_ai/message_history.py": "7295d816b15afe029eee9ab25d5c0fe26cb80b696e89894b5a134f6ff1a3f26c",
+    "src/services/_ai/dialog_runtime.py": "a30b39c3620143c4de053fb5220a3cefd48b22a1ac068684d733f71017a59193",
+    "src/services/_ai/api_runtime.py": "8a9d043d067027a06218f58a562be86ece1b28e80f23ec1991a187369ba7104b",
+    "src/services/_ai/tool_execution.py": "a086cd1e853053dac28237e205d5895493d70b90f9c1b5e2c64e324f3f3ee860",
+    "src/services/_ai/tool_orchestration.py": "a4bc4f54a6b466a89ecc42ffe42eb3c16bc70cf85e4a494a22f9e89278f11c9a",
+    "src/services/_ai/tool_backends.py": "0d1f9a39527557086f6e86d60595ba0444595086b48cd373fb6e3337c793fa0e"
+  },
+  "deployed_at": "2026-11-15T19:37:18.360187+00:00"
+}

@@ -1,0 +1,14 @@
+{
+  "release": "menu-output-20261116043839",
+  "stage": "/tmp/xuebao-menu-output-tjmfz8cp",
+  "backup": "/home/bylou/xuebao/backups/menu-output-20261116043839",
+  "old_image": "sha256:f8028175430de2ba583408073b39adbc67298d6c0cb6d496e7cd6dd84049d20f",
+  "image": "xuebao-bot:menu-output-20261116043839",
+  "files": [
+    "src/services/menu_navigation.py"
+  ],
+  "hashes": {
+    "src/services/menu_navigation.py": "ab16cc875ffeee8bdb2ec7ecec90f4ffdb9c3ef50b513a638200dbbedcd12633"
+  },
+  "deployed_at": "2026-11-15T20:39:44.418785+00:00"
+}

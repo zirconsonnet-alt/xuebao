@@ -36,7 +36,7 @@ class LawOriginalSection:
 
 
 LAW_DOCS = {
-    "laws": LawDoc("laws", "群规正文", DOCS_DIR / "laws.md"),
+    "laws": LawDoc("laws", "群规正文", DOCS_DIR / "群宪法及治理条例.md"),
     "brief": LawDoc("brief", "简明群规", DOCS_DIR / "简明群规.md"),
     "faq": LawDoc("faq", "FAQ", DOCS_DIR / "群规FAQ.md"),
 }
@@ -366,7 +366,7 @@ def format_law_search_response(query: str, source: str = "all", limit: int = 3) 
     for index, match in enumerate(result["matches"], start=1):
         lines.append(f"{index}. 【{match['source_label']}】{match['title']}")
         lines.append(match["excerpt"])
-    lines.append("说明：简明群规和 FAQ 仅作理解辅助，正式执行以 laws.md 正文为准。")
+    lines.append("说明：简明群规和 FAQ 仅作理解辅助，正式执行以《群宪法及治理条例》正文为准。")
     return "\n\n".join(lines)
 
 
@@ -622,7 +622,7 @@ def register_law_doc_tools() -> None:
     tool_registry.register(
         ToolDefinition(
             name="query_law_docs",
-            description="按需查询群规正文 laws.md、简明群规或群规 FAQ，用于回答群规、弹劾、投票、处分、权限冻结等问题。",
+            description="按需查询《群宪法及治理条例》、简明群规或群规 FAQ，用于回答群规、弹劾、投票、处分、权限冻结等问题。",
             parameters={
                 "type": "object",
                 "properties": {
@@ -717,7 +717,7 @@ def register_law_doc_tools() -> None:
                     "不知道",
                     "不清楚",
                 ],
-                "system_prompt": "检测到用户正在询问群规、条例或 FAQ，但助手未先检索资料。必须调用 query_law_docs 查询 laws.md 或 FAQ 后再回答；即使用户有错别字，也应先尝试模糊检索，禁止直接凭空回答或直接说找不到。",
+                "system_prompt": "检测到用户正在询问群规、条例或 FAQ，但助手未先检索资料。必须调用 query_law_docs 查询《群宪法及治理条例》或 FAQ 后再回答；即使用户有错别字，也应先尝试模糊检索，禁止直接凭空回答或直接说找不到。",
             },
         )
     )

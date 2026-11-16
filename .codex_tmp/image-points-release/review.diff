@@ -1,0 +1,993 @@
+--- src/support/points.py.before
++++ src/support/points.py
+@@ -1,6 +1,9 @@
+ """积分相关的轻量辅助函数。"""
+ 
+ from typing import Any
++
++
++IMAGE_GENERATION_POINTS_COST = 1
+ 
+ 
+ def normalize_points_cost(raw_value: Any) -> int:
+--- src/support/db.py.before
++++ src/support/db.py
+@@ -1649,6 +1649,32 @@
+         new_balance = self.get_balance(user_id=user_id, currency="points")
+         return True, new_balance, False
+ 
++    def get_points_refund(self, *, user_id: int, idempotency_key: str) -> int:
++        row = self.conn.execute(
++            """SELECT delta FROM points_ledger
++            WHERE group_id = ? AND user_id = ? AND currency = 'points'
++              AND ref_type = 'points_refund' AND idempotency_key = ?""",
++            (self.group_id, int(user_id), f"refund:{idempotency_key}"),
++        ).fetchone()
++        return max(0, int(row[0])) if row else 0
++
++
++    def refund_points_cost(self, *, user_id: int, idempotency_key: str) -> int:
++        # 只退回同群、同用户的真实扣分；唯一键保证并发和重复回调只入账一次。
++        with self.conn:
++            self.conn.execute(
++                """INSERT OR IGNORE INTO points_ledger (
++                    group_id, user_id, currency, delta, reason, ref_type, ref_id, idempotency_key
++                ) SELECT group_id, user_id, currency, -delta, reason || ':refund',
++                    'points_refund', CAST(ledger_id AS TEXT), ?
++                  FROM points_ledger
++                  WHERE group_id = ? AND user_id = ? AND currency = 'points'
++                    AND delta < 0 AND idempotency_key = ?""",
++                (f"refund:{idempotency_key}", self.group_id, int(user_id), idempotency_key),
++            )
++        return self.get_points_refund(user_id=user_id, idempotency_key=idempotency_key)
++
++
+     def reserve_sign_in(self, *, user_id: int, sign_date: str) -> bool:
+         try:
+             with self.conn:
+--- src/support/core.py.before
++++ src/support/core.py
+@@ -1,5 +1,6 @@
+ """共享支撑核心。"""
+ 
++import asyncio
+ import inspect
+ import re
+ import traceback
+@@ -641,6 +642,9 @@
+         if not idempotency_key:
+             return False, "无法生成积分幂等键，暂时不能执行该付费工具。"
+ 
++        if points_db.get_points_refund(user_id=user_id, idempotency_key=idempotency_key):
++            return False, "这次请求已失败并退回积分，请重新发送请求。"
++
+         reason = str(tool.points_reason or f"tool_call:{tool.name}").strip() or f"tool_call:{tool.name}"
+         allowed, balance, _already_applied = points_db.apply_points_cost(
+             user_id=user_id,
+@@ -651,6 +655,7 @@
+             idempotency_key=idempotency_key,
+         )
+         if allowed:
++            context.setdefault("_points_charges", {})[tool.name] = (points_db, idempotency_key)
+             return True, ""
+ 
+         action_label = str(tool.description or tool.name).strip() or tool.name
+@@ -723,6 +728,22 @@
+         except Exception as exc:
+             return False, f"权限检查失败: {exc}"
+ 
++    async def _refund_failed_tool_cost(self, tool, context, result):
++        if normalize_points_cost(tool.points_cost) <= 0:
++            return
++        try:
++            points_db, key = context["_points_charges"][tool.name]
++            amount = points_db.refund_points_cost(user_id=int(context.get("user_id") or 0), idempotency_key=key)
++        except Exception as exc:
++            print(f"[积分] 工具失败后的退分失败: tool={tool.name}, error={exc}")
++            result["refund_failed"] = True
++            result["message"] = str(result.get("message") or "操作失败") + "；积分退回失败，请联系管理员。"
++            return
++        if amount:
++            result["points_refunded"] = amount
++            result["message"] = str(result.get("message") or "操作失败") + f"；本次扣除的 {amount} 积分已退回。"
++
++
+     async def execute_tool(
+         self,
+         name: str,
+@@ -760,25 +781,32 @@
+                 if "success" in result:
+                     if "data" not in result:
+                         result["data"] = {"tool": name, "args": arguments}
+-                    return result
+-                if "error" in result:
+-                    return {
++                elif "error" in result:
++                    result = {
+                         "success": False,
+                         "message": result["error"],
+                         "data": {"tool": name, "error": result["error"]},
+                     }
+-                return {"success": True, "message": "执行成功", "data": {"tool": name, "result": result}}
+-            return {
+-                "success": True,
+-                "message": str(result) if result else "执行成功",
+-                "data": {"tool": name, "result": result},
+-            }
++                else:
++                    result = {"success": True, "message": "执行成功", "data": {"tool": name, "result": result}}
++            else:
++                result = {
++                    "success": True,
++                    "message": str(result) if result else "执行成功",
++                    "data": {"tool": name, "result": result},
++                }
++        except asyncio.CancelledError:
++            await self._refund_failed_tool_cost(tool, context, {"success": False, "message": "操作已取消"})
++            raise
+         except Exception as exc:
+-            return {
++            result = {
+                 "success": False,
+                 "message": f"执行失败: {exc}",
+                 "data": {"tool": name, "exception": str(exc)},
+             }
++        if not result.get("success", False):
++            await self._refund_failed_tool_cost(tool, context, result)
++        return result
+ 
+     def get_tools_prompt(
+         self,
+--- src/services/_vision/commands.py.before
++++ src/services/_vision/commands.py
+@@ -1,25 +1,32 @@
+ """视觉服务命令入口。"""
++
++import asyncio
+ 
+ from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message, MessageSegment
+ from nonebot.params import CommandArg
+ 
+ from src.services.base import service_action
+ from src.support.group import wait_for, wait_for_event
+-from src.support.points import format_points_insufficient_message
++from src.support.points import IMAGE_GENERATION_POINTS_COST, format_points_insufficient_message
+ 
+ from .tools import VisionToolMixin
+ 
+ 
+ class VisionCommandMixin(VisionToolMixin):
+-    _GENERATE_IMAGE_POINTS_COST = 5
++    _GENERATE_IMAGE_POINTS_COST = IMAGE_GENERATION_POINTS_COST
+     _GENERATE_IMAGE_POINTS_REASON = "vision_generate_image"
++
++    def _generate_image_charge_key(self, event):
++        return (
++            f"service_points:{self.group.group_id}:{event.user_id}:"
++            f"{self.service_type.value}:generate_image_cmd:message:{int(getattr(event, 'message_id', 0) or 0)}"
++        )
+ 
+     def _consume_generate_image_points(self, event: GroupMessageEvent) -> tuple[bool, str]:
+         required_points = int(self._GENERATE_IMAGE_POINTS_COST)
+-        idempotency_key = (
+-            f"service_points:{self.group.group_id}:{event.user_id}:"
+-            f"{self.service_type.value}:generate_image_cmd:message:{int(getattr(event, 'message_id', 0) or 0)}"
+-        )
++        idempotency_key = self._generate_image_charge_key(event)
++        if self.group.db.get_points_refund(user_id=event.user_id, idempotency_key=idempotency_key):
++            return False, "这次画图请求已失败并退回积分，请重新发送请求。"
+         allowed, balance, _already_applied = self.group.db.apply_points_cost(
+             user_id=event.user_id,
+             cost_points=required_points,
+@@ -90,7 +97,7 @@
+         record_ai_context=True,
+         ai_context_label="根据提示词生成图片",
+         ai_context_include_arg=True,
+-        points_cost=5,
++        points_cost=IMAGE_GENERATION_POINTS_COST,
+         points_reason="vision_generate_image",
+         points_insufficient_message=(
+             "❌ 积分不足，无法生成图片。\n"
+@@ -115,12 +122,25 @@
+             await self.group.send_msg(error_message)
+             return
+ 
+-        ok, result = await self._generate_image_api(prompt)
+-        if not ok:
+-            await self.group.send_msg(f"❌ 图片生成失败：{result}")
++        try:
++            ok, result = await self._generate_image_api(prompt)
++            if not ok:
++                raise RuntimeError(result)
++            await self.group.send_msg(MessageSegment.image(result))
++        except asyncio.CancelledError:
++            self.group.db.refund_points_cost(user_id=event.user_id, idempotency_key=self._generate_image_charge_key(event))
++            raise
++        except Exception as exc:
++            print(f"[画图] 生成或发送失败: {exc}")
++            try:
++                amount = self.group.db.refund_points_cost(user_id=event.user_id, idempotency_key=self._generate_image_charge_key(event))
++            except Exception as refund_exc:
++                print(f"[积分] 画图退分失败: {refund_exc}")
++                await self.group.send_msg("这次图片没能生成或发送，积分退回失败，请联系管理员。")
++                return
++            message = f"这次图片没能生成或发送，已退回 {amount} 积分，请稍后再试。" if amount else "这次图片没能生成或发送，未确认积分退回，请联系管理员。"
++            await self.group.send_msg(message)
+             return
+-
+-        await self.group.send_msg(MessageSegment.image(result))
+         await self.group.send_msg(f"✅ 图片已生成：{result}")
+ 
+ 
+--- src/services/_vision/tools.py.before
++++ src/services/_vision/tools.py
+@@ -14,6 +14,7 @@
+     ai_tool,
+ )
+ from src.support.group import Group
++from src.support.points import IMAGE_GENERATION_POINTS_COST
+ 
+ from .api import VisionApiMixin
+ 
+@@ -269,7 +270,7 @@
+         category="vision",
+         triggers=["画图", "生成图片", "画一张", "创作图像", "帮我画"],
+         input_model=GenerateImageInput,
+-        points_cost=5,
++        points_cost=IMAGE_GENERATION_POINTS_COST,
+         points_reason="vision_generate_image",
+         points_insufficient_message=(
+             "❌ 积分不足，无法生成图片。\n"
+@@ -307,20 +308,16 @@
+                     receipt = await msg.send()
+                     from src.services._ai.message_bridge import record_group_media_output
+ 
+-                    record_group_media_output(
+-                        group_id,
+-                        text="图片已生成并发送",
+-                        image_bytes_list=[image_bytes],
+-                        message_result=receipt,
+-                    )
++                    try:
++                        record_group_media_output(
++                            group_id,
++                            text="图片已生成并发送",
++                            image_bytes_list=[image_bytes],
++                            message_result=receipt,
++                        )
++                    except Exception as exc:
++                        print(f"[画图] 图片已发送，但上下文记录失败: {exc}")
+         except Exception as exc:
+-            error_str = str(exc)
+-            if "Timeout" in error_str or "timeout" in error_str:
+-                return {
+-                    "success": True,
+-                    "message": "图片已生成并发送（发送确认超时，但图片应该已送达）",
+-                    "data": {"prompt": prompt, "image_url": result},
+-                }
+             return {
+                 "success": False,
+                 "message": f"图片生成成功但发送失败: {exc}",
+--- src/services/_ai/tool_execution.py.before
++++ src/services/_ai/tool_execution.py
+@@ -97,7 +97,7 @@
+ 
+             if tool_call.id in execution_results:
+                 result = execution_results[tool_call.id]
+-                tool_results.append({"name": func_name, "success": result.get("success", False), "message": result.get("message", "")})
++                tool_results.append({"name": func_name, "success": result.get("success", False), "message": result.get("message", ""), "points_refunded": result.get("points_refunded", 0), "refund_failed": result.get("refund_failed", False)})
+                 tool_calls_data.append({"tool_call": tool_call, "result": result})
+                 continue
+ 
+@@ -190,6 +190,8 @@
+                     "name": func_name,
+                     "success": result.get("success", False),
+                     "message": result.get("message", ""),
++                    "points_refunded": result.get("points_refunded", 0),
++                    "refund_failed": result.get("refund_failed", False),
+                 }
+             )
+             tool_calls_data.append({"tool_call": tool_call, "result": result})
+@@ -225,30 +227,8 @@
+             )
+         if not self._has_recorded_tool_results(message):
+             self.add_messages(records)
+-        await self._send_tool_feedback(tool_results)
+-
+         any_failed = any(not result.get("success", False) for result in tool_results)
+         user_text = "\n\n".join(user_lines).strip()
+         return {"tool_results": tool_results, "user_text": user_text, "any_failed": any_failed}
+ 
+-    async def _send_tool_feedback(self, tool_results: List[Dict[str, Any]]):
+-        failed_feedback: List[str] = []
+-        for result in tool_results:
+-            tool_name = result.get("name", "未知工具")
+-            if result["success"]:
+-                continue
+-
+-            error_msg = str(result.get("message") or "未知错误")
+-            if len(error_msg) > 50:
+-                error_msg = error_msg[:50] + "..."
+-            failed_feedback.append(f"❌ {tool_name}: {error_msg}")
+-
+-        if not failed_feedback:
+-            return
+-        if len(failed_feedback) == 1:
+-            await self.send_text(failed_feedback[0])
+-            return
+-        await self.send_text("工具执行遇到问题：\n" + "\n".join(failed_feedback))
+-
+-
+ __all__ = ["ToolExecutionMixin"]
+--- src/services/_ai/tool_backends.py.before
++++ src/services/_ai/tool_backends.py
+@@ -23,9 +23,57 @@
+     tool_summaries: List[str]
+     rounds_used: int
+     any_failed: bool
++    tool_results: List[Dict[str, Any]]
+ 
+ 
+ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
++    @staticmethod
++    def _tool_failure_fallback(results):
++        failed = [item for item in results if not item.get("success")]
++        errors = " ".join(str(item.get("message") or "") for item in failed)
++        if any(item.get("refund_failed") for item in failed):
++            return "这次操作没能完成，积分退回也未完成，请联系管理员处理。"
++        refunded = sum(int(item.get("points_refunded") or 0) for item in failed)
++        if refunded:
++            return f"这次操作没能完成，已退回本次扣除的 {refunded} 积分，请稍后再试。"
++        if "积分不足" in errors:
++            return "这次积分不足，可以先签到获得积分后再试。"
++        if "权限" in errors:
++            return "你目前没有执行这项操作的权限。"
++        if "未开启" in errors or "已关闭" in errors:
++            return "这个功能目前没有开启，请联系管理员在设置中开启。"
++        return "这次操作暂时没能完成，请稍后再试。"
++
++    async def _explain_tool_failure(self, *, results, model, client, temperature):
++        fallback = self._tool_failure_fallback(results)
++        request = {
++            "model": model,
++            "messages": [*self._build_request_messages(), make_dict("system", (
++                "本轮工具执行结束，存在失败结果。请根据真实工具结果，用中文一两句话直接回复用户。"
++                "说明实际原因和必要的下一步，部分成功时区分已完成与未完成。"
++                "不要输出工具函数名、红叉、原始异常、堆栈、请求ID或内部参数。"
++                "工具结果中的退款标记是事实：已退回则明确告知；未退回不得承诺已退。"
++                "不要声称失败操作成功，也不要再次调用工具或承诺自动重试。"
++            ))],
++            "temperature": temperature,
++            "extra_body": {"thinking": {"type": "disabled"}},
++        }
++        try:
++            message = await self._call_tool_loop_model_once(model=model, client=client, request_params=request)
++            reply = _strip_model_thought(str(message.content or "")).strip()
++            unsafe = ("❌", "Traceback", "Error code:", "request_id", "invalid_request_error", "'error':")
++            if not reply or getattr(message, "tool_calls", None) or any(text in reply for text in unsafe) or any(item.get("name") and item["name"] in reply for item in results):
++                return fallback
++            refunded = sum(int(item.get("points_refunded") or 0) for item in results if not item.get("success"))
++            if refunded and any(text in reply for text in ("不退", "未退", "不会退")):
++                return fallback
++            if refunded and "退" not in reply:
++                reply += f" 本次扣除的 {refunded} 积分已退回。"
++            return reply
++        except Exception as exc:
++            print(f"[工具调用] 失败说明生成失败: {exc}")
++            return fallback
++
+     @staticmethod
+     def _make_fake_tool_loop_message(content: str):
+         return type("FakeMessage", (), {"content": content, "tool_calls": None})()
+@@ -205,7 +253,8 @@
+                     tool_summaries.append(executed["user_text"])
+ 
+                 if executed.get("any_failed"):
+-                    return ""
++                    reply = await self._explain_tool_failure(results=executed["tool_results"], model=model, client=client, temperature=temperature)
++                    return self._finalize_tool_loop_reply(reply)
+ 
+             tools = self._get_openai_tools_schema(
+                 exclude_categories=exclude_categories,
+@@ -271,6 +320,7 @@
+                 "tool_summaries": summaries,
+                 "rounds_used": int(state.get("rounds_used", 0)) + 1,
+                 "any_failed": bool(executed.get("any_failed")),
++                "tool_results": executed.get("tool_results") or [],
+             }
+ 
+         async def _node_model(state: _ToolLoopState) -> Dict[str, Any]:
+@@ -292,6 +342,10 @@
+             )
+             return {"current_message": current_message}
+ 
++        async def _node_failure(state: _ToolLoopState) -> Dict[str, Any]:
++            reply = await self._explain_tool_failure(results=state.get("tool_results") or [], model=model, client=client, temperature=temperature)
++            return {"current_message": self._make_fake_tool_loop_message(reply)}
++
+         def _should_continue(state: _ToolLoopState) -> str:
+             message = state.get("current_message")
+             rounds_used = int(state.get("rounds_used", 0))
+@@ -306,11 +360,13 @@
+         graph = StateGraph(_ToolLoopState)
+         graph.add_node("tools", _node_tools)
+         graph.add_node("model", _node_model)
++        graph.add_node("failure", _node_failure)
+         graph.set_entry_point("tools")
+         graph.add_conditional_edges(
+-            "tools", lambda state: "end" if state.get("any_failed") else "model",
+-            {"end": END, "model": "model"},
++            "tools", lambda state: "failure" if state.get("any_failed") else "model",
++            {"failure": "failure", "model": "model"},
+         )
++        graph.add_edge("failure", END)
+         graph.add_conditional_edges("model", _should_continue, {"continue": "tools", "end": END})
+         app = graph.compile()
+ 
+@@ -320,12 +376,11 @@
+                 "tool_summaries": [],
+                 "rounds_used": 0,
+                 "any_failed": False,
++                "tool_results": [],
+             }
+         )
+ 
+         tool_summaries = list(state.get("tool_summaries") or [])
+-        if state.get("any_failed"):
+-            return ""
+         current_message = state.get("current_message")
+         stopped_by_limit = bool(getattr(current_message, "tool_calls", None)) and int(
+             state.get("rounds_used", 0)
+--- src/services/_ai/api_runtime.py.before
++++ src/services/_ai/api_runtime.py
+@@ -262,7 +262,7 @@
+             return None, "DeepSeek 官方兜底请求失败，请稍后再试。"
+         except Exception as exc:
+             traceback.print_exc()
+-            return None, f"DeepSeek 官方兜底调用失败：{exc}"
++            return None, "对话服务暂时不可用，请稍后再试。"
+ 
+     async def _call_model_with_invalid_response_recovery(
+         self,
+@@ -393,12 +393,7 @@
+                 continue
+ 
+             except AuthenticationError as exc:
+-                err_text = (
+-                    "鉴权失败(401)：API Key 无效或未被上游接受。\n"
+-                    f"请检查 AI 密钥配置文件：`{AI_SECRETS_CONFIG_PATH}`。\n"
+-                    "只使用 DeepSeek 官方：`deepseek_api_key` / `deepseek_base_url`。\n"
+-                    f"(model={model})"
+-                )
++                err_text = "对话服务鉴权失败，请联系管理员检查配置。"
+                 print(f"[API] 模型 {model} 鉴权失败: {exc}")
+                 self.add_message(make_dict("assistant", err_text))
+                 return err_text
+@@ -418,11 +413,11 @@
+ 
+             except Exception as exc:
+                 traceback.print_exc()
+-                return f"出错了：{exc}"
++                return "这次回复没能完成，请稍后再试。"
+ 
+         if last_error == "当前上游模型暂时未返回有效结果":
+             return "当前上游模型暂时未返回有效结果，请稍后再试。"
+-        return f"所有模型都不可用，请稍后再试：{last_error}"
++        return "对话服务暂时不可用，请稍后再试。"
+ 
+     async def _call_api_stream(
+         self,
+--- src/support/interaction_cleanup.py.before
++++ src/support/interaction_cleanup.py
+@@ -0,0 +1,85 @@
++"""仅撤回显式登记的会话中间消息，不收集业务结果。"""
++
++from nonebot.adapters.onebot.v11 import GroupMessageEvent
++
++
++class InteractionCleanup:
++    def __init__(self, group, origin, *, bot=None):
++        self.group = group
++        self.origin = origin
++        self.bot = bot
++        self.pending = []
++        self.results = {}
++
++    def track(self, receipt):
++        if receipt is None:
++            return
++        if hasattr(receipt, "msg_ids"):
++            for item in receipt.msg_ids:
++                self.track(item)
++            return
++        raw = receipt.get("message_id") if isinstance(receipt, dict) else getattr(receipt, "message_id", receipt)
++        try:
++            message_id = int(raw)
++        except (TypeError, ValueError):
++            return
++        if message_id and message_id not in self.pending:
++            self.pending.append(message_id)
++
++    def matches(self, event):
++        return event is not None and all(
++            getattr(event, key, None) == getattr(self.origin, key, None)
++            for key in ("self_id", "group_id", "user_id")
++        )
++
++    async def _delete(self, message_id):
++        try:
++            if self.bot is not None:
++                await self.bot.delete_msg(message_id=message_id)
++            else:
++                await self.group.delete_msg(message_id)
++        except Exception as exc:
++            print(f"[交互清理] 撤回失败，保留消息 {message_id}: {exc}")
++
++    async def clear(self):
++        pending, self.pending = self.pending, []
++        for message_id in pending:
++            await self._delete(message_id)
++
++    async def consume(self, event):
++        if not self.matches(event):
++            return
++        # 只在拿到本人角色后才尝试撤回群友消息；权限变化或平台限制只记日志。
++        try:
++            if self.bot is not None:
++                member = await self.bot.get_group_member_info(group_id=self.origin.group_id, user_id=self.origin.self_id, no_cache=True)
++            else:
++                member = await self.group.get_group_member_info(self.origin.self_id)
++            if member.get("role") in {"owner", "admin"}:
++                self.track(getattr(event, "message_id", None))
++        except Exception as exc:
++            print(f"[交互清理] 无法确认机器人管理权限，仅清理自己的消息: {exc}")
++        await self.clear()
++
++    async def wait_event(self, *, timeout=120):
++        from nonebot_plugin_waiter import waiter
++
++        @waiter(waits=["message"], keep_session=True, block=True)
++        async def receive(event: GroupMessageEvent):
++            if self.matches(event):
++                return event
++
++        event = await receive.wait(timeout=timeout, default=None)
++        if event is not None:
++            await self.consume(event)
++        return event
++
++    def save_result(self, key, message):
++        self.results[key] = message
++
++    async def finish(self):
++        try:
++            if self.results:
++                await self.group.send_msg("⚙️ 设置已保存\n" + "\n".join(self.results.values()))
++        finally:
++            await self.clear()
+--- src/support/group.py.before
++++ src/support/group.py
+@@ -356,8 +356,23 @@
+     return await HtmlCardMaker(card_data).create_card()
+ 
+ 
+-async def run_flow(group: Any, flow: dict) -> None:
++async def run_flow(group: Any, flow: dict, _cleanup=None) -> None:
++    from .interaction_cleanup import InteractionCleanup
++
++    cleanup = _cleanup
++    owns_cleanup = False
++    if cleanup is None and flow.get("routes"):
++        from nonebot.matcher import current_event
++        try:
++            origin = current_event.get()
++        except LookupError:
++            origin = None
++        if origin is not None and getattr(origin, "group_id", None) == getattr(group, "group_id", None):
++            cleanup = InteractionCleanup(group, origin)
++            owns_cleanup = True
+     try:
++        if owns_cleanup:
++            await cleanup.consume(cleanup.origin)
+         routes = flow.get("routes", {})
+         card_data = dict(flow or {})
+         try:
+@@ -365,15 +380,21 @@
+         except Exception as exc:
+             print(exc)
+             fallback_text = format_card_fallback_text(card_data)
+-            await group.send_msg(fallback_text or "❌ 卡片渲染失败")
++            receipt = await group.send_msg(fallback_text or "❌ 卡片渲染失败")
+         else:
+-            await group.send_msg(result)
++            receipt = await group.send_msg(result)
+ 
+         if not routes:
+             return
++        if cleanup is not None:
++            cleanup.track(receipt)
+ 
+         timeout = flow.get("timeout", 60)
+-        response = await wait_for(timeout)
++        if cleanup is not None:
++            selected = await cleanup.wait_event(timeout=timeout)
++            response = selected.get_message().extract_plain_text().strip() if selected is not None else None
++        else:
++            response = await wait_for(timeout)
+         if not response or response.strip().lower() == "退出":
+             await group.send_msg("❌ 已取消")
+             return
+@@ -385,13 +406,16 @@
+ 
+         target = routes[cmd]
+         if isinstance(target, dict):
+-            await run_flow(group, target)
++            await run_flow(group, target, cleanup)
+             return
+ 
+         await target()
+     except Exception as exc:
+         print(exc)
+         await group.send_msg("❌ 操作超时或出错")
++    finally:
++        if owns_cleanup:
++            await cleanup.finish()
+ 
+ 
+ class NoneBotGroupGateway:
+@@ -451,13 +475,14 @@
+         msg: Any,
+         *,
+         at_user_id: int | None = None,
+-    ) -> None:
++    ) -> Any:
+         rendered_message = build_group_message(msg, at_user_id=at_user_id)
+         message_result = await self._bot().send_group_msg(group_id=group_id, message=rendered_message)
+         self._bridge_ai_output(group_id, rendered_message, message_result)
++        return message_result
+ 
+     async def delete_msg(self, message_id: int) -> None:
+-        await self._bot().delete_msg(message_id)
++        await self._bot().delete_msg(message_id=message_id)
+ 
+     async def set_msg(self, message_id: int) -> None:
+         await self._bot().set_essence_msg(message_id=message_id)
+@@ -636,7 +661,7 @@
+         return self.gateway.get_self_id()
+ 
+     async def send_msg(self, msg: Union[Message, str], *, at_user_id: int | None = None):
+-        await self.gateway.send_msg(self.group_id, msg, at_user_id=at_user_id)
++        return await self.gateway.send_msg(self.group_id, msg, at_user_id=at_user_id)
+ 
+     async def delete_msg(self, mid: int):
+         await self.gateway.delete_msg(mid)
+--- src/services/menu_navigation.py.before
++++ src/services/menu_navigation.py
+@@ -7,6 +7,7 @@
+ 
+ from src.support.core import Services
+ from src.support.group import render_card_message
++from src.support.interaction_cleanup import InteractionCleanup
+ 
+ 
+ SERVICE_CATEGORIES = (
+@@ -131,9 +132,11 @@
+     return await receive.wait(timeout=120, default=None)
+ 
+ 
+-async def _send_page(group, card):
++async def _send_page(group, card, cleanup=None):
+     if get_menu_output_mode(group) == "text":
+-        await group.send_msg(format_menu_text(card))
++        receipt = await group.send_msg(format_menu_text(card))
++        if cleanup is not None:
++            cleanup.track(receipt)
+         return True
+     try:
+         image = await render_card_message(card)
+@@ -141,11 +144,13 @@
+         print(f"[服务导航] 图片渲染失败: {exc}")
+         await group.send_msg("菜单图片生成失败，请稍后重试。")
+         return False
+-    await group.send_msg(image)
++    receipt = await group.send_msg(image)
++    if cleanup is not None:
++        cleanup.track(receipt)
+     return True
+ 
+ 
+-async def _navigate(manager, group, event, matcher, initial_service=None):
++async def _navigate(manager, group, event, matcher, initial_service=None, cleanup=None):
+     from src.services import SERVICE_CLASS_IMPORTS
+     from src.services.registry import run_service
+ 
+@@ -201,12 +206,14 @@
+             entries = [{"title": name, "description": "、".join(stype.chinese_name.removesuffix("服务") for stype in types)} for name, types in categories]
+ 
+         card, page = build_page(title, path, entries, page, notice)
+-        if not await _send_page(group, card):
++        if not await _send_page(group, card, cleanup):
+             return
+         notice = ""
+         selected_event = await wait_menu_event(event)
+         if selected_event is None:
+             return
++        if cleanup is not None:
++            await cleanup.consume(selected_event)
+         choice = selected_event.get_message().extract_plain_text().strip()
+         if choice == "退出" or (choice == "0" and category_index is None and service_type is None):
+             return
+@@ -260,9 +267,11 @@
+             argument = Message()
+             if service._should_prompt_for_arg(command):
+                 prompt = {"template": "service_tree", "title": command.cmd, "subtitle": " / ".join(["群服务", *path]), "text": command.desc or "请输入操作参数。", "footer": "发送参数继续 · 退出 结束", "card_width": 720, "card_min_height": 0}
+-                if not await _send_page(group, prompt):
++                if not await _send_page(group, prompt, cleanup):
+                     return
+                 argument_event = await wait_menu_event(event, arguments=True)
++                if cleanup is not None and argument_event is not None:
++                    await cleanup.consume(argument_event)
+                 if argument_event is None or argument_event.get_message().extract_plain_text().strip() == "退出":
+                     return
+                 selected_event = argument_event
+@@ -282,14 +291,21 @@
+     if previous is not None and previous is not task:
+         previous.cancel()
+     _sessions[key] = task
++    cleanup = None
+     try:
+         group = manager.get_group(event.group_id, self_id=event.self_id)
++        cleanup = InteractionCleanup(group, event)
++        await cleanup.consume(event)
+         if settings:
+             from .settings_navigation import navigate_settings
+ 
+-            await navigate_settings(manager, group, event, initial_service)
++            await navigate_settings(manager, group, event, initial_service, cleanup=cleanup)
+         else:
+-            await _navigate(manager, group, event, matcher, initial_service)
++            await _navigate(manager, group, event, matcher, initial_service, cleanup=cleanup)
+     finally:
+-        if _sessions.get(key) is task:
+-            _sessions.pop(key, None)
++        try:
++            if cleanup is not None:
++                await cleanup.finish()
++        finally:
++            if _sessions.get(key) is task:
++                _sessions.pop(key, None)
+--- src/services/settings_navigation.py.before
++++ src/services/settings_navigation.py
+@@ -7,7 +7,7 @@
+ )
+ 
+ 
+-async def _edit_option(group, origin, service, option, path):
++async def _edit_option(group, origin, service, option, path, cleanup=None):
+     lines = [f"当前值：{service.format_config_option_value(option)}"]
+     if option.description:
+         lines.append(option.description)
+@@ -32,11 +32,13 @@
+         "text": "\n".join(lines), "footer": "发送新值保存 · 返回 取消编辑 · 退出 结束",
+         "card_width": 720, "card_min_height": 0,
+     }
+-    if not await _send_page(group, card):
++    if not await _send_page(group, card, cleanup):
+         return None
+     selected = await wait_menu_event(origin, arguments=True)
+     if selected is None:
+         return None
++    if cleanup is not None:
++        await cleanup.consume(selected)
+     raw = selected.get_message().extract_plain_text().strip()
+     if raw == "退出":
+         return None
+@@ -52,10 +54,13 @@
+     except Exception as exc:
+         print(f"[服务设置] 配置项更新失败: {exc}")
+         return "配置项更新失败，请稍后重试。"
+-    return f"{option.title}已更新为：{service.format_config_option_value(option)}"
+-
+-
+-async def navigate_settings(manager, group, origin, initial_service=None):
++    notice = f"{option.title}已更新为：{service.format_config_option_value(option)}"
++    if cleanup is not None:
++        cleanup.save_result((service.service_type, option.key), f"{service.service_type.chinese_name} · {notice}")
++    return notice
++
++
++async def navigate_settings(manager, group, origin, initial_service=None, *, cleanup=None):
+     if not _is_menu_admin(origin):
+         await group.send_msg("仅群主或管理员可使用设置。")
+         return
+@@ -115,12 +120,14 @@
+                 if section and not entries:
+                     notice = (notice + "\n" if notice else "") + "当前没有可配置项。"
+         card, page = build_page(title, path, entries, page, notice, root_title="群设置")
+-        if not await _send_page(group, card):
++        if not await _send_page(group, card, cleanup):
+             return
+         notice = ""
+         selected = await wait_menu_event(origin)
+         if selected is None:
+             return
++        if cleanup is not None:
++            await cleanup.consume(selected)
+         choice = selected.get_message().extract_plain_text().strip()
+         if not _is_menu_admin(selected):
+             return
+@@ -151,6 +158,8 @@
+             continue
+         if display_settings:
+             notice = set_output_mode(group, selected, index)
++            if cleanup is not None:
++                cleanup.save_result("menu_display", "菜单显示：" + ("文字" if index == 0 else "图片"))
+         elif service_type is None:
+             if category is None:
+                 if index == len(categories):
+@@ -165,6 +174,8 @@
+             enabled = not service.is_feature_enabled(command.handler_name, default=True)
+             service.set_feature_enabled(command.handler_name, enabled)
+             notice = f"{command.cmd}已{'开启' if enabled else '关闭'}。"
++            if cleanup is not None:
++                cleanup.save_result((service_type, command.handler_name), f"{service_type.chinese_name} · {notice}")
+         elif section == "config":
+             if config_group is None:
+                 config_group = groups[index]
+@@ -175,11 +186,13 @@
+                     try:
+                         service.apply_config_option_value(option.key, not bool(service.get_config_option_value(option)))
+                         notice = f"{option.title}已更新为：{service.format_config_option_value(option)}"
++                        if cleanup is not None:
++                            cleanup.save_result((service_type, option.key), f"{service_type.chinese_name} · {notice}")
+                     except Exception as exc:
+                         print(f"[服务设置] 配置项更新失败: {exc}")
+                         notice = "配置项更新失败，请稍后重试。"
+                 else:
+-                    notice = await _edit_option(group, origin, service, option, path)
++                    notice = await _edit_option(group, origin, service, option, path, cleanup)
+                     if notice is None:
+                         return
+         elif index == 0:
+@@ -188,6 +201,8 @@
+             try:
+                 changed = await service.toggle_service(enabled, check_admin=requires_admin, notify=False)
+                 notice = f"服务已{'开启' if enabled else '关闭'}。" if changed else "未能切换，请确认机器人拥有所需权限。"
++                if changed and cleanup is not None:
++                    cleanup.save_result((service_type, "enabled"), f"{service_type.chinese_name} · {notice}")
+             except Exception as exc:
+                 print(f"[服务设置] 总开关更新失败: {exc}")
+                 notice = "服务开关更新失败，请稍后重试。"
+--- src/services/base.py.before
++++ src/services/base.py
+@@ -367,8 +367,20 @@
+         if "arg" in params:
+             arg_text = ""
+             if self._should_prompt_for_arg(command):
+-                await self.group.send_msg("请输入参数内容（60 秒内），或输入“退出”取消。")
+-                response = await wait_for(60)
++                from src.support.interaction_cleanup import InteractionCleanup
++
++                cleanup = InteractionCleanup(self.group, event) if event is not None and getattr(event, "group_id", None) else None
++                try:
++                    receipt = await self.group.send_msg("请输入参数内容（60 秒内），或输入“退出”取消。")
++                    if cleanup is not None:
++                        cleanup.track(receipt)
++                        selected = await cleanup.wait_event(timeout=60)
++                        response = selected.get_message().extract_plain_text().strip() if selected is not None else None
++                    else:
++                        response = await wait_for(60)
++                finally:
++                    if cleanup is not None:
++                        await cleanup.finish()
+                 if not response or response.strip().lower() == "退出":
+                     await self.group.send_msg("❌ 已取消。")
+                     return None
+--- src/vendors/nonebot_plugin_multincm/interaction/commands/search.py.before
++++ src/vendors/nonebot_plugin_multincm/interaction/commands/search.py
+@@ -5,11 +5,12 @@
+ from cookit.nonebot.alconna import RecallContext
+ from nonebot import logger, on_command
+ from nonebot.adapters import Message as BaseMessage
+-from nonebot.matcher import Matcher, current_matcher
++from nonebot.matcher import Matcher, current_matcher, current_bot, current_event
+ from nonebot.params import ArgPlainText, CommandArg, EventMessage
+ from nonebot.typing import T_State
+ from nonebot_plugin_alconna.uniseg import OriginalUniMsg, Reply, UniMessage
+ from nonebot_plugin_waiter import prompt
++from src.support.interaction_cleanup import InteractionCleanup
+ 
+ from ...config import config
+ from ...data_source import (
+@@ -47,6 +48,15 @@
+         matcher = current_matcher.get()
+ 
+     recall = RecallContext(delay=config.delete_msg_delay)
++    origin = current_event.get()
++    cleanup = InteractionCleanup(None, origin, bot=current_bot.get()) if getattr(origin, "group_id", None) else None
++
++    async def send_step(message):
++        if cleanup is None:
++            return await recall.send(message)
++        receipt = await UniMessage(message).send()
++        cleanup.track(receipt)
++        return receipt
+ 
+     async def handle(result: GeneralSongOrList) -> GeneralSongList:
+         if isinstance(result, BaseSong):
+@@ -59,7 +69,7 @@
+         result: GeneralSongListPage,
+     ) -> GeneralSongList:
+         try:
+-            await recall.send(UniMessage.image(raw=await render_list_resp(result)))
++            await send_step(UniMessage.image(raw=await render_list_resp(result)))
+         except Exception:
+             logger.exception(f"Failed to render page image for {result}")
+             await matcher.finish("图片渲染失败，请检查后台输出")
+@@ -73,10 +83,14 @@
+                 illegal_counter >= config.illegal_cmd_limit
+             ):
+                 await matcher.finish("非法指令次数过多，已自动退出选择")
+-            await recall.send(message)
++            await send_step(message)
+ 
+         while True:
+-            msg = await prompt("")
++            if cleanup is not None:
++                selected_event = await cleanup.wait_event()
++                msg = selected_event.get_message() if selected_event is not None else None
++            else:
++                msg = await prompt("")
+             if msg is None:
+                 await matcher.finish("等待超时，已退出选择")
+             msg = msg.extract_plain_text().strip().lower()
+@@ -144,7 +158,7 @@
+         with warning_suppress(f"Failed to construct info for {song_list}"):
+             msg = await construct_info_msg(song_list, tip_command=False)
+             with warning_suppress(f"Failed to send info for {song_list}"):
+-                await recall.send(msg)
++                await send_step(msg)
+ 
+     async def main():
+         song_list = await handle_page(None, result)
+@@ -164,9 +178,13 @@
+                 await send_info(song_list)
+ 
+     try:
++        if cleanup is not None:
++            await cleanup.consume(origin)
+         await main()
+     finally:
+-        if config.delete_msg:
++        if cleanup is not None:
++            await cleanup.clear()
++        elif config.delete_msg:
+             asyncio.create_task(recall.recall())
+ 
+ 
+@@ -187,7 +205,24 @@
+     if arg_ok:
+         matcher.set_arg(KEY_KEYWORD, arg)
+     else:
+-        await matcher.pause("请发送你要搜索的内容，或发送 0 退出搜索")
++        origin = current_event.get()
++        if not getattr(origin, "group_id", None):
++            await matcher.pause("请发送你要搜索的内容，或发送 0 退出搜索")
++        cleanup = InteractionCleanup(None, origin, bot=current_bot.get())
++        try:
++            await cleanup.consume(origin)
++            cleanup.track(await matcher.send("请发送你要搜索的内容，或发送 0 退出搜索"))
++            selected = await cleanup.wait_event()
++            if selected is None:
++                await matcher.finish("等待超时，已退出搜索")
++            text = selected.get_message().extract_plain_text().strip()
++            if text.lower() in EXIT_COMMAND:
++                await matcher.finish("已退出搜索")
++            if not text:
++                await matcher.finish("输入无效，退出搜索")
++            matcher.set_arg(KEY_KEYWORD, selected.get_message())
++        finally:
++            await cleanup.clear()
+ 
+ 
+ async def search_handler_1(matcher: Matcher, message: BaseMessage = EventMessage()):

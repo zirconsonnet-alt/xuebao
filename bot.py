@@ -71,6 +71,7 @@ _load_runtime_env()
 os.chdir(BASE_DIR)
 nonebot.init()
 driver = nonebot.get_driver()
+driver.config.command_start = set(driver.config.command_start) | {"*", "/"}
 driver.register_adapter(OneBotV11Adapter)
 nonebot.load_from_toml("pyproject.toml")
 import src.app  # noqa: F401

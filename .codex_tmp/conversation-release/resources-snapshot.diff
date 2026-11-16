@@ -1,0 +1,9 @@
+--- 
++++ 
+@@ -12,5 +12,5 @@
+     candidates = [requested] if requested.is_absolute() else [root / requested for root in roots]
+     for candidate in candidates:
+         if candidate.is_file():
+-            return str(candidate)
++            return str(candidate.resolve())
+     return str(candidates[0])

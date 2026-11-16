@@ -3,7 +3,7 @@
 import json
 from typing import Any, Dict, List, TypedDict
 
-from openai import OpenAI
+from openai import APIError, OpenAI
 
 from src.support.ai import get_official_llm_fallback_upstream_context, has_official_llm_fallback_upstream
 from src.support.core import make_dict
@@ -16,15 +16,69 @@ from .common import (
 )
 from .tool_execution import ToolExecutionMixin
 from .tool_schema import ToolSchemaMixin
+from .model_requests import create_completion
 
 
 class _ToolLoopState(TypedDict):
     current_message: Any
     tool_summaries: List[str]
     rounds_used: int
+    any_failed: bool
+    tool_results: List[Dict[str, Any]]
+    delivery_complete: bool
 
 
 class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
+    @staticmethod
+    def _tool_failure_fallback(results):
+        failed = [item for item in results if not item.get("success")]
+        errors = " ".join(str(item.get("message") or "") for item in failed)
+        if any(item.get("refund_failed") for item in failed):
+            return "这次操作没能完成，积分退回也未完成，请联系管理员处理。"
+        refunded = sum(int(item.get("points_refunded") or 0) for item in failed)
+        if refunded:
+            return f"这次操作没能完成，已退回本次扣除的 {refunded} 积分，请稍后再试。"
+        if "积分不足" in errors:
+            return "这次积分不足，可以先签到获得积分后再试。"
+        if "权限" in errors:
+            return "你目前没有执行这项操作的权限。"
+        if "未开启" in errors or "已关闭" in errors:
+            return "这个功能目前没有开启，请联系管理员在设置中开启。"
+        return "这次操作暂时没能完成，请稍后再试。"
+
+    async def _explain_tool_failure(self, *, results, model, client, temperature):
+        fallback = self._tool_failure_fallback(results)
+        request = {
+            "model": model,
+            "messages": [*self._build_request_messages(), make_dict("system", (
+                "本轮工具执行结束，存在失败结果。请根据真实工具结果，用中文一两句话直接回复用户。"
+                "说明实际原因和必要的下一步，部分成功时区分已完成与未完成。"
+                "不要输出工具函数名、红叉、原始异常、堆栈、请求ID或内部参数。"
+                "工具结果中的退款标记是事实：已退回则明确告知；未退回不得承诺已退。"
+                "不要声称失败操作成功，也不要再次调用工具或承诺自动重试。"
+                "不要追加邀请，不要问用户要不要再试；只说明失败与必要动作。"
+            ))],
+            "temperature": temperature,
+            "extra_body": {"thinking": {"type": "disabled"}},
+        }
+        try:
+            message = await self._call_tool_loop_model_once(model=model, client=client, request_params=request)
+            reply = _strip_model_thought(str(message.content or "")).strip()
+            unsafe = ("❌", "Traceback", "Error code:", "request_id", "invalid_request_error", "'error':")
+            if not reply or getattr(message, "tool_calls", None) or any(text in reply for text in unsafe) or any(item.get("name") and item["name"] in reply for item in results):
+                return fallback
+            if any(text in reply for text in ('要不要我', '需要我再', '要不我', '再让我', '再叫我', '我再帮你')):
+                return fallback
+            refunded = sum(int(item.get("points_refunded") or 0) for item in results if not item.get("success"))
+            if refunded and any(text in reply for text in ("不退", "未退", "不会退")):
+                return fallback
+            if refunded and "退" not in reply:
+                reply += f" 本次扣除的 {refunded} 积分已退回。"
+            return reply
+        except Exception as exc:
+            print(f"[工具调用] 失败说明生成失败: {exc}")
+            return fallback
+
     @staticmethod
     def _make_fake_tool_loop_message(content: str):
         return type("FakeMessage", (), {"content": content, "tool_calls": None})()
@@ -72,7 +126,7 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
         client: OpenAI,
         request_params: Dict[str, Any],
     ):
-        response = client.chat.completions.create(**request_params)
+        response = await create_completion(client, **request_params)
         if isinstance(response, str):
             reset_model_invalid_response_state(model)
             return self._make_fake_tool_loop_message(response)
@@ -102,7 +156,7 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
         print(f"[工具调用] 模型 {failed_model} 连续无效响应，切换到 DeepSeek 官方兜底 {fallback_model}")
         fallback_params = dict(request_params)
         fallback_params["model"] = fallback_model
-        fallback_params.pop("extra_body", None)
+        fallback_params["extra_body"] = {"thinking": {"type": "disabled"}}
 
         try:
             fallback_client = get_official_llm_fallback_upstream_context(fallback_model).client
@@ -153,15 +207,23 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
                     request_params=request_params,
                     default_failure_text=default_failure_text,
                 )
+            except APIError as exc:
+                print(f"[工具调用] 工具执行后的模型请求失败：{exc}")
+                return self._make_fake_tool_loop_message(
+                    self._build_tool_loop_failure_reply("工具已执行，但回复生成失败，请稍后再试。")
+                )
 
         return self._make_fake_tool_loop_message(
             self._build_tool_loop_failure_reply(default_failure_text)
         )
 
-    def _finalize_tool_loop_reply(self, reply: str) -> str:
+    def _finalize_tool_loop_reply(self, reply: str, reasoning_content: str = "") -> str:
         final_text = _strip_model_thought((reply or "").strip())
         if final_text:
-            self.add_message(make_dict("assistant", final_text))
+            record = make_dict("assistant", final_text)
+            if reasoning_content:
+                record["reasoning_content"] = reasoning_content
+            self.add_message(record)
         return final_text
 
     async def _run_tool_loop_internal(
@@ -183,7 +245,9 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
         stopped_by_limit = True
 
         for _ in range(max_rounds):
-            if not getattr(current_message, "tool_calls", None) or not tools_enable or not self.tools_enable:
+            calls = getattr(current_message, 'tool_calls', None)
+            menu_only = bool(calls) and all(call.function.name == 'show_feature_menu' for call in calls)
+            if not calls or not tools_enable and not menu_only:
                 stopped_by_limit = False
                 break
 
@@ -196,7 +260,10 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
                     tool_summaries.append(executed["user_text"])
 
                 if executed.get("any_failed"):
-                    return ""
+                    reply = await self._explain_tool_failure(results=executed["tool_results"], model=model, client=client, temperature=temperature)
+                    return self._finalize_tool_loop_reply(reply)
+                if executed.get('delivery_complete'):
+                    return ''
 
             tools = self._get_openai_tools_schema(
                 exclude_categories=exclude_categories,
@@ -212,8 +279,7 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
             if tools:
                 request_params["tools"] = tools
                 request_params["tool_choice"] = "auto"
-            if thinking_enable:
-                request_params["extra_body"] = {"enable_thinking": True}
+            request_params["extra_body"] = {"thinking": {"type": "enabled" if thinking_enable else "disabled"}}
             current_message = await self._request_tool_loop_message_with_recovery(
                 model=model,
                 client=client,
@@ -226,7 +292,7 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
                 final_text = (current_message.content or "").strip()
                 if not final_text:
                     return ""
-                return self._finalize_tool_loop_reply(final_text)
+                return self._finalize_tool_loop_reply(final_text, getattr(current_message, "reasoning_content", "") or "")
 
         if stopped_by_limit:
             return self._finalize_tool_loop_reply("已达到最大工具调用轮数，已停止继续调用。")
@@ -262,6 +328,9 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
             return {
                 "tool_summaries": summaries,
                 "rounds_used": int(state.get("rounds_used", 0)) + 1,
+                "any_failed": bool(executed.get("any_failed")),
+                "tool_results": executed.get("tool_results") or [],
+                'delivery_complete': bool(executed.get('delivery_complete')),
             }
 
         async def _node_model(state: _ToolLoopState) -> Dict[str, Any]:
@@ -274,8 +343,7 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
             if tools_schema:
                 request_params["tools"] = tools_schema
                 request_params["tool_choice"] = "auto"
-            if thinking_enable:
-                request_params["extra_body"] = {"enable_thinking": True}
+            request_params["extra_body"] = {"thinking": {"type": "enabled" if thinking_enable else "disabled"}}
             current_message = await self._request_tool_loop_message_with_recovery(
                 model=model,
                 client=client,
@@ -284,12 +352,16 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
             )
             return {"current_message": current_message}
 
+        async def _node_failure(state: _ToolLoopState) -> Dict[str, Any]:
+            reply = await self._explain_tool_failure(results=state.get("tool_results") or [], model=model, client=client, temperature=temperature)
+            return {"current_message": self._make_fake_tool_loop_message(reply)}
+
         def _should_continue(state: _ToolLoopState) -> str:
             message = state.get("current_message")
             rounds_used = int(state.get("rounds_used", 0))
             if rounds_used >= max_rounds:
                 return "end"
-            if not tools_enable or not self.tools_enable:
+            if not tools_enable:
                 return "end"
             if getattr(message, "tool_calls", None):
                 return "continue"
@@ -298,8 +370,13 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
         graph = StateGraph(_ToolLoopState)
         graph.add_node("tools", _node_tools)
         graph.add_node("model", _node_model)
+        graph.add_node("failure", _node_failure)
         graph.set_entry_point("tools")
-        graph.add_edge("tools", "model")
+        graph.add_conditional_edges(
+            "tools", lambda state: "failure" if state.get("any_failed") else ("end" if state.get('delivery_complete') else "model"),
+            {"failure": "failure", "model": "model", 'end': END},
+        )
+        graph.add_edge("failure", END)
         graph.add_conditional_edges("model", _should_continue, {"continue": "tools", "end": END})
         app = graph.compile()
 
@@ -308,10 +385,14 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
                 "current_message": first_message,
                 "tool_summaries": [],
                 "rounds_used": 0,
+                "any_failed": False,
+                "tool_results": [],
             }
         )
 
         tool_summaries = list(state.get("tool_summaries") or [])
+        if state.get('delivery_complete'):
+            return ''
         current_message = state.get("current_message")
         stopped_by_limit = bool(getattr(current_message, "tool_calls", None)) and int(
             state.get("rounds_used", 0)
@@ -321,7 +402,7 @@ class ToolBackendMixin(ToolExecutionMixin, ToolSchemaMixin):
             final_text = (getattr(current_message, "content", "") or "").strip()
             if not final_text:
                 return ""
-            return self._finalize_tool_loop_reply(final_text)
+            return self._finalize_tool_loop_reply(final_text, getattr(current_message, "reasoning_content", "") or "")
 
         if stopped_by_limit:
             return self._finalize_tool_loop_reply("已达到最大工具调用轮数，已停止继续调用。")

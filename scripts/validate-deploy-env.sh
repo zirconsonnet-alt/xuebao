@@ -69,4 +69,16 @@ case "$(read_env_value XUEBAO_BACKUP_ON_DEPLOY true)" in
   *) fail "XUEBAO_BACKUP_ON_DEPLOY must be true or false." ;;
 esac
 
+OPS_PANEL_BIND="$(read_env_value OPS_PANEL_BIND 127.0.0.1)"
+OPS_PANEL_PORT="$(read_env_value OPS_PANEL_PORT 8787)"
+
+[ "$OPS_PANEL_BIND" != "0.0.0.0" ] || fail "OPS_PANEL_BIND must not be 0.0.0.0. Use 127.0.0.1 or the server Tailscale IP."
+
+case "$OPS_PANEL_PORT" in
+  ''|*[!0-9]*) fail "OPS_PANEL_PORT must be a number." ;;
+  *) ;;
+esac
+
+[ -S /var/run/docker.sock ] || fail "/var/run/docker.sock is required for ops-panel container controls."
+
 printf 'Deployment environment validation passed.\n'

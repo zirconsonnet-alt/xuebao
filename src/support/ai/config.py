@@ -10,8 +10,11 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict
+
+from ..llm_policy import DEFAULT_LLM_MODEL
 
 AI_CONFIG_DIR = Path("config")
 AI_RUNTIME_CONFIG_PATH = AI_CONFIG_DIR / "ai_support.json"
@@ -21,7 +24,7 @@ _RUNTIME_DEFAULTS: Dict[str, Any] = {
     "default_temperature": 1.0,
     "tool_max_rounds": 3,
     "tool_orchestrator": "langgraph",
-    "official_llm_fallback_model": "deepseek-chat",
+    "official_llm_fallback_model": DEFAULT_LLM_MODEL,
     "mcp_servers": [],
     "max_msg_count": 40,
     "max_total_length": 32000,
@@ -56,7 +59,7 @@ _SECRETS_DEFAULTS: Dict[str, Any] = {
     "modelscope_base_url": "https://api-inference.modelscope.cn/v1",
     "anthropic_api_key": "",
     "anthropic_base_url": "",
-    "deepseek_api_key": "sk-9cec2901a76b4cc1823c35991fdcccc6",
+    "deepseek_api_key": "",
     "deepseek_base_url": "https://api.deepseek.com",
     "fetch_answers_cookie": "",
 }
@@ -226,6 +229,8 @@ def load_ai_secrets_config() -> Dict[str, Any]:
     normalized = _normalize_secrets_config(raw)
     if normalized != raw or not AI_SECRETS_CONFIG_PATH.exists():
         _write_json_dict(AI_SECRETS_CONFIG_PATH, normalized)
+    if not normalized["deepseek_api_key"].strip():
+        normalized["deepseek_api_key"] = os.getenv("DEEPSEEK_API_KEY", "").strip()
     return normalized
 
 

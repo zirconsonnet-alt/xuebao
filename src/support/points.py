@@ -3,6 +3,9 @@
 from typing import Any
 
 
+IMAGE_GENERATION_POINTS_COST = 1
+
+
 def normalize_points_cost(raw_value: Any) -> int:
     try:
         return max(0, int(raw_value or 0))

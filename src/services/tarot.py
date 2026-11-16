@@ -65,7 +65,10 @@ class TarotService(BaseService):
 
         bot = self.group.gateway._bot() if hasattr(self.group.gateway, "_bot") else nonebot.get_bot()
         if group_id:
+            from src.support.tool_delivery import quoted_message, record_delivery
+            message = quoted_message(message)
             message_result = await bot.send_group_msg(group_id=group_id, message=message)
+            record_delivery(message_result, kind='image')
             record_group_media_output(
                 group_id,
                 text=reply_text,
@@ -93,7 +96,7 @@ class TarotService(BaseService):
                 image_bytes=image_bytes,
                 image_base64=image_base64,
             )
-            return {"success": True, "message": f"已为用户抽取塔罗牌「{card_name}」并发送", "data": {"card_name": card_name, "meaning_up": card_meaning_up, "meaning_down": card_meaning_down}}
+            return {"success": True, "delivered": True, "message": f"已为用户抽取塔罗牌「{card_name}」并发送", "data": {"card_name": card_name, "meaning_up": card_meaning_up, "meaning_down": card_meaning_down}}
         except Exception as exc:
             return {"success": False, "message": f"塔罗牌功能出错: {exc}"}
 
@@ -122,7 +125,7 @@ class TarotService(BaseService):
                 image_bytes=image_bytes,
                 image_base64=image_base64,
             )
-            return {"success": True, "message": f"已为用户发送今日运势，运势指数 {fortune_score}", "data": {"card_name": card_name, "fortune_score": fortune_score, "fortune_description": fortune_description}}
+            return {"success": True, "delivered": True, "message": f"已为用户发送今日运势，运势指数 {fortune_score}", "data": {"card_name": card_name, "fortune_score": fortune_score, "fortune_description": fortune_description}}
         except Exception as exc:
             return {"success": False, "message": f"运势功能出错: {exc}"}
 
@@ -161,7 +164,7 @@ class TarotService(BaseService):
                 image_bytes=image_bytes,
                 image_base64=image_base64,
             )
-            return {"success": True, "message": f"已发送「{result_card_name}」的详细解读", "data": {"card_name": result_card_name, "description": card_description}}
+            return {"success": True, "delivered": True, "message": f"已发送「{result_card_name}」的详细解读", "data": {"card_name": result_card_name, "description": card_description}}
         except Exception as exc:
             return {"success": False, "message": f"塔罗牌解读功能出错: {exc}"}
 

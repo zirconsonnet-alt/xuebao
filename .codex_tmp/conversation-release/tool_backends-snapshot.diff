@@ -1,0 +1,11 @@
+--- 
++++ 
+@@ -67,7 +67,7 @@
+             unsafe = ("❌", "Traceback", "Error code:", "request_id", "invalid_request_error", "'error':")
+             if not reply or getattr(message, "tool_calls", None) or any(text in reply for text in unsafe) or any(item.get("name") and item["name"] in reply for item in results):
+                 return fallback
+-            if any(text in reply for text in ('要不要我', '需要我再', '要不我')):
++            if any(text in reply for text in ('要不要我', '需要我再', '要不我', '再让我', '再叫我', '我再帮你')):
+                 return fallback
+             refunded = sum(int(item.get("points_refunded") or 0) for item in results if not item.get("success"))
+             if refunded and any(text in reply for text in ("不退", "未退", "不会退")):

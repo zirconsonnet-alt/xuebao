@@ -14,6 +14,7 @@ from src.support.core import (
     ai_tool,
 )
 from src.support.group import Group
+from src.support.points import IMAGE_GENERATION_POINTS_COST
 
 from .api import VisionApiMixin
 
@@ -269,7 +270,7 @@ class VisionToolMixin(VisionApiMixin):
         category="vision",
         triggers=["画图", "生成图片", "画一张", "创作图像", "帮我画"],
         input_model=GenerateImageInput,
-        points_cost=5,
+        points_cost=IMAGE_GENERATION_POINTS_COST,
         points_reason="vision_generate_image",
         points_insufficient_message=(
             "❌ 积分不足，无法生成图片。\n"
@@ -278,63 +279,19 @@ class VisionToolMixin(VisionApiMixin):
             "提示：可以先发送“签到”获取积分。"
         ),
     )
-    async def generate_image_core(
-        self,
-        user_id: int,
-        group_id: int,
-        prompt: str = "",
-        **kwargs,
-    ) -> Dict[str, Any]:
-        if not prompt:
-            return {"success": False, "message": "未提供图片描述"}
-
-        success, result = await self._generate_image_api(prompt)
-        if not success:
-            return {"success": False, "message": result}
-
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(result) as response:
-                    if response.status != 200:
-                        return {
-                            "success": False,
-                            "message": f"图片下载失败: HTTP {response.status}",
-                            "data": {"image_url": result},
-                        }
-                    image_bytes = await response.read()
-                    msg = UniMessage.text("图片已生成并发送\n")
-                    msg += UniMessage.image(raw=image_bytes)
-                    receipt = await msg.send()
-                    from src.services._ai.message_bridge import record_group_media_output
-
-                    record_group_media_output(
-                        group_id,
-                        text="图片已生成并发送",
-                        image_bytes_list=[image_bytes],
-                        message_result=receipt,
-                    )
-        except Exception as exc:
-            error_str = str(exc)
-            if "Timeout" in error_str or "timeout" in error_str:
-                return {
-                    "success": True,
-                    "message": "图片已生成并发送（发送确认超时，但图片应该已送达）",
-                    "data": {"prompt": prompt, "image_url": result},
-                }
-            return {
-                "success": False,
-                "message": f"图片生成成功但发送失败: {exc}",
-                "data": {"image_url": result},
-            }
-
-        return {
-            "success": True,
-            "message": "图片已生成并发送",
-            "data": {
-                "prompt": prompt,
-                "image_url": result,
-            },
-        }
+    async def generate_image_core(self, user_id: int, group_id: int, prompt: str = "", **kwargs) -> Dict[str, Any]:
+        if not str(prompt).strip():
+            return {'success': False, 'message': '未提供图片描述'}
+        context = kwargs.get('_tool_context') or {}
+        charge = (context.get('_points_charges') or {}).get('generate_image')
+        if charge is None:
+            return {'success': False, 'message': '未确认绘画积分扣款，暂时无法接收任务'}
+        from .image_jobs import submit_image_job
+        return await submit_image_job(
+            self.group, user_id=user_id, self_id=kwargs.get('self_id') or self.group.self_id,
+            message_id=kwargs.get('message_id', 0), prompt=prompt, charge_key=charge[1],
+            generate=self._generate_image_api, submission=context.setdefault('_image_submission', {}),
+        )
 
 
 __all__ = ["VisionToolMixin"]

@@ -77,13 +77,14 @@ fi
 info "Building bot image..."
 compose build bot
 
-info "Starting bot service..."
-compose up -d bot
+info "Starting bot and ops-panel services..."
+compose up -d bot ops-panel
 
-if compose ps --status running bot | grep -q "bot"; then
+if compose ps --status running bot | grep -q "bot" && compose ps --status running ops-panel | grep -q "ops-panel"; then
   info "Deployment succeeded. Inspect status with: docker compose ps"
   info "Inspect logs with: docker compose logs --tail=100 bot"
+  info "Inspect ops-panel logs with: docker compose logs --tail=100 ops-panel"
 else
-  compose ps bot >&2 || true
-  fail "bot service is not running after deployment."
+  compose ps bot ops-panel >&2 || true
+  fail "bot or ops-panel service is not running after deployment."
 fi

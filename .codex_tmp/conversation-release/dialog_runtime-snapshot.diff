@@ -1,0 +1,29 @@
+--- 
++++ 
+@@ -133,7 +133,7 @@
+         except Exception:
+             return None
+ 
+-    async def quote_target_available(self, message_id):
++    async def quote_target_available(self, message_id, *, allow_bot=False):
+         runtime_bot = self._get_runtime_bot()
+         if runtime_bot is None:
+             return False
+@@ -144,14 +144,14 @@
+             if original.get('group_id') and int(original['group_id']) != int(self.server_id):
+                 return False
+             sender_id = int((original.get('sender') or {}).get('user_id') or 0)
+-            return bool(sender_id and sender_id != int(runtime_bot.self_id))
++            return bool(sender_id and (allow_bot or sender_id != int(runtime_bot.self_id)))
+         except Exception:
+             return False
+ 
+-    async def send_quoted_text(self, text, message_id):
++    async def send_quoted_text(self, text, message_id, *, allow_bot=False):
+         """自主回复只走 QQ 原生引用，引用或发送失败就放弃。"""
+         runtime_bot = self._get_runtime_bot()
+-        if runtime_bot is None or not await self.quote_target_available(message_id):
++        if runtime_bot is None or not await self.quote_target_available(message_id, allow_bot=allow_bot):
+             return None
+         try:
+             receipt = await runtime_bot.send_group_msg(group_id=int(self.server_id), message=Message(MessageSegment.reply(int(message_id))) + MessageSegment.text(str(text)))

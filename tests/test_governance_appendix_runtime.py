@@ -123,7 +123,7 @@ def test_show_status_reports_current_law_regime() -> None:
 
         assert group.sent_messages
         status_text = group.sent_messages[-1]
-        assert "现行法版本：群宪法及条例（建议修订稿 v2）" in status_text
+        assert "现行法版本：群宪法及治理条例" in status_text
         assert "现行法生效：2030-01-01 00:00" in status_text
         assert "生效前已完成程序原则上不溯及既往" in status_text
     finally:

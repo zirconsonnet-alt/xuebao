@@ -3,6 +3,7 @@ from typing import Any, Callable, Coroutine, Dict, Optional, Tuple
 
 from .core import Services
 from .db import GroupDatabase
+from .timezone import BOT_TIMEZONE
 
 
 SCHEDULER_STATE_SCOPE = "scheduler"
@@ -29,7 +30,10 @@ def is_expired_once_schedule(
     except ValueError:
         return False
 
-    current_minute = (now or datetime.now()).replace(second=0, microsecond=0)
+    current_time = now if now is not None else datetime.now(BOT_TIMEZONE)
+    if current_time.tzinfo is not None:
+        current_time = current_time.astimezone(BOT_TIMEZONE)
+    current_minute = current_time.replace(tzinfo=None, second=0, microsecond=0)
     return scheduled_at < current_minute
 
 

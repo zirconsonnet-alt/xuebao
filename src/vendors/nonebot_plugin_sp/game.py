@@ -68,13 +68,13 @@ class TurtleSoupGame:
         question_matcher.append_handler(self.handle_question)
         answer_matcher = on_message(rule=self.answer_rule(), priority=0, block=False)
         answer_matcher.append_handler(self.handle_host_answer)
-        close_matcher = on_command("结束", priority=0, block=True)
+        close_matcher = on_command("结束", rule=self.command_rule(), priority=0, block=True)
         close_matcher.append_handler(self.close_game_handler)
-        recorder_matcher = on_command("线索", priority=0, block=True)
+        recorder_matcher = on_command("线索", rule=self.command_rule(), priority=0, block=True)
         recorder_matcher.append_handler(self.recorder_handler)
-        soup_matcher = on_command("汤面", priority=0, block=True)
+        soup_matcher = on_command("汤面", rule=self.command_rule(), priority=0, block=True)
         soup_matcher.append_handler(self.soup_handler)
-        hint_matcher = on_command("提示", priority=0, block=True)
+        hint_matcher = on_command("提示", rule=self.command_rule(), priority=0, block=True)
         hint_matcher.append_handler(self.hint_handler)
         try:
             warning_sent = False
@@ -160,6 +160,11 @@ class TurtleSoupGame:
             rank = ["🥇 MVP", "🥈 第二名", "🥉 第三名"][idx] if idx < 3 else f"第{idx + 1}名"
             text_lines.append(f"{rank}: {MessageSegment.at(player_id)} - {count}次")
         return "\n".join(text_lines)
+
+    def command_rule(self):
+        def _(event: GroupMessageEvent):
+            return event.group_id == self.group_id and self.game_is_running
+        return Rule(_)
 
     def question_rule(self):
         def _(event: GroupMessageEvent):
@@ -343,7 +348,7 @@ class TurtleSoupGame:
         if wait_time > 0.0:
             await asyncio.sleep(wait_time)
         try:
-            bot = nonebot.get_bot()
+            bot = nonebot.get_bot(self.self_id) if hasattr(self, "self_id") else nonebot.get_bot()
             await bot.send_group_msg(group_id=self.group_id, message=message)
             self.last_message_time = time.time()
         except ActionFailed:
@@ -370,6 +375,15 @@ class TurtleSoupGameManager:
     def end_game(self, group_id: int):
         if group_id in self.active_games:
             del self.active_games[group_id]
+
+    def start_solo_game(self, group_id: int, player_id: int, self_id: str) -> bool:
+        if group_id in self.active_games:
+            return False
+        from .solo import SoloTurtleSoupGame
+        game = SoloTurtleSoupGame(group_id, player_id, self_id)
+        self.active_games[group_id] = game
+        game.task = asyncio.create_task(game.start_game())
+        return True
 
     def is_game_active(self, group_id: int) -> bool:
         return group_id in self.active_games

@@ -1,0 +1,16 @@
+{
+  "release": "poke-entry-20261116045748",
+  "stage": "/tmp/xuebao-poke-entry-pkyahla3",
+  "backup": "/home/bylou/xuebao/backups/poke-entry-20261116045748",
+  "old_image": "sha256:e9db54fca92dd3337fa335645e1e720bf146ab905340df7bff1259a5fe82e324",
+  "image": "xuebao-bot:poke-entry-20261116045748",
+  "files": [
+    "src/services/menu_navigation.py",
+    "src/services/_ai/ai_service_handlers.py"
+  ],
+  "hashes": {
+    "src/services/menu_navigation.py": "eb4a12d143d815f2ffe9328d5a2c515589d500b703ce5c7d5a66e423190f4b12",
+    "src/services/_ai/ai_service_handlers.py": "b46111ca0c6726cfb898ce8bbed454d7bbaf2794154e6d38e6bc75890243ea93"
+  },
+  "deployed_at": "2026-11-15T20:59:53.226993+00:00"
+}

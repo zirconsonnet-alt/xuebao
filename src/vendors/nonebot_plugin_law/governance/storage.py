@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..spec import CLOSURE_AUDIT_ACTION, CLOSURE_PAYLOAD_KEY
 from ..spec import get_law_template_dir
 
 
@@ -77,6 +78,18 @@ class GovernanceStorage:
     def member_count(self) -> int:
         row = self.fetchone("SELECT COUNT(*) AS total FROM member_profiles")
         return int((row or {}).get("total") or 0)
+
+    def list_member_profiles(self) -> List[Dict[str, Any]]:
+        return self.fetchall(
+            """
+            SELECT user_id, nickname, card, role_code, title, join_time, last_sent_time
+            FROM member_profiles
+            ORDER BY user_id
+        """
+        )
+
+    def list_member_profile_ids(self) -> List[int]:
+        return [int(row["user_id"]) for row in self.list_member_profiles()]
 
     def get_platform_human_admin_ids(self, self_id: int) -> List[int]:
         rows = self.fetchall(
@@ -309,6 +322,113 @@ class GovernanceStorage:
             (case_type, *_OPEN_CASE_STATUSES),
         )
 
+    def list_cases_by_type(
+        self,
+        case_type: str,
+        *,
+        statuses: Optional[List[str]] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            return self.fetchall(
+                f"""
+                SELECT case_id, case_type, title, description, proposer_id, target_user_id,
+                    status, phase, support_threshold, vote_duration_seconds, payload_json,
+                    cooldown_until, vote_started_at, vote_ends_at, resolved_at, created_at, updated_at
+                FROM governance_cases
+                WHERE case_type = ?
+                    AND status IN ({placeholders})
+                ORDER BY case_id DESC
+                LIMIT ?
+            """,
+                (case_type, *statuses, limit),
+            )
+        return self.fetchall(
+            """
+            SELECT case_id, case_type, title, description, proposer_id, target_user_id,
+                status, phase, support_threshold, vote_duration_seconds, payload_json,
+                cooldown_until, vote_started_at, vote_ends_at, resolved_at, created_at, updated_at
+            FROM governance_cases
+            WHERE case_type = ?
+            ORDER BY case_id DESC
+            LIMIT ?
+        """,
+            (case_type, limit),
+        )
+
+    def find_latest_case_by_type_payload_value(
+        self,
+        case_type: str,
+        payload_key: str,
+        payload_value: Any,
+        *,
+        statuses: Optional[List[str]] = None,
+        limit: int = 100,
+    ) -> Optional[Dict[str, Any]]:
+        for case in self.list_cases_by_type(case_type, statuses=statuses, limit=limit):
+            payload = case.get("payload") or {}
+            if isinstance(payload, dict) and payload.get(payload_key) == payload_value:
+                return case
+        return None
+
+    def find_latest_roster_confirmation_for_case(self, linked_case_id: int) -> Optional[Dict[str, Any]]:
+        return self.find_latest_case_by_type_payload_value(
+            "voter_roster_confirmation",
+            "linked_case_id",
+            int(linked_case_id),
+        )
+
+    def update_case_payload(self, case_id: int, payload: Dict[str, Any]) -> None:
+        self.update_case_fields(case_id, {"payload_json": payload})
+
+    def get_case_closure_section(self, case: Dict[str, Any], section: str) -> Any:
+        payload = case.get("payload") or {}
+        if not isinstance(payload, dict):
+            return None
+        closure = payload.get(CLOSURE_PAYLOAD_KEY) or {}
+        if not isinstance(closure, dict):
+            return None
+        return closure.get(section)
+
+    def update_case_closure_section(self, case_id: int, section: str, value: Any) -> None:
+        case = self.get_case(case_id)
+        if not case:
+            return
+        payload = dict(case.get("payload") or {})
+        closure = payload.get(CLOSURE_PAYLOAD_KEY) or {}
+        if not isinstance(closure, dict):
+            closure = {}
+        closure[str(section)] = value
+        payload[CLOSURE_PAYLOAD_KEY] = closure
+        self.update_case_fields(case_id, {"payload_json": payload})
+
+    def append_case_closure_record(self, case_id: int, section: str, record: Dict[str, Any]) -> None:
+        existing = self.get_case_closure_section(self.get_case(case_id) or {}, section)
+        records = existing if isinstance(existing, list) else []
+        records = [*records, dict(record)]
+        self.update_case_closure_section(case_id, section, records)
+
+    def append_closure_audit_summary(
+        self,
+        *,
+        actor_id: Optional[int],
+        subject_type: str,
+        subject_id: str,
+        result: str,
+        context: Dict[str, Any],
+    ) -> None:
+        self.db.insert_audit_event(
+            int(getattr(self.db, "group_id", 0) or 0),
+            actor_id,
+            CLOSURE_AUDIT_ACTION,
+            subject_type,
+            subject_id,
+            None,
+            result,
+            json.dumps(context or {}, ensure_ascii=False),
+        )
+
     def update_case_fields(self, case_id: int, patch: Dict[str, Any]) -> None:
         if not patch:
             return
@@ -416,6 +536,42 @@ class GovernanceStorage:
         for row in rows:
             counts[int(row["choice"])] = int(row["total"])
         return counts
+
+    def list_case_vote_rows(self, case_id: int) -> List[Dict[str, Any]]:
+        return self.fetchall(
+            """
+            SELECT case_id, user_id, choice, created_at
+            FROM governance_case_votes
+            WHERE case_id = ?
+            ORDER BY created_at, user_id, choice
+        """,
+            (case_id,),
+        )
+
+    def count_case_votes_excluding_users(self, case_id: int, excluded_user_ids: List[int]) -> Dict[int, int]:
+        excluded = {int(user_id) for user_id in excluded_user_ids if int(user_id) > 0}
+        counts: Dict[int, int] = {}
+        for row in self.list_case_vote_rows(case_id):
+            if int(row["user_id"]) in excluded:
+                continue
+            choice = int(row["choice"])
+            counts[choice] = counts.get(choice, 0) + 1
+        return counts
+
+    def count_case_voters_excluding_users(self, case_id: int, excluded_user_ids: List[int]) -> int:
+        excluded = {int(user_id) for user_id in excluded_user_ids if int(user_id) > 0}
+        voter_ids = {
+            int(row["user_id"])
+            for row in self.list_case_vote_rows(case_id)
+            if int(row["user_id"]) not in excluded
+        }
+        return len(voter_ids)
+
+    def list_disputed_vote_rows(self, case_id: int, disputed_user_ids: List[int]) -> List[Dict[str, Any]]:
+        disputed = {int(user_id) for user_id in disputed_user_ids if int(user_id) > 0}
+        if not disputed:
+            return []
+        return [row for row in self.list_case_vote_rows(case_id) if int(row["user_id"]) in disputed]
 
     def count_case_voters(self, case_id: int) -> int:
         row = self.fetchone(

@@ -12,10 +12,14 @@ from src.support.ai import (
     get_official_llm_fallback_model,
     get_official_llm_fallback_upstream_context,
     has_official_llm_fallback_upstream,
-    has_upstream_for_model,
+    has_llm_upstream_for_model,
 )
 from src.support.ai.model_chains import AI_MODEL_CHAINS_CONFIG_PATH
 from src.support.core import make_dict
+from src.support.timezone import BOT_TIMEZONE
+
+from .message_history import sanitize_tool_history
+from .model_requests import create_completion, current_model_run, ModelBudgetExceeded, ModelRun
 
 from .common import (
     InvalidModelResponseError,
@@ -39,19 +43,19 @@ class AIAssistantApiRuntimeMixin:
         )
 
     def _build_runtime_time_context(self) -> str:
-        now = datetime.now().astimezone()
+        now = datetime.now(BOT_TIMEZONE)
         weekday = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"][now.weekday()]
         offset = now.strftime("%z")
         if len(offset) == 5:
             offset = f"{offset[:3]}:{offset[3:]}"
-        timezone_label = now.tzname() or offset or "本地时区"
+        timezone_label = f"{BOT_TIMEZONE.key}（UTC{offset}）"
         return (
             f"当前真实时间：{now.strftime('%Y-%m-%d %H:%M:%S')}，{weekday}，时区 {timezone_label}。\n"
             "处理“现在/今天/明天/1分钟后”等相对时间时，必须以这个时间为准。"
         )
 
     def _build_request_messages(self, messages=None):
-        request_messages = list(messages or self.msg_list)
+        request_messages = sanitize_tool_history(list(messages or self.msg_list))
         runtime_message = make_dict("system", self._build_runtime_time_context())
         pending_media_message = ""
         if hasattr(self, "build_pending_media_status_message"):
@@ -61,6 +65,11 @@ class AIAssistantApiRuntimeMixin:
                 pending_media_message = ""
 
         prefix_messages = [runtime_message]
+        run = current_model_run()
+        if run is None:
+            text = next((item.get('content', '') for item in reversed(request_messages) if item.get('role') == 'user'), '')
+            run = ModelRun(None, 'normal', text)
+        prefix_messages.append(make_dict('system', run.policy))
         if pending_media_message:
             prefix_messages.append(make_dict("system", pending_media_message))
 
@@ -110,8 +119,7 @@ class AIAssistantApiRuntimeMixin:
             "temperature": self.temperature,
         }
 
-        if thinking_enable:
-            request_params["extra_body"] = {"enable_thinking": True}
+        request_params["extra_body"] = {"thinking": {"type": "enabled" if thinking_enable else "disabled"}}
 
         exclude_categories: List[str] = []
         if tools_enable:
@@ -133,6 +141,7 @@ class AIAssistantApiRuntimeMixin:
                     last_user_text_getter(),
                     exclude_categories=exclude_categories,
                 )
+
                 if preferred_tool:
                     print(f"[工具调用] 前置意图路由命中 {preferred_tool.name}")
                     forced_context = dict(context)
@@ -162,6 +171,13 @@ class AIAssistantApiRuntimeMixin:
                     f"{[tool['function']['name'] for tool in tools]}"
                 )
 
+        if not tools_enable:
+            from src.support.core import tool_registry
+            menu_tools = [tool for tool in tool_registry.get_openai_tools_schema() if tool['function']['name'] == 'show_feature_menu']
+            if menu_tools:
+                request_params['tools'] = menu_tools
+                request_params['tool_choice'] = 'auto'
+
         client = client or self._get_client_for_model(model)
         if model in _stream_only_models:
             return await self._call_api_stream(
@@ -174,7 +190,7 @@ class AIAssistantApiRuntimeMixin:
                 thinking_enable,
             )
 
-        response = client.chat.completions.create(**request_params)
+        response = await create_completion(client, **request_params)
         if isinstance(response, str):
             reset_model_invalid_response_state(model)
             self.add_message(make_dict("assistant", response))
@@ -183,7 +199,7 @@ class AIAssistantApiRuntimeMixin:
         message = extract_completion_message(response)
         reset_model_invalid_response_state(model)
 
-        if message.tool_calls and self.tools_enable:
+        if message.tool_calls and (tools_enable or all(call.function.name == 'show_feature_menu' for call in message.tool_calls)):
             return await self._run_tool_loop(
                 first_message=message,
                 context=context,
@@ -207,7 +223,10 @@ class AIAssistantApiRuntimeMixin:
             )
             if gated_reply is not None:
                 return gated_reply
-        self.add_message(make_dict("assistant", this_reply))
+        record = make_dict("assistant", this_reply)
+        if getattr(message, "reasoning_content", None):
+            record["reasoning_content"] = message.reasoning_content
+        self.add_message(record)
         return this_reply
 
     async def _call_official_fallback_after_invalid_response(
@@ -257,7 +276,7 @@ class AIAssistantApiRuntimeMixin:
             return None, "DeepSeek 官方兜底请求失败，请稍后再试。"
         except Exception as exc:
             traceback.print_exc()
-            return None, f"DeepSeek 官方兜底调用失败：{exc}"
+            return None, "对话服务暂时不可用，请稍后再试。"
 
     async def _call_model_with_invalid_response_recovery(
         self,
@@ -313,13 +332,12 @@ class AIAssistantApiRuntimeMixin:
         today = date.today()
         models_to_try = get_llm_models_to_try(self.model)
 
-        if not any(has_upstream_for_model(model_name) for model_name in models_to_try):
+        if not any(has_llm_upstream_for_model(model_name) for model_name in models_to_try):
             return (
-                "LLM 上游未配置，请先填写 AI 专属配置文件。\n"
+                "DeepSeek 官方上游未配置，请先填写 AI 专属配置文件。\n"
                 f"运行配置：`{AI_RUNTIME_CONFIG_PATH}`\n"
                 f"密钥配置：`{AI_SECRETS_CONFIG_PATH}`\n"
-                "至少需要提供以下之一：`deepseek_api_key`、`modelscope_api_key`、"
-                "`anthropic_api_key` 或通用 `api_key`。"
+                "请提供 `deepseek_api_key`；`deepseek_base_url` 只允许 `https://api.deepseek.com/v1`。"
             )
 
         service_config = context.get("service_config", {})
@@ -342,7 +360,7 @@ class AIAssistantApiRuntimeMixin:
         last_error = None
 
         for index, model in enumerate(models_to_try):
-            if not has_upstream_for_model(model):
+            if not has_llm_upstream_for_model(model):
                 print(f"[API] 模型 {model} 未找到可用上游配置，跳过")
                 continue
 
@@ -389,16 +407,7 @@ class AIAssistantApiRuntimeMixin:
                 continue
 
             except AuthenticationError as exc:
-                err_text = (
-                    "鉴权失败(401)：API Key 无效或未被上游接受。\n"
-                    f"请检查 AI 密钥配置文件：`{AI_SECRETS_CONFIG_PATH}`。\n"
-                    "可用字段包括：\n"
-                    "- ModelScope：`modelscope_api_key` / `modelscope_base_url`\n"
-                    "- DeepSeek 官方：`deepseek_api_key` / `deepseek_base_url`\n"
-                    "- Anthropic：`anthropic_api_key` / `anthropic_base_url`\n"
-                    "- 通用兼容上游：`api_key` / `base_url`\n"
-                    f"(model={model})"
-                )
+                err_text = "对话服务鉴权失败，请联系管理员检查配置。"
                 print(f"[API] 模型 {model} 鉴权失败: {exc}")
                 self.add_message(make_dict("assistant", err_text))
                 return err_text
@@ -417,12 +426,14 @@ class AIAssistantApiRuntimeMixin:
                 continue
 
             except Exception as exc:
+                if isinstance(exc, ModelBudgetExceeded):
+                    return ''
                 traceback.print_exc()
-                return f"出错了：{exc}"
+                return "这次回复没能完成，请稍后再试。"
 
         if last_error == "当前上游模型暂时未返回有效结果":
             return "当前上游模型暂时未返回有效结果，请稍后再试。"
-        return f"所有模型都不可用，请稍后再试：{last_error}"
+        return "对话服务暂时不可用，请稍后再试。"
 
     async def _call_api_stream(
         self,
@@ -435,9 +446,10 @@ class AIAssistantApiRuntimeMixin:
         thinking_enable: bool,
     ) -> str:
         request_params["stream"] = True
-        response = client.chat.completions.create(**request_params)
+        response = await create_completion(client, **request_params)
 
         collected_content = []
+        collected_reasoning = []
         tool_calls_data = {}
         chunk_count = 0
 
@@ -447,6 +459,8 @@ class AIAssistantApiRuntimeMixin:
                 continue
 
             delta = chunk.choices[0].delta
+            if getattr(delta, "reasoning_content", None):
+                collected_reasoning.append(delta.reasoning_content)
             if delta.content:
                 collected_content.append(delta.content)
 
@@ -467,7 +481,7 @@ class AIAssistantApiRuntimeMixin:
                         if tool_call.function.arguments:
                             tool_calls_data[idx]["arguments"] += tool_call.function.arguments
 
-        if tool_calls_data and self.tools_enable:
+        if tool_calls_data and (tools_enable or all(item['function_name'] == 'show_feature_menu' for item in tool_calls_data.values())):
             reset_model_invalid_response_state(model)
             class FakeToolCall:
                 def __init__(self, tool_call_id, name, arguments):
@@ -484,6 +498,7 @@ class AIAssistantApiRuntimeMixin:
                 for tc in tool_calls_data.values()
             ]
             fake_message = FakeMessage("".join(collected_content), fake_tool_calls)
+            fake_message.reasoning_content = "".join(collected_reasoning)
             return await self._run_tool_loop(
                 first_message=fake_message,
                 context=context,
@@ -513,7 +528,10 @@ class AIAssistantApiRuntimeMixin:
             )
             if gated_reply is not None:
                 return gated_reply
-        self.add_message(make_dict("assistant", this_reply))
+        record = make_dict("assistant", this_reply)
+        if collected_reasoning:
+            record["reasoning_content"] = "".join(collected_reasoning)
+        self.add_message(record)
         return this_reply
 
 

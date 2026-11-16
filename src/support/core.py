@@ -1,6 +1,7 @@
 """共享支撑核心。"""
 
 import inspect
+import asyncio
 import re
 import traceback
 from dataclasses import dataclass, field
@@ -486,7 +487,13 @@ class TopicRepository(Protocol):
     def add_topic(self, proposer_id: int, content: str) -> int:
         ...
 
+    def get_topic(self, topic_id: int) -> Optional[Dict[str, Any]]:
+        ...
+
     def record_supporters(self, topic_id: int, supporter_ids: List[int]) -> None:
+        ...
+
+    def repeal_topic(self, *, topic_id: int, actor_id: int, source_case_id: int) -> bool:
         ...
 
     def get_all_topics(self) -> List[Dict[str, Any]]:
@@ -641,6 +648,9 @@ class ToolRegistry:
         if not idempotency_key:
             return False, "无法生成积分幂等键，暂时不能执行该付费工具。"
 
+        if points_db.get_points_refund(user_id=user_id, idempotency_key=idempotency_key):
+            return False, "这次请求已失败并退回积分，请重新发送请求。"
+
         reason = str(tool.points_reason or f"tool_call:{tool.name}").strip() or f"tool_call:{tool.name}"
         allowed, balance, _already_applied = points_db.apply_points_cost(
             user_id=user_id,
@@ -651,6 +661,7 @@ class ToolRegistry:
             idempotency_key=idempotency_key,
         )
         if allowed:
+            context.setdefault("_points_charges", {})[tool.name] = (points_db, idempotency_key)
             return True, ""
 
         action_label = str(tool.description or tool.name).strip() or tool.name
@@ -690,6 +701,21 @@ class ToolRegistry:
 
         group_id = context.get("group_id")
         user_id = context.get("user_id")
+        bot = context.get('bot')
+        if bot is None:
+            bots = nonebot.get_bots()
+            bot = bots.get(str(context.get('self_id'))) or next(iter(bots.values()), None)
+        if bot is not None and group_id and user_id:
+            try:
+                info = await bot.get_group_member_info(group_id=group_id, user_id=user_id, no_cache=True)
+                role = str(info.get('role') or '').lower()
+                if tool.require_owner and role != 'owner':
+                    return False, '此操作需要群主权限'
+                if tool.require_admin and role not in {'owner', 'admin'}:
+                    return False, '此操作需要管理员权限'
+                return True, ''
+            except Exception as exc:
+                return False, f'暂时无法确认当前群权限: {exc}'
         member_role = context.get("member_role") or context.get("role")
         if member_role:
             role = str(member_role).lower()
@@ -723,6 +749,21 @@ class ToolRegistry:
         except Exception as exc:
             return False, f"权限检查失败: {exc}"
 
+    async def _refund_failed_tool_cost(self, tool, context, result):
+        if normalize_points_cost(tool.points_cost) <= 0:
+            return
+        try:
+            points_db, key = context["_points_charges"][tool.name]
+            amount = points_db.refund_points_cost(user_id=int(context.get("user_id") or 0), idempotency_key=key)
+        except Exception as exc:
+            print(f"[积分] 工具失败后的退分失败: tool={tool.name}, error={exc}")
+            result["refund_failed"] = True
+            result["message"] = str(result.get("message") or "操作失败") + "；积分退回失败，请联系管理员。"
+            return
+        if amount:
+            result["points_refunded"] = amount
+            result["message"] = str(result.get("message") or "操作失败") + f"；本次扣除的 {amount} 积分已退回。"
+
     async def execute_tool(
         self,
         name: str,
@@ -733,6 +774,15 @@ class ToolRegistry:
         context = context or {}
         if not tool:
             return {"success": False, "message": f"未找到工具: {name}"}
+        if name != 'show_feature_menu':
+            if (context.get('service_config') or {}).get('tools_enable') is False:
+                return {'success': False, 'message': '工具调用未开启'}
+            manager, group_id = context.get('service_manager'), context.get('group_id')
+            if manager is not None and group_id:
+                from src.services.feature_catalog import feature_for_tool, feature_enabled
+                feature = feature_for_tool(tool)
+                if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                    return {'success': False, 'message': f'{feature.title}未开启，请联系管理员在机器人设置中开启。'}
 
         has_permission, error_msg = await self.check_permission(tool, context)
         if not has_permission:
@@ -755,30 +805,49 @@ class ToolRegistry:
             return {"success": False, "message": points_error}
 
         try:
-            result = await tool.handler(arguments, context)
+            from .tool_delivery import capture_delivery
+            with capture_delivery() as deliveries:
+                result = await tool.handler(arguments, context)
             if isinstance(result, dict):
                 if "success" in result:
                     if "data" not in result:
                         result["data"] = {"tool": name, "args": arguments}
-                    return result
-                if "error" in result:
-                    return {
+                elif "error" in result:
+                    result = {
                         "success": False,
                         "message": result["error"],
                         "data": {"tool": name, "error": result["error"]},
                     }
-                return {"success": True, "message": "执行成功", "data": {"tool": name, "result": result}}
-            return {
-                "success": True,
-                "message": str(result) if result else "执行成功",
-                "data": {"tool": name, "result": result},
-            }
+                else:
+                    result = {"success": True, "message": "执行成功", "data": {"tool": name, "result": result}}
+            else:
+                result = {
+                    "success": True,
+                    "message": str(result) if result else "执行成功",
+                    "data": {"tool": name, "result": result},
+                }
+        except asyncio.CancelledError:
+            await self._refund_failed_tool_cost(tool, context, {"success": False, "message": "操作已取消"})
+            raise
         except Exception as exc:
-            return {
+            result = {
                 "success": False,
                 "message": f"执行失败: {exc}",
                 "data": {"tool": name, "exception": str(exc)},
             }
+        if not result.get("success", False):
+            await self._refund_failed_tool_cost(tool, context, result)
+        elif deliveries:
+            result["delivered"] = True
+            result["delivery"] = deliveries
+        manager, group_id = context.get('service_manager'), context.get('group_id')
+        if manager is not None and group_id:
+            from src.services.feature_catalog import feature_for_tool, record_feature_health
+            feature = feature_for_tool(tool)
+            if feature is not None:
+                record_feature_health(manager.get_group(group_id, self_id=context.get('self_id')), feature,
+                                      success=bool(result.get('success')), error=result.get('message', ''))
+        return result
 
     def get_tools_prompt(
         self,
@@ -1051,6 +1120,9 @@ class ServiceBridge:
                         continue
                     call_kwargs[key] = value
 
+            if tool_name == 'generate_image':
+                call_kwargs['_tool_context'] = context
+
             result = await method(**call_kwargs)
             if isinstance(result, dict) and "success" in result:
                 return result
@@ -1074,7 +1146,7 @@ class ServiceBridge:
             if self._should_skip_service_tool(attr_name=attr_name, meta=meta):
                 continue
 
-            tool_name = f"{service_type.value}_{attr_name}"
+            tool_name = meta.get("tool_name") or f"{service_type.value}_{attr_name}"
             parameters = self._build_parameters(method, meta)
             tool_meta = ServiceToolMeta(
                 service_type=service_type.value,

@@ -1,0 +1,7 @@
+[
+  "src/services/_ai/message_references.py",
+  "src/services/_ai/group_reply.py",
+  "src/services/_ai/conversation_runtime.py",
+  "src/services/_ai/conversation_state.py",
+  "src/services/_ai/dialog_runtime.py"
+]

@@ -6,7 +6,14 @@ from typing import Any, Dict, List, Optional
 
 from openai import OpenAI
 
-from src.support.ai import ApiSpeechGenerator, LocalSpeechGenerator, config, get_llm_models_to_try, get_upstream_context
+from src.support.ai import (
+    ApiSpeechGenerator,
+    LocalSpeechGenerator,
+    config,
+    get_llm_models_to_try,
+    get_llm_upstream_context,
+    has_llm_upstream_for_model,
+)
 from src.support.core import TTSType
 from src.support.db import AIAssistantStateDatabase
 
@@ -148,11 +155,13 @@ class AIAssistantConfigRuntimeMixin:
             except Exception as exc:
                 print(f"加载自定义角色失败: {exc}")
 
-    def _init_client(self) -> OpenAI:
-        return get_upstream_context(config.model).client
+    def _init_client(self) -> OpenAI | None:
+        if not has_llm_upstream_for_model(config.model):
+            return None
+        return get_llm_upstream_context(config.model).client
 
     def _get_client_for_model(self, model: str) -> OpenAI:
-        return get_upstream_context(model).client
+        return get_llm_upstream_context(model).client
 
     def _update_speech_generator(self):
         if self.character and self.character.tts_type:
@@ -185,10 +194,12 @@ class AIAssistantConfigRuntimeMixin:
 
     @property
     def model(self) -> str:
-        return self._config.get("model", config.model)
+        return get_llm_models_to_try(self._config.get("model", config.model))[0]
 
     @model.setter
     def model(self, value: str):
+        if value not in get_llm_models_to_try():
+            raise ValueError("只能选择已配置的 DeepSeek 官方模型")
         self._config["model"] = value
         self._save_config()
 

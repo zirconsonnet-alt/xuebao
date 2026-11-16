@@ -7,6 +7,8 @@ __pycache__/
 .venv/
 venv/
 env/
+dist/
+*.egg-info/
 /.env
 /.env.*
 !.env.example
@@ -17,3 +19,8 @@ env/
 ytb_cookies.txt
 /logs/
 *.log
+
+# 含真实凭据的旧临时／历史备份仅保留本地。
+/.codex_tmp/server.env.from-dev
+/.history/.env_20260429025354.dev
+/.history/src/support/ai/config_20260317134407.py

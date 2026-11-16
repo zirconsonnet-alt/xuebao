@@ -1,0 +1,22 @@
+{
+  "release": "scheduled-music-20261116042057",
+  "stage": "/tmp/xuebao-scheduled-music-y0m05vsg",
+  "backup": "/home/bylou/xuebao/backups/scheduled-music-20261116042057",
+  "old_image": "sha256:15909260b584300896bdd8904f0448c1c0328b780e0f9676e72f4c3f70c2e188",
+  "image": "xuebao-bot:scheduled-music-20261116042057",
+  "files": [
+    "src/support/timezone.py",
+    "src/support/scheduled_tasks.py",
+    "src/services/schedule.py",
+    "src/services/_ai/api_runtime.py",
+    "src/services/_ai/tool_execution.py"
+  ],
+  "hashes": {
+    "src/support/timezone.py": "d324493846c878dcfa54c3762d9ab5936391bd07757b787063ac91c1eb3817e6",
+    "src/support/scheduled_tasks.py": "633adb58564e7e38b26cddb5ece64b4488405326afccb38e07fa8f155daed641",
+    "src/services/schedule.py": "87e03577d80975c0bd3ad5140fe4b9028654adf2286fc96f0fcf75225885e2bd",
+    "src/services/_ai/api_runtime.py": "253830ab79be950a1ec976604ab36124e71d937df45b26be4152205442bff478",
+    "src/services/_ai/tool_execution.py": "cea6aecfc44b9cc7df8ab4f51efc6d8bfb8072461e912e8036e81d13ec50098b"
+  },
+  "deployed_at": "2026-11-15T20:23:21.844629+00:00"
+}

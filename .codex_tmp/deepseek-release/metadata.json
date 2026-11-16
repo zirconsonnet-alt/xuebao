@@ -1,0 +1,20 @@
+{
+  "release": "deepseek-only-20261116022723",
+  "backup": "/home/bylou/xuebao/backups/deepseek-only-20261116022723",
+  "old_image": "sha256:d45c3afdf2124daaabd8c16a0ae2347c16ae1375fc3e5b612a7c613104a56584",
+  "old_image_name": "xuebao-bot",
+  "image": "xuebao-bot:deepseek-only-20261116022723",
+  "stage": "/tmp/xuebao-deepseek-fLERirYZ",
+  "files": [
+    "src/support/llm_policy.py",
+    "src/support/ai/__init__.py",
+    "src/support/ai/config.py",
+    "src/support/ai/model_chains.py",
+    "src/services/_ai/api_runtime.py",
+    "src/services/_ai/config_runtime.py",
+    "src/services/_ai/tool_backends.py",
+    "src/services/_ai/tool_execution.py",
+    "src/services/_ai/tool_runtime.py",
+    "src/ops_panel.py"
+  ]
+}

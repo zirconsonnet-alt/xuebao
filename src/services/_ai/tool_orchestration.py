@@ -55,8 +55,8 @@ class ToolOrchestrationMixin(ToolBackendMixin):
                         tools_enable=tools_enable,
                         thinking_enable=thinking_enable,
                     )
-                except Exception as exc:
-                    print(f"[LangGraph] 执行失败，降级 internal：{exc}")
+                except ImportError as exc:
+                    print(f"[LangGraph] 依赖不可用，使用 internal：{exc}")
 
             return await self._run_tool_loop_internal(
                 first_message=first_message,

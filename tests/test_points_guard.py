@@ -47,6 +47,9 @@ class DummyPointsDB:
         self.calls.append(dict(kwargs))
         return self.allowed, self.balance, False
 
+    def get_points_refund(self, **kwargs):
+        return 0
+
 
 class DummyGroup:
     group_id = 123456
@@ -89,7 +92,7 @@ def test_run_service_blocks_paid_action_when_points_insufficient(monkeypatch) ->
     monkeypatch.setattr(
         registry.service_manager,
         "get_service",
-        lambda group_id, service_type: asyncio.sleep(0, result=service),
+        lambda group_id, service_type, **kwargs: asyncio.sleep(0, result=service),
     )
 
     event = _make_group_event("/付费画图")
@@ -119,7 +122,7 @@ def test_run_service_executes_paid_action_when_points_sufficient(monkeypatch) ->
     monkeypatch.setattr(
         registry.service_manager,
         "get_service",
-        lambda group_id, service_type: asyncio.sleep(0, result=service),
+        lambda group_id, service_type, **kwargs: asyncio.sleep(0, result=service),
     )
 
     event = _make_group_event("/付费画图")

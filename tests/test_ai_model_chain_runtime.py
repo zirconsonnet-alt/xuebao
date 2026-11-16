@@ -136,7 +136,7 @@ def test_invalid_model_id_is_marked_and_skipped_on_next_call(monkeypatch) -> Non
 
     monkeypatch.setattr(api_runtime_module, "BadRequestError", DummyBadRequestError)
     monkeypatch.setattr(api_runtime_module, "get_llm_models_to_try", lambda _primary=None: ["bad-model", "good-model"])
-    monkeypatch.setattr(api_runtime_module, "has_upstream_for_model", lambda _model: True)
+    monkeypatch.setattr(api_runtime_module, "has_llm_upstream_for_model", lambda _model: True)
 
     first_reply = asyncio.run(assistant.call_api())
     second_reply = asyncio.run(assistant.call_api())
@@ -150,18 +150,18 @@ def test_invalid_model_id_is_marked_and_skipped_on_next_call(monkeypatch) -> Non
     _invalid_model_ids.clear()
 
 
-def test_invalid_model_id_error_points_to_model_chain_config(monkeypatch) -> None:
+def test_invalid_model_id_error_is_logged_without_exposing_config_to_group(monkeypatch) -> None:
     assistant = _DummyApiAssistant()
     _invalid_model_ids.clear()
 
     monkeypatch.setattr(api_runtime_module, "BadRequestError", DummyBadRequestError)
     monkeypatch.setattr(api_runtime_module, "get_llm_models_to_try", lambda _primary=None: ["bad-model"])
-    monkeypatch.setattr(api_runtime_module, "has_upstream_for_model", lambda _model: True)
+    monkeypatch.setattr(api_runtime_module, "has_llm_upstream_for_model", lambda _model: True)
 
     reply = asyncio.run(assistant.call_api())
 
-    assert "无效模型 ID" in reply
-    assert "config\\ai_model_chains.json" in reply or "config/ai_model_chains.json" in reply
+    assert reply == "对话服务暂时不可用，请稍后再试。"
+    assert "bad-model" in _invalid_model_ids
     assert assistant.create_calls["bad-model"] == 1
 
     _invalid_model_ids.clear()

@@ -1,0 +1,16 @@
+{
+  "hashes": {
+    "bot.py": "38219a2d5eb5be1f653e2c2c909620f61b25164306e97c8eda75cdd0c4099388",
+    "src/app.py": "068a6719e8e0ad6e7a87cbca29e30534c362a1a9278c8b996349260840eac503",
+    "src/services/_ai/conversation_runtime.py": "c1043c55ef2190671cad6553c7f48f31034c8a9aec9d5f54c21da70aafab703c",
+    "src/services/multincm.py": "e45cd0d290634fbd96ec5e577b1d7353e341fd2443e8813caa1f842d3aba327c",
+    "src/services/_ai/command_history.py": "4e076975a9672f77634b54edfb5f752017611becc287e427353bcaf9b68a7a21"
+  },
+  "originals": {
+    "bot.py": "bde06964c6dbcbd35c0086f52a97e6799bf002b8aef4ca0e12ea8eafd5cb9841",
+    "src/app.py": "dfbe0eb4f603c273d7ab2926704e5013e846c28e99983ec284f8b32fddd61882",
+    "src/services/_ai/conversation_runtime.py": "79571c4545da2e0da476f771ea2935b79a5af48996e6ff266e86a18fa1cbff47",
+    "src/services/multincm.py": "5e805c6b94611a7dbee23a914caa4bebe39521811506cd834add1a4f7aa2953b",
+    "src/services/_ai/command_history.py": null
+  }
+}

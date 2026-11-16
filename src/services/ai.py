@@ -49,8 +49,7 @@ class AIService(AIServiceHandlerMixin, AIServiceActionMixin, BaseService):
     service_toggle_name = "AI服务"
     default_config = {
         "enabled": False,
-        "random_reply_enabled": True,
-        "keyword_reply_enabled": True,
+        'participation_mode': 'natural',
         "voice_enable": True,
         "music_enable": True,
         "tools_enable": True,
@@ -60,19 +59,16 @@ class AIService(AIServiceHandlerMixin, AIServiceActionMixin, BaseService):
         "group_mode": True,
     }
     settings_schema = [
-        {"key": "random_reply_enabled", "title": "随机回复", "description": "控制 AI 是否会进行随机主动回复。", "type": "bool", "group": "回复策略"},
-        {"key": "keyword_reply_enabled", "title": "关键词回复", "description": "控制 AI 是否根据关键词触发回复。", "type": "bool", "group": "回复策略"},
-        {"key": "group_mode", "title": "群聊模式", "description": "控制 AI 是否以群聊模式处理当前会话。", "type": "bool", "group": "回复策略"},
-        {"key": "voice_enable", "title": "语音能力", "description": "允许 AI 发送或处理语音相关能力。", "type": "bool", "group": "能力开关"},
-        {"key": "music_enable", "title": "音乐能力", "description": "允许 AI 处理音乐相关能力。", "type": "bool", "group": "能力开关"},
+        {'key': 'participation_mode', 'title': '参与方式', 'type': 'select', 'group': '回复策略', 'choices': [{'label': '安静', 'value': 'quiet'}, {'label': '自然', 'value': 'natural'}]},
+        {"key": "voice_enable", "title": "语音回复", "description": "是否朗读聊天回复。", "type": "bool", "group": "回复方式"},
+        {"key": "music_enable", "title": "语音背景音乐", "description": "朗读时是否添加背景音乐。", "type": "bool", "group": "回复方式"},
         {"key": "tools_enable", "title": "工具调用", "description": "控制 AI 是否允许调用工具。", "type": "bool", "group": "能力开关"},
         {"key": "thinking_enable", "title": "思考模式", "description": "控制 AI 是否启用思考模式。", "type": "bool", "group": "能力开关"},
         {"key": "rate_limit_enable", "title": "限频开关", "description": "控制 AI 是否启用群内限频。", "type": "bool", "group": "限频设置"},
         {"key": "rate_limit_per_hour", "title": "每小时上限", "description": "设置群内每小时允许触发 AI 的次数。", "type": "int", "group": "限频设置", "min_value": 1, "max_value": 999},
     ]
     enabled = config_property("enabled")
-    random_reply_enabled = config_property("random_reply_enabled")
-    keyword_reply_enabled = config_property("keyword_reply_enabled")
+    participation_mode = config_property('participation_mode')
     voice_enable = config_property("voice_enable")
     music_enable = config_property("music_enable")
     tools_enable = config_property("tools_enable")

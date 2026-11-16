@@ -62,7 +62,11 @@ from src.support.storage_guard import run_storage_guard, summarize_storage_revie
 
 load_internal_services()
 register_all_service_handlers()
+from src.services._ai.command_history import register_command_history
+register_command_history()
 register_law_doc_tools()
+from src.services.feature_catalog import register_menu_tool
+register_menu_tool()
 get_app().include_router(internal_api_router)
 
 _private_ai_manager = None
@@ -903,38 +907,27 @@ async def _open_service_settings(matcher: Matcher, event: GroupMessageEvent, ser
 
 
 async def handle_menu(matcher: Matcher, event: GroupMessageEvent, arg: Message) -> None:
+    from src.services.menu_navigation import open_service_navigation
+
     service_type = _parse_service_choice(arg.extract_plain_text())
     if service_type is not None:
-        await _open_default_service_entry(event, service_type)
+        await open_service_navigation(service_manager, event, matcher, service_type, detach=True)
         return
-
-    group = service_manager.get_group(event.group_id, self_id=event.self_id)
-    await run_flow(group, _build_service_navigation_flow(event))
+    from src.support.core import tool_registry
+    await tool_registry.execute_tool('show_feature_menu', {}, {
+        'event': event, 'matcher': matcher, 'service_manager': service_manager,
+        'group_id': event.group_id, 'user_id': event.user_id, 'self_id': event.self_id,
+    })
 
 
 async def handle_settings(matcher: Matcher, event: GroupMessageEvent, arg: Message) -> None:
     if not _is_admin(event):
         await matcher.finish("⛔ 仅管理员可使用『/设置』。")
 
+    from src.services.menu_navigation import open_service_navigation
+
     service_type = _parse_service_choice(arg.extract_plain_text())
-    if service_type is None:
-        choice = await _prompt_text(
-            matcher,
-            _build_service_selector_card(
-                event.group_id,
-                title="群服务设置",
-                subtitle="先选择服务，再决定总开关或子功能开关。",
-                footer="回复序号继续，输入“退出”取消。",
-                admin_only=True,
-            ),
-        )
-        if choice is None:
-            return
-        service_type = _parse_service_choice(choice)
-    if service_type is None:
-        await matcher.send("❌ 无法识别服务，请重试。")
-        return
-    await _open_service_settings(matcher, event, service_type)
+    await open_service_navigation(service_manager, event, matcher, service_type, settings=True, detach=True)
 
 
 def get_private_ai_manager():
@@ -984,19 +977,43 @@ def _format_selftest(info: dict) -> str:
     return "\n".join(lines)
 
 
-services = on_command("群服务", priority=2, block=False)
+services = on_command("群服务", priority=2, block=True)
 
 
 @services.handle()
-async def _(event: GroupMessageEvent):
-    group = service_manager.get_group(event.group_id, self_id=event.self_id)
-    help_text = await service_manager.group_service_help(group)
-    if help_text:
-        await group.send_msg(help_text)
-    await service_manager.group_service_panel(group)
+async def _(matcher: Matcher, event: GroupMessageEvent):
+    await handle_menu(matcher, event, Message())
 
 
-menu_entry = on_command("服务", aliases={"菜单"}, priority=2, block=True)
+def _is_feature_question(event: GroupMessageEvent) -> bool:
+    from src.services.feature_catalog import is_menu_question
+    if any(seg.type == 'at' and str(seg.data.get('qq')) != str(event.self_id) for seg in event.get_message()):
+        return False
+    return is_menu_question(event.get_message().extract_plain_text())
+
+
+feature_question = on_message(rule=Rule(_is_feature_question), priority=1, block=True)
+
+
+@feature_question.handle()
+async def _feature_question_handler(matcher: Matcher, event: GroupMessageEvent):
+    await handle_menu(matcher, event, Message())
+
+
+def _is_group_menu_poke(event: PokeNotifyEvent) -> bool:
+    return bool(event.group_id and event.target_id == event.self_id and event.user_id != event.self_id)
+
+
+group_menu_poke = on_notice(rule=Rule(_is_group_menu_poke), priority=1, block=True)
+
+
+@group_menu_poke.handle()
+async def _group_menu_poke_handler(bot: Bot, event: PokeNotifyEvent, matcher: Matcher):
+    service = await service_manager.get_service(event.group_id, Services.AI, self_id=event.self_id)
+    await service.handle_poke(event, matcher=matcher, bot=bot)
+
+
+menu_entry = on_command("功能菜单", aliases={"菜单", "服务"}, priority=2, block=True)
 
 
 @menu_entry.handle()
@@ -1201,7 +1218,7 @@ async def _(matcher: Matcher, bot: Bot, event: MessageEvent):
     await _send_law_document(matcher, bot, event, "faq")
 
 
-settings_entry = on_command("设置", priority=2, block=True)
+settings_entry = on_command("机器人设置", aliases={"设置"}, priority=2, block=True)
 
 
 @settings_entry.handle()
@@ -1218,6 +1235,7 @@ async def _():
         "成员命令如下：\n"
         "/发起活动\n(如果您想发起编曲接龙)\n"
         "/发起议题\n(和群友们一起讨论大事)\n"
+        "/查看议题\n(查看本群已通过的议题)\n"
         "/发起放逐\n(禁言违规的群友)\n"
         "/发起投票\n(如果您想投票选举)\n"
         "管理员命令如下：\n"
@@ -1411,6 +1429,18 @@ async def _run_runtime_cache_cleanup(reason: str) -> None:
 @get_driver().on_startup
 async def cleanup_runtime_caches_on_startup():
     await _run_runtime_cache_cleanup("startup")
+
+
+@get_driver().on_bot_connect
+async def restore_background_image_jobs(bot: Bot):
+    from src.services._vision.image_jobs import restore_image_jobs
+    await restore_image_jobs(bot, service_manager, _iter_persisted_group_ids())
+
+
+@get_driver().on_shutdown
+async def stop_background_image_jobs():
+    from src.services._vision.image_jobs import stop_image_jobs
+    await stop_image_jobs()
 
 
 @scheduler.scheduled_job(

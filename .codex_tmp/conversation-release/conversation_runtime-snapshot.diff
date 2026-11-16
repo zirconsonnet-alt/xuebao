@@ -1,0 +1,88 @@
+--- 
++++ 
+@@ -9,6 +9,7 @@
+ from .conversation_state import get_conversation_state
+ from .model_requests import ModelRun, create_completion, model_run
+ from .message_bridge import _extract_message_id
++from .message_references import event_reply_reference, is_image_question, resolve_reply_reference
+ 
+ 
+ DEBOUNCE_SECONDS = 0.6
+@@ -32,14 +33,14 @@
+     return False
+ 
+ 
+-def _explicit(event, assistant, state):
++def _explicit(event, assistant, state, reference=None):
+     text = event.get_message().extract_plain_text().strip()
+     names = [assistant.character.name, assistant.nickname, '雪豹']
+     if any(name and text.startswith(name) for name in names) or event.is_tome():
+         return True
+     reply = getattr(event, 'reply', None)
+     sender = getattr(reply, 'sender', None)
+-    return bool(reply and (getattr(sender, 'user_id', None) == event.self_id or state.is_bot_message(getattr(reply, 'message_id', 0))))
++    return bool(reply and (getattr(sender, 'user_id', None) == event.self_id or state.is_bot_message(getattr(reply, 'message_id', 0)))) or bool(reference and reference.get('available') and reference.get('user_id') == event.self_id)
+ 
+ 
+ async def _judge_and_reply(assistant, state, record, flow):
+@@ -90,11 +91,16 @@
+     state = get_conversation_state(service.group, event.self_id)
+     assistant._conversation_state = state
+     text = event.get_message().extract_plain_text().strip()
+-    explicit = _explicit(event, assistant, state)
++    reference = event_reply_reference(event)
++    explicit = _explicit(event, assistant, state, reference)
+     command = _is_command(service, text) and not explicit
+     record = state.observe(event, effective=not command)
+     if record is None or command:
+         return
++    if reference and not reference['available']:
++        runtime_bot = bot or getattr(assistant, '_get_runtime_bot', lambda: None)()
++        reference = await resolve_reply_reference(event, runtime_bot)
++        explicit = _explicit(event, assistant, state, reference)
+     if explicit:
+         state.summon(event.user_id, record['message_id'])
+         flow = 'normal'
+@@ -117,7 +123,7 @@
+             return
+         # 对话历史只由队列里的当前轮次改动；其他消息继续进入结构化近期记录。
+         assistant._turn_active = True
+-        tool_followup = flow == 'window' and bool(re.search(r'帮我|给我|再.*(?:来|放|点|画|抽|合成)|播放|点歌|画图|生成图片|抽牌|设置提醒|提醒我', record['text']))
++        tool_followup = flow == 'window' and (is_image_question(record['text']) or bool(re.search(r'帮我|给我|再.*(?:来|放|点|画|抽|合成)|播放|点歌|画图|生成图片|抽牌|设置提醒|提醒我', record['text'])))
+         run = ModelRun(state, flow, state.fragments(record), allow_tools=(flow == 'normal' or tool_followup))
+         run.quote_message_id = record['message_id'] if tool_followup else None
+         result = {}
+@@ -134,15 +140,21 @@
+                         'tarot_enable': True, 'memes_enable': True,
+                         'rate_limit_enable': service.rate_limit_enable, 'rate_limit_per_hour': service.rate_limit_per_hour,
+                         'group_mode': True, '_conversation_records': state.snapshot(record),
++                        '_reference_records': [dict(item) for item in state.recent if item.get('order', 0) <= record['order']],
++                        '_reply_reference': reference,
+                         '_conversation_tasks': [dict(task) for task in state.tasks if task['user_id'] == event.user_id or task['response_id'] == record.get('reply_id')][-4:],
+                         '_conversation_user_text': state.fragments(record),
+                         '_quote_message_id': record['message_id'] if tool_followup else None,
+                     }
+-                    service_config['_image_jobs'] = [
+-                        {key: item['value'].get(key) for key in ('message_id', 'user_id', 'status', 'provider_status', 'ack_id', 'result_message_id', 'points_refunded')}
++                    image_jobs = sorted([
++                        item['value']
+                         for item in service.group.db.list_service_state_entries('vision', 'image_jobs')
+                         if isinstance(item['value'], dict) and (item['value'].get('user_id') == event.user_id or record.get('reply_id') in {item['value'].get('ack_id'), item['value'].get('result_message_id')})
+-                    ][-6:]
++                    ], key=lambda item: float(item.get('updated_at') or 0))[-6:]
++                    service_config['_image_jobs'] = [
++                        {key: item.get(key) for key in ('message_id', 'user_id', 'status', 'provider_status', 'ack_id', 'result_message_id', 'points_refunded')}
++                        for item in image_jobs
++                    ]
+                     if text == f'{assistant.character.name}闭嘴':
+                         state.window = None
+                         return
+@@ -150,7 +162,7 @@
+                     if trigger and trigger != assistant.character.name:
+                         await assistant.switch_character(trigger)
+                         result = {'text': '已切换人格', 'delivered': True}
+-                    elif text.endswith(('??', '？？')):
++                    elif text.endswith(('??', '？？')) and not reference and not is_image_question(text) and not record['images']:
+                         result = await assistant.reply_with_zhihu(event, service_config) or {}
+                     else:
+                         result = await assistant.reply(event, service_config) or {}

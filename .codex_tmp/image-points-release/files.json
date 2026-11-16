@@ -1,0 +1,16 @@
+[
+  "src/support/points.py",
+  "src/support/db.py",
+  "src/support/core.py",
+  "src/services/_vision/commands.py",
+  "src/services/_vision/tools.py",
+  "src/services/_ai/tool_execution.py",
+  "src/services/_ai/tool_backends.py",
+  "src/services/_ai/api_runtime.py",
+  "src/support/interaction_cleanup.py",
+  "src/support/group.py",
+  "src/services/menu_navigation.py",
+  "src/services/settings_navigation.py",
+  "src/services/base.py",
+  "src/vendors/nonebot_plugin_multincm/interaction/commands/search.py"
+]

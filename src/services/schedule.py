@@ -14,6 +14,7 @@ from src.services._schedule.capabilities import prepare_tool_arguments_for_sched
 from src.services.base import BaseService, config_property, service_action
 from src.support.core import CreateReminderInput, EmptyInput, Services, ai_tool, tool_registry
 from src.support.group import wait_for
+from src.support.timezone import BOT_TIMEZONE
 
 
 class ScheduleService(BaseService):
@@ -107,7 +108,7 @@ class ScheduleService(BaseService):
         except ValueError:
             return False, "一次性提醒时间格式错误，请使用 YYYY-MM-DD HH:MM"
 
-        current_minute = datetime.now().replace(second=0, microsecond=0)
+        current_minute = datetime.now(BOT_TIMEZONE).replace(tzinfo=None, second=0, microsecond=0)
         if scheduled_at <= current_minute:
             return (
                 False,
@@ -433,7 +434,7 @@ class ScheduleService(BaseService):
             time=time,
             task_type=task_type,
             task_name=task_name,
-            context=kwargs,
+            context={**kwargs, "group_id": group_id, "user_id": user_id},
         )
 
     @ai_tool(

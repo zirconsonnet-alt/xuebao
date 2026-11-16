@@ -1,25 +1,32 @@
 """视觉服务命令入口。"""
 
+import asyncio
+
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message, MessageSegment
 from nonebot.params import CommandArg
 
 from src.services.base import service_action
 from src.support.group import wait_for, wait_for_event
-from src.support.points import format_points_insufficient_message
+from src.support.points import IMAGE_GENERATION_POINTS_COST, format_points_insufficient_message
 
 from .tools import VisionToolMixin
 
 
 class VisionCommandMixin(VisionToolMixin):
-    _GENERATE_IMAGE_POINTS_COST = 5
+    _GENERATE_IMAGE_POINTS_COST = IMAGE_GENERATION_POINTS_COST
     _GENERATE_IMAGE_POINTS_REASON = "vision_generate_image"
 
-    def _consume_generate_image_points(self, event: GroupMessageEvent) -> tuple[bool, str]:
-        required_points = int(self._GENERATE_IMAGE_POINTS_COST)
-        idempotency_key = (
+    def _generate_image_charge_key(self, event):
+        return (
             f"service_points:{self.group.group_id}:{event.user_id}:"
             f"{self.service_type.value}:generate_image_cmd:message:{int(getattr(event, 'message_id', 0) or 0)}"
         )
+
+    def _consume_generate_image_points(self, event: GroupMessageEvent) -> tuple[bool, str]:
+        required_points = int(self._GENERATE_IMAGE_POINTS_COST)
+        idempotency_key = self._generate_image_charge_key(event)
+        if self.group.db.get_points_refund(user_id=event.user_id, idempotency_key=idempotency_key):
+            return False, "这次画图请求已失败并退回积分，请重新发送请求。"
         allowed, balance, _already_applied = self.group.db.apply_points_cost(
             user_id=event.user_id,
             cost_points=required_points,
@@ -90,7 +97,7 @@ class VisionCommandMixin(VisionToolMixin):
         record_ai_context=True,
         ai_context_label="根据提示词生成图片",
         ai_context_include_arg=True,
-        points_cost=5,
+        points_cost=IMAGE_GENERATION_POINTS_COST,
         points_reason="vision_generate_image",
         points_insufficient_message=(
             "❌ 积分不足，无法生成图片。\n"
@@ -105,23 +112,25 @@ class VisionCommandMixin(VisionToolMixin):
         if not prompt:
             await self.group.send_msg("请输入提示词（60 秒内），或输入【退出】取消。")
             resp = await wait_for(60)
-            if not resp or resp.strip().lower() == "退出":
-                await self.group.send_msg("❌ 已取消")
+            if not resp or resp.strip().lower() == '退出':
                 return
             prompt = resp.strip()
-
         allowed, error_message = self._consume_generate_image_points(event)
         if not allowed:
             await self.group.send_msg(error_message)
             return
-
-        ok, result = await self._generate_image_api(prompt)
-        if not ok:
-            await self.group.send_msg(f"❌ 图片生成失败：{result}")
-            return
-
-        await self.group.send_msg(MessageSegment.image(result))
-        await self.group.send_msg(f"✅ 图片已生成：{result}")
+        try:
+            from .image_jobs import submit_image_job
+            return await submit_image_job(self.group, user_id=event.user_id,
+                self_id=getattr(event, 'self_id', None) or getattr(self.group, 'self_id', 0),
+                message_id=getattr(event, 'message_id', 0), prompt=prompt,
+                charge_key=self._generate_image_charge_key(event), generate=self._generate_image_api)
+        except BaseException as exc:
+            self.group.db.refund_points_cost(user_id=event.user_id, idempotency_key=self._generate_image_charge_key(event))
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            print(f'[后台画图] 接收失败: {exc}')
+            await self.group.send_msg('绘画任务未能接收，本次扣除的积分已退回。')
 
 
 __all__ = ["VisionCommandMixin"]

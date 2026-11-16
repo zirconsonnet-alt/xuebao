@@ -37,13 +37,19 @@ class ToolSchemaMixin:
         exclude_tool_names: List[str] = None,
     ) -> List[Dict[str, Any]]:
         if not tools_enable:
-            return []
+            return [tool for tool in tool_registry.get_openai_tools_schema() if tool['function']['name'] == 'show_feature_menu']
         effective_exclude_tool_names = list(_default_excluded_tool_names)
         effective_exclude_tool_names.extend(exclude_tool_names or [])
         mcp_tools = (context or {}).get("mcp_tools_schema") or []
         if mcp_tools:
             return self._filter_openai_tools_schema(mcp_tools, effective_exclude_tool_names)
-        return tool_registry.get_openai_tools_schema(exclude_categories, effective_exclude_tool_names)
+        schemas = tool_registry.get_openai_tools_schema(exclude_categories, effective_exclude_tool_names)
+        manager, group_id = (context or {}).get('service_manager'), (context or {}).get('group_id')
+        if manager is not None and group_id:
+            from src.services.feature_catalog import feature_for_tool, feature_enabled
+            group = manager.get_group(group_id, self_id=context.get('self_id'))
+            schemas = [schema for schema in schemas if (feature := feature_for_tool(tool_registry.get_tool(schema['function']['name']))) is None or feature_enabled(group, feature, manager)]
+        return schemas
 
     async def _get_mcp_tools_schema_for_request(self, context: Dict[str, Any]) -> List[Dict[str, Any]]:
         service_config = (context or {}).get("service_config") or {}

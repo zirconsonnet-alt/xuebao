@@ -7,7 +7,7 @@ from typing import Any, Dict, List
 
 import aiohttp
 import nonebot
-from nonebot.adapters.onebot.v11 import ActionFailed
+from nonebot.adapters.onebot.v11 import ActionFailed, Message, MessageSegment
 from nonebot_plugin_alconna import UniMessage
 
 from src.support.core import ServerType, TTSType, make_dict, process_text, tool_registry
@@ -22,6 +22,7 @@ from .common import (
     config,
 )
 from .config_runtime import AIAssistantConfigRuntimeMixin
+from .message_history import sanitize_tool_history, trim_tool_history
 
 
 def _describe_audio_file(path: str) -> str:
@@ -128,8 +129,37 @@ class AIAssistantDialogRuntimeMixin:
                 message_result=receipt,
                 remember_only=(not record_history),
             )
+            return receipt
         except Exception:
-            pass
+            return None
+
+    async def quote_target_available(self, message_id, *, allow_bot=False):
+        runtime_bot = self._get_runtime_bot()
+        if runtime_bot is None:
+            return False
+        try:
+            original = await runtime_bot.get_msg(message_id=int(message_id))
+            if not original or int(original.get('message_id') or 0) != int(message_id):
+                return False
+            if original.get('group_id') and int(original['group_id']) != int(self.server_id):
+                return False
+            sender_id = int((original.get('sender') or {}).get('user_id') or 0)
+            return bool(sender_id and (allow_bot or sender_id != int(runtime_bot.self_id)))
+        except Exception:
+            return False
+
+    async def send_quoted_text(self, text, message_id, *, allow_bot=False):
+        """自主回复只走 QQ 原生引用，引用或发送失败就放弃。"""
+        runtime_bot = self._get_runtime_bot()
+        if runtime_bot is None or not await self.quote_target_available(message_id, allow_bot=allow_bot):
+            return None
+        try:
+            receipt = await runtime_bot.send_group_msg(group_id=int(self.server_id), message=Message(MessageSegment.reply(int(message_id))) + MessageSegment.text(str(text)))
+            self._record_group_text_output(text, message_result=receipt, remember_only=True)
+            return receipt
+        except Exception as exc:
+            print(f'[自主回复] 引用无效或发送失败，放弃本次回复: {exc}')
+            return None
 
     async def send_audio(self, path: str, transcript: str = "", *, record_history: bool = True):
         audio_file_debug = _describe_audio_file(path)
@@ -142,6 +172,7 @@ class AIAssistantDialogRuntimeMixin:
                 message_result=receipt,
                 remember_only=(not record_history),
             )
+            return receipt
         except ActionFailed as exc:
             print(f"[AI TTS] 语音发送失败 ActionFailed: {audio_file_debug}, error={exc!r}")
         except Exception as exc:
@@ -178,6 +209,7 @@ class AIAssistantDialogRuntimeMixin:
                     message_result=response_payload,
                     remember_only=(not record_history),
                 )
+                return response_payload if response.status == 200 else None
 
     async def send(
         self,
@@ -200,15 +232,14 @@ class AIAssistantDialogRuntimeMixin:
             speech_text = process_text(message, for_speech=True)
             if not speech_text or len(speech_text.strip()) < 2:
                 print(f"[TTS] 语音文本过短，改为发送文本: '{speech_text}'")
-                await self.send_text(
+                return await self.send_text(
                     display_text if display_text else message,
                     at_user_id=at_user_id,
                     record_history=record_history,
                 )
-                return
 
             if self.character.tts_type == TTSType.TENCENT:
-                await self.send_voice_tencent(
+                return await self.send_voice_tencent(
                     self.character.voice_id,
                     speech_text,
                     transcript=display_text or message,
@@ -221,19 +252,31 @@ class AIAssistantDialogRuntimeMixin:
                     music_enable,
                 )
                 if audio_path:
-                    await self.send_audio(
+                    return await self.send_audio(
                         audio_path,
                         transcript=display_text or message,
                         record_history=record_history,
                     )
                 else:
-                    await self.send_text(display_text, at_user_id=at_user_id, record_history=record_history)
+                    return await self.send_text(display_text, at_user_id=at_user_id, record_history=record_history)
             else:
-                await self.send_text(display_text, at_user_id=at_user_id, record_history=record_history)
+                return await self.send_text(display_text, at_user_id=at_user_id, record_history=record_history)
         else:
-            await self.send_text(display_text, at_user_id=at_user_id, record_history=record_history)
+            return await self.send_text(display_text, at_user_id=at_user_id, record_history=record_history)
 
     async def switch_character(self, target_name: str) -> bool:
+        return await self._with_conversation_lock(self._switch_character_now, target_name)
+
+    async def _with_conversation_lock(self, action, *args):
+        from .model_requests import current_model_run
+        state = getattr(self, '_conversation_state', None)
+        run = current_model_run()
+        if state is not None and not (getattr(run, 'active', False) and run.state is state):
+            async with state.lock:
+                return await action(*args)
+        return await action(*args)
+
+    async def _switch_character_now(self, target_name: str) -> bool:
         if target_name not in self.character_dict:
             return False
 
@@ -287,7 +330,17 @@ class AIAssistantDialogRuntimeMixin:
             await self.send_text("嗯嗯，明白了！随时来找我玩哦~")
 
     async def clear_conversation(self):
+        return await self._with_conversation_lock(self._clear_conversation_now)
+
+    async def _clear_conversation_now(self):
         self.msg_list = [self.msg_list[0]] if self.msg_list else []
+        state = getattr(self, '_conversation_state', None)
+        if state is not None:
+            state.recent.clear()
+            state.tasks.clear()
+            state.window = None
+            state.save('recent', [])
+            state.save('tasks', [])
         await self.send("呜呜，头好痛...")
 
     async def switch_character_menu(self):
@@ -300,53 +353,23 @@ class AIAssistantDialogRuntimeMixin:
                     break
 
     def add_message(self, record: Dict):
-        self.msg_list.append(record)
-        record_text = record.get("content", "")
-        if len(record_text) > config.max_single_msg_length:
-            record["content"] = record_text[-config.max_single_msg_length:]
-        if len(self.msg_list) > config.max_msg_count:
-            self.msg_list = [self.msg_list[0]] + self.msg_list[-(config.max_msg_count - 1) :]
+        self.add_messages([record])
+
+    def add_messages(self, records: List[Dict]):
+        for record in records:
+            record_text = record.get("content") or ""
+            if len(record_text) > config.max_single_msg_length:
+                record["content"] = record_text[-config.max_single_msg_length:]
+        self.msg_list.extend(records)
         self.truncate_msg_list()
 
     def clean_invalid_tool_calls(self):
-        if len(self.msg_list) <= 1:
-            return
-
-        cleaned = [self.msg_list[0]]
-        index = 1
-        while index < len(self.msg_list):
-            message = self.msg_list[index]
-            if message.get("role") == "assistant" and message.get("tool_calls"):
-                tool_call_ids = {tool_call.get("id") for tool_call in message.get("tool_calls", [])}
-                next_index = index + 1
-                found_responses = set()
-
-                while next_index < len(self.msg_list):
-                    next_message = self.msg_list[next_index]
-                    if next_message.get("role") == "tool":
-                        found_responses.add(next_message.get("tool_call_id"))
-                        next_index += 1
-                    else:
-                        break
-
-                if tool_call_ids == found_responses:
-                    for position in range(index, next_index):
-                        cleaned.append(self.msg_list[position])
-                    index = next_index
-                else:
-                    print("[清理] 移除无效的工具调用消息（缺少 tool 响应）")
-                    index = next_index
-            else:
-                cleaned.append(message)
-                index += 1
-
-        self.msg_list = cleaned
+        self.msg_list = sanitize_tool_history(self.msg_list)
 
     def truncate_msg_list(self):
-        total_length = sum(len(message.get("content", "")) for message in self.msg_list)
-        while total_length > config.max_total_length and len(self.msg_list) > 1:
-            del self.msg_list[1]
-            total_length = sum(len(message.get("content", "")) for message in self.msg_list)
+        self.msg_list = trim_tool_history(
+            self.msg_list, max_count=config.max_msg_count, max_length=config.max_total_length,
+        )
 
     def _get_menu_items(self) -> List[MenuItem]:
         return BASE_MENU_ITEMS

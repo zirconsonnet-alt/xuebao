@@ -6,7 +6,7 @@ import yaml
 
 
 LAW_SPEC_RELATIVE_PATH = Path("laws") / "laws.spec.v0.yaml"
-LAW_FALLBACK_SOURCE_RELATIVE_PATH = Path("laws") / "laws.md"
+LAW_FALLBACK_SOURCE_RELATIVE_PATH = Path("laws") / "群宪法及治理条例.md"
 
 IMPLEMENTED_GOVERNANCE_CASE_TYPES = (
     "ordinary_proposal",
@@ -19,6 +19,11 @@ IMPLEMENTED_GOVERNANCE_CASE_TYPES = (
     "emergency_protection",
     "formal_discipline",
     "formal_discipline_review",
+    "active_confirmation",
+    "voter_roster_confirmation",
+    "migration_succession",
+    "technical_custodian_registration",
+    "technical_handover_request",
 )
 
 CASE_TYPE_LABELS = {
@@ -32,6 +37,11 @@ CASE_TYPE_LABELS = {
     "emergency_protection": "紧急防护",
     "formal_discipline": "正式处分",
     "formal_discipline_review": "处分复核",
+    "active_confirmation": "活跃确认",
+    "voter_roster_confirmation": "名册确认",
+    "migration_succession": "迁移/备份承接",
+    "technical_custodian_registration": "技术保管登记",
+    "technical_handover_request": "技术交接请求",
 }
 
 GOVERNANCE_DEFAULT_CONFIG = {
@@ -55,7 +65,99 @@ GOVERNANCE_DEFAULT_CONFIG = {
     "governance_emergency_supporters": 5,
     "governance_default_ban_minutes": 60,
     "governance_max_ban_minutes": 1440,
+    "governance_active_confirmation_hours": 48,
+    "governance_roster_publicity_hours": 48,
+    "governance_roster_objection_hours": 12,
+    "governance_roster_recovery_extension_ratio": 0.1,
+    "governance_migration_vote_duration_seconds": 24 * 3600,
+    "governance_technical_custodian_update_days": 90,
 }
+
+CLOSURE_PAYLOAD_KEY = "closure"
+CLOSURE_SECTION_DEADLINES = "deadlines"
+CLOSURE_SECTION_REMINDERS = "reminders"
+CLOSURE_SECTION_DELIVERIES = "deliveries"
+CLOSURE_SECTION_FALLBACK_SUPPLEMENTS = "fallback_supplements"
+CLOSURE_SECTION_ANONYMOUS_AUDITS = "anonymous_audits"
+CLOSURE_SECTION_ELDER_COUNCIL_RECORDS = "elder_council_records"
+CLOSURE_AUDIT_ACTION = "governance_closure_summary_recorded"
+
+CLOSURE_DUE_STATUSES = (
+    "pending",
+    "due_soon",
+    "due",
+    "advanced",
+    "blocked",
+    "handoff_required",
+    "closed",
+)
+
+CLOSURE_DUE_OUTCOME_LABELS = {
+    "remind_only": "只提醒",
+    "auto_progress_allowed": "可自动推进",
+    "blocked": "需补正",
+    "handoff_required": "需人工接力",
+}
+
+CLOSURE_FORBIDDEN_AUTOMATIC_EFFECTS = (
+    "最终移出",
+    "长期禁言",
+    "限制政治权利",
+    "迁移/正当性转移",
+    "平台最高控制权转移",
+)
+
+CLOSURE_DEADLINE_REASON_LABELS = {
+    "nomination_publicity_elapsed": "提名公示期届满",
+    "questioning_elapsed": "陈述与质询期届满",
+    "runoff_ready": "复选/加投待启动",
+    "proposal_review_due": "提案程序审查期限届满",
+    "proposal_discussion_elapsed": "讨论期届满",
+    "response_window_elapsed": "回应期届满",
+    "cooling_elapsed": "冷却期届满",
+    "honor_owner_response_elapsed": "紧急响应期限届满",
+    "temporary_measure_elapsed": "临时措施期限届满",
+    "formal_bridge_due": "紧急措施转正式期限届满",
+    "initial_review_due": "紧急初步复核期限届满",
+    "acceptance_due": "正式处分受理审查期限届满",
+    "notice_ready": "正式处分待送达",
+    "notice_due": "送达视为完成期限届满",
+    "defense_due": "申辩期届满",
+    "review_start_due": "处分复核启动审查期限届满",
+    "reopened_followup": "复核重启后续待处理",
+    "denied_followup": "复核驳回后续待处理",
+    "migration_ratification_due": "迁移/备份追认期限届满",
+    "technical_handover_due": "技术交接响应期限届满",
+}
+
+CLOSURE_AUTO_PROGRESS_REASONS = (
+    "nomination_publicity_elapsed",
+    "questioning_elapsed",
+    "runoff_ready",
+    "proposal_review_due",
+    "proposal_discussion_elapsed",
+    "response_window_elapsed",
+    "cooling_elapsed",
+)
+
+CLOSURE_HANDOFF_REQUIRED_REASONS = (
+    "temporary_measure_elapsed",
+    "formal_bridge_due",
+    "initial_review_due",
+    "notice_due",
+    "defense_due",
+    "review_start_due",
+    "reopened_followup",
+    "denied_followup",
+    "migration_ratification_due",
+    "technical_handover_due",
+)
+
+CLOSURE_BLOCKED_REASONS = (
+    "acceptance_due",
+    "notice_ready",
+    "honor_owner_response_elapsed",
+)
 
 
 def get_repo_root() -> Path:
@@ -114,6 +216,21 @@ def get_supported_workflow_specs() -> Dict[str, Dict[str, Any]]:
 
 __all__ = [
     "CASE_TYPE_LABELS",
+    "CLOSURE_AUDIT_ACTION",
+    "CLOSURE_AUTO_PROGRESS_REASONS",
+    "CLOSURE_BLOCKED_REASONS",
+    "CLOSURE_DEADLINE_REASON_LABELS",
+    "CLOSURE_DUE_OUTCOME_LABELS",
+    "CLOSURE_DUE_STATUSES",
+    "CLOSURE_FORBIDDEN_AUTOMATIC_EFFECTS",
+    "CLOSURE_HANDOFF_REQUIRED_REASONS",
+    "CLOSURE_PAYLOAD_KEY",
+    "CLOSURE_SECTION_DEADLINES",
+    "CLOSURE_SECTION_DELIVERIES",
+    "CLOSURE_SECTION_FALLBACK_SUPPLEMENTS",
+    "CLOSURE_SECTION_ANONYMOUS_AUDITS",
+    "CLOSURE_SECTION_ELDER_COUNCIL_RECORDS",
+    "CLOSURE_SECTION_REMINDERS",
     "GOVERNANCE_DEFAULT_CONFIG",
     "IMPLEMENTED_GOVERNANCE_CASE_TYPES",
     "LAW_FALLBACK_SOURCE_RELATIVE_PATH",

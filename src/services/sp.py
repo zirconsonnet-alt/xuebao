@@ -26,7 +26,14 @@ class _TurtleSoupCommandHandler(CommandHandler):
         return "sp.jpg"
 
     def get_commands(self) -> List[Tuple[str, Callable]]:
-        return [("启动", self.start_game)]
+        return [("启动", self.start_game), ("1人模式", self.start_solo_game)]
+
+    async def start_solo_game(self) -> None:
+        if not self.manager.start_solo_game(self.event.group_id, self.event.user_id, self.event.self_id):
+            if self.matcher is not None:
+                await self.matcher.finish("⚠️ 本群已有一个进行中的海龟汤游戏")
+            return {"success": False, "message": "本群已有一个进行中的海龟汤游戏"}
+        return {"success": True, "message": "已提交抽题任务，正在准备汤面。", "pending": True, "terminal": True}
 
     async def start_game(self) -> None:
         group_id = self.event.group_id
@@ -55,6 +62,13 @@ class TurtleSoupService(BaseService):
     service_type = Services.TurtleSoup
     default_config = {"enabled": False}
     enabled = config_property("enabled")
+
+    @service_action(cmd="海龟汤单人", aliases={"单人海龟汤"},
+                    desc="群友要求玩海龟汤、来一局海龟汤或让雪豹主持时调用；从本地题库随机抽题，雪豹主持，一个人即可开始。",
+                    visible=False, tool_callable=True, tool_name="start_turtle_soup")
+    @check_enabled
+    async def solo_turtle_soup(self, event: GroupMessageEvent, matcher: Matcher = None):
+        return await _TurtleSoupCommandHandler(matcher, event, "").start_solo_game()
 
     @service_action(cmd="海龟汤", need_arg=True, desc="打开海龟汤菜单")
     @check_enabled

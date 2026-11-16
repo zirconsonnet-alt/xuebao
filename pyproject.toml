@@ -32,7 +32,7 @@ transitions = "^0.9.3"
 openai = "^2.14.0"
 mcp = "1.26.0"
 ffmpeg = "^1.4"
-edge-tts = "^7.2.7"
+edge-tts = "^7.3.1"
 numpy = "*"
 matplotlib = "*"
 nonebot-session-to-uninfo = "^0.0.2"
@@ -57,7 +57,7 @@ librosa = "^0.11.0"
 pretty_midi_fix = "^0.2.0"
 huggingface_hub = "^1.7.1"
 nnAudio = "^0.3.4"
-torch = "^2.10.0"
+torch = { version = "2.10.0+cpu", source = "pytorch-cpu" }
 yt-dlp = "^2026.3.13"
 mutagen = "^1.47.0"
 [tool.poetry.group.dev.dependencies]
@@ -88,3 +88,13 @@ adapters = [
 [build-system]
 requires = ["poetry_core>=1.0.0"]
 build-backend = "poetry.core.masonry.api"
+
+[[tool.poetry.source]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+priority = "explicit"
+
+[[tool.poetry.source]]
+name = "tencent-pypi"
+url = "https://mirrors.cloud.tencent.com/pypi/simple"
+priority = "primary"

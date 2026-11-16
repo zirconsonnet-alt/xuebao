@@ -14,6 +14,16 @@ from src.support.group import run_flow
 from .base import BaseService, check_enabled, config_property, service_action
 
 TIME_TYPES = {"今日", "昨日", "本周", "上周", "本月", "上月", "年度", "历史"}
+RANK_TOOL_PERIODS = {
+    "今日": "today",
+    "昨日": "yesterday",
+    "本周": "this_week",
+    "上周": "last_week",
+    "本月": "this_month",
+    "上月": "last_month",
+    "年度": "year",
+    "历史": "history",
+}
 
 
 @dataclass
@@ -122,6 +132,7 @@ def _make_rank_action(time_type: str):
         need_arg=True,
         desc=f"查看{time_type}B话榜（支持：-g 群号 -k 关键词）",
         tool_callable=True,
+        tool_name=f"dialectlist_rank_{RANK_TOOL_PERIODS[time_type]}",
     )
     @check_enabled
     async def _action(self, event: GroupMessageEvent, arg: Message):

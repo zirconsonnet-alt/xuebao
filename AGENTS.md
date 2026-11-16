@@ -257,6 +257,6 @@
 对高影响、高副作用、关键语义不清的改动必须先确认。
 
 <!-- SPECKIT START -->
-Current Spec Kit feature: `002-server-one-click-deploy`.
-For implementation context, read `specs/002-server-one-click-deploy/plan.md`.
+Current Spec Kit feature: `004-governance-bot-closure`.
+For implementation context, read `specs/004-governance-bot-closure/plan.md`.
 <!-- SPECKIT END -->

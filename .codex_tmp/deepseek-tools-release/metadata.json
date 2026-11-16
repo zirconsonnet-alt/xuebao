@@ -1,0 +1,12 @@
+{
+  "stage": "/tmp/xuebao-toolnames-Es2qLukU",
+  "release": "deepseek-tools-20261116023904",
+  "backup": "/home/bylou/xuebao/backups/deepseek-tools-20261116023904",
+  "files": [
+    "src/services/base.py",
+    "src/services/dialectlist.py",
+    "src/support/core.py"
+  ],
+  "old_image": "sha256:56e6dae512f436975e45ae63175354983612a4d7d495404bb42d83c21eb8592d",
+  "image": "xuebao-bot:deepseek-tools-20261116023904"
+}

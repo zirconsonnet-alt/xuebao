@@ -963,7 +963,7 @@ def test_all_decorated_tools_are_registered_in_service_bridge(boot_runtime):
     expected_service_tools = set()
     for service_type, _, attr_name, meta in inventory["actions"]:
         if meta.get("tool_callable", False) and not bridge._should_skip_service_tool(attr_name=attr_name, meta=meta):
-            expected_service_tools.add(f"{service_type.value}_{attr_name}")
+            expected_service_tools.add(meta.get("tool_name") or f"{service_type.value}_{attr_name}")
 
     assert expected_ai_tools <= registered_tools
     assert expected_service_tools <= registered_tools
@@ -1000,7 +1000,11 @@ def test_all_registered_tools_can_execute_through_bridge(boot_runtime):
             setattr(service_obj.__class__, meta.method_name, make_stub(tool_name))
 
     class DummyManager:
-        async def get_service(self, group_id: int, service_type: Services):
+        _service_classes = {service_type: SimpleNamespace(default_config={'enabled': True}) for service_type in service_objects}
+        group = SimpleNamespace(db=DummyDB())
+        def get_group(self, group_id, **kwargs):
+            return self.group
+        async def get_service(self, group_id: int, service_type: Services, **kwargs):
             return service_objects[service_type]
 
     bridge.set_service_manager(DummyManager())

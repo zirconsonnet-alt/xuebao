@@ -33,13 +33,16 @@ from openai import OpenAI
 from .config import load_ai_runtime_config, load_ai_secrets_config
 from .model_chains import (
     AI_MODEL_LISTS_CONFIG_PATH,
+    DEFAULT_LLM_MODEL,
     get_image_generation_model_chain,
     get_llm_model_chain,
     get_vision_model_chain,
     load_ai_model_chains,
+    is_deepseek_llm_model,
 )
 from ..cache_cleanup import cleanup_speech_cache
 from ..core import VisionGateway
+from ..llm_policy import DEEPSEEK_BASE_URL
 from ..storage_guard import ensure_optional_write_allowed
 
 
@@ -72,8 +75,8 @@ class AIAssistantConfig:
     llm_models: List[str] = field(default_factory=list)
     vision_models: List[str] = field(default_factory=list)
     image_generation_models: List[str] = field(default_factory=list)
-    model: str = "deepseek-ai/DeepSeek-V3.2"
-    official_llm_fallback_model: str = "deepseek-chat"
+    model: str = DEFAULT_LLM_MODEL
+    official_llm_fallback_model: str = DEFAULT_LLM_MODEL
     default_temperature: float = 1.0
     tool_max_rounds: int = 3
     tool_orchestrator: str = "langgraph"
@@ -126,8 +129,8 @@ class AIAssistantConfig:
             llm_models=llm_models,
             vision_models=vision_models,
             image_generation_models=image_generation_models,
-            model=str(llm_models[0] if llm_models else "deepseek-ai/DeepSeek-V3.2"),
-            official_llm_fallback_model=str(runtime_config.get("official_llm_fallback_model", "deepseek-chat")).strip(),
+            model=str(llm_models[0] if llm_models else DEFAULT_LLM_MODEL),
+            official_llm_fallback_model=str(runtime_config.get("official_llm_fallback_model", DEFAULT_LLM_MODEL)).strip(),
             default_temperature=float(runtime_config.get("default_temperature", 1.0)),
             tool_max_rounds=int(runtime_config.get("tool_max_rounds", 3)),
             tool_orchestrator=str(runtime_config.get("tool_orchestrator", "langgraph")),
@@ -245,7 +248,10 @@ def _get_anthropic_upstream() -> tuple[str, str]:
 
 
 def _get_deepseek_upstream() -> tuple[str, str]:
-    return config.deepseek_api_key, config.deepseek_base_url
+    base_url = AIAssistantConfig._normalize_base_url(config.deepseek_base_url)
+    if base_url != DEEPSEEK_BASE_URL:
+        return "", ""
+    return config.deepseek_api_key.strip(), base_url
 
 
 def _has_deepseek_upstream() -> bool:
@@ -259,7 +265,7 @@ def _resolve_upstream_settings(model: str) -> tuple[str, str]:
     anthropic_key, anthropic_base = _get_anthropic_upstream()
     deepseek_key, deepseek_base = _get_deepseek_upstream()
 
-    if "/" not in model and model.startswith("deepseek-") and deepseek_key:
+    if is_deepseek_llm_model(model):
         return deepseek_key, deepseek_base
     if "/" in model and modelscope_key:
         return modelscope_key, modelscope_base
@@ -279,15 +285,28 @@ def get_llm_models_to_try(primary_model: str | None = None) -> List[str]:
     return get_llm_model_chain(primary_model)
 
 
+def has_llm_upstream_for_model(model: str) -> bool:
+    return is_deepseek_llm_model(model) and _has_deepseek_upstream()
+
+
+def get_llm_upstream_context(model: str) -> UpstreamContext:
+    if not is_deepseek_llm_model(model):
+        raise ValueError(f"大语言模型只允许使用 DeepSeek 官方模型，当前为：{model}")
+    if not _has_deepseek_upstream():
+        raise ValueError("请配置有效的 deepseek_api_key，且 deepseek_base_url 只能使用 https://api.deepseek.com/v1")
+    return get_upstream_context(model)
+
+
 def get_official_llm_fallback_model() -> str:
-    return str(config.official_llm_fallback_model or "").strip()
+    model = str(config.official_llm_fallback_model or "").strip()
+    return model if is_deepseek_llm_model(model) else ""
 
 
 def has_official_llm_fallback_upstream() -> bool:
     fallback_model = get_official_llm_fallback_model()
     return bool(
         fallback_model
-        and fallback_model.startswith("deepseek-")
+        and is_deepseek_llm_model(fallback_model)
         and _has_deepseek_upstream()
     )
 
@@ -296,24 +315,10 @@ def get_official_llm_fallback_upstream_context(model: str | None = None) -> Upst
     fallback_model = str(model or get_official_llm_fallback_model() or "").strip()
     if not fallback_model:
         raise ValueError("未配置 DeepSeek 官方兜底模型")
-    if not fallback_model.startswith("deepseek-"):
+    if not is_deepseek_llm_model(fallback_model):
         raise ValueError(f"官方兜底模型必须是 DeepSeek 官方模型，当前为：{fallback_model}")
 
-    api_key, base_url = _get_deepseek_upstream()
-    if not api_key or not base_url:
-        raise ValueError("未配置 DeepSeek 官方上游")
-
-    normalized_base_url = AIAssistantConfig._normalize_base_url(base_url)
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    return UpstreamContext(
-        api_key=api_key,
-        base_url=normalized_base_url,
-        client=OpenAI(api_key=api_key, base_url=normalized_base_url),
-        headers=headers,
-    )
+    return get_llm_upstream_context(fallback_model)
 
 
 def get_vision_models_to_try() -> List[str]:

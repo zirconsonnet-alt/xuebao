@@ -22,6 +22,9 @@ class _FakeGroup:
         self.laws_path = root / "laws"
         self.laws_path.mkdir(parents=True, exist_ok=True)
         self.sent_messages: list[str] = []
+        self.notices: list[dict] = []
+        self.member_role = "owner"
+        self.member_list: list[dict] = [{"user_id": self._self_id, "role": "owner"}]
         self._is_voting = False
 
     @property
@@ -38,6 +41,20 @@ class _FakeGroup:
     async def send_msg(self, message):
         self.sent_messages.append(str(message))
 
+    async def send_notice(self, message):
+        self.notices.append(
+            {
+                "notice_id": len(self.notices) + 1,
+                "message": {"text": str(message)},
+            }
+        )
+
+    async def del_notice(self, notice_id: int):
+        self.notices = [notice for notice in self.notices if int(notice["notice_id"]) != int(notice_id)]
+
+    async def get_notice(self):
+        return list(self.notices)
+
     async def ban(self, user_id, duration_seconds):
         return None
 
@@ -48,16 +65,20 @@ class _FakeGroup:
         return None
 
     async def get_group_member_info(self, user_id):
+        if int(user_id) == int(self._self_id):
+            role = self.member_role
+        else:
+            role = "member"
         return {
             "user_id": int(user_id),
             "nickname": f"U{user_id}",
             "card": "",
-            "role": "member",
+            "role": role,
             "title": "",
         }
 
     async def get_group_member_list(self):
-        return []
+        return list(self.member_list)
 
     def get_all_laws(self):
         return []
@@ -345,6 +366,136 @@ def test_proposal_result_publication_and_review_request_are_recorded() -> None:
         assert audit_row is not None
         context = json.loads(audit_row[2] or "{}")
         assert context["case_type"] == "ordinary_proposal"
+    finally:
+        if db is not None:
+            db.conn.close()
+        tmp.cleanup()
+
+
+def test_approved_ordinary_proposal_repeals_topic_and_refreshes_notice() -> None:
+    tmp = TemporaryDirectory()
+    db = None
+    try:
+        root = Path(tmp.name)
+        db = GroupDatabase(9527, root)
+        group = _FakeGroup(db, root)
+        service = _FakeService(group)
+        manager = build_governance_manager(service)
+        storage = manager.storage
+
+        for user_id in range(100, 110):
+            _add_member(storage, user_id)
+
+        keep_topic_id = db.add_topic(101, "保留旧议题")
+        repeal_topic_id = db.add_topic(102, "废除目标议题")
+        asyncio.run(group.send_notice("本群已通过以下议题：\n1. 废除目标议题\n2. 保留旧议题"))
+
+        asyncio.run(
+            manager.create_proposal_command(
+                _make_event(103),
+                f"普通议题案 废除议题 #{repeal_topic_id} | 该议题已不再适用 | 废除议题 #{repeal_topic_id} | 通过后即时生效 | 否",
+            )
+        )
+        case_id = int(storage.find_open_case_by_type("ordinary_proposal")["case_id"])
+        proposal = storage.get_case(case_id)
+        payload = proposal.get("payload") or {}
+        assert payload["proposal_action"] == "repeal_topic"
+        assert payload["target_topic_id"] == repeal_topic_id
+
+        result_text = asyncio.run(
+            manager._finalize_proposal_vote(
+                case_id=case_id,
+                case=proposal,
+                tallies={1: 4, 2: 2, 3: 1},
+                voter_count=7,
+            )
+        )
+
+        assert f"已废除议题 #{repeal_topic_id}" in result_text
+        visible_topic_ids = {int(topic["topic_id"]) for topic in db.get_all_topics()}
+        assert keep_topic_id in visible_topic_ids
+        assert repeal_topic_id not in visible_topic_ids
+        assert group.notices == [
+            {
+                "notice_id": 1,
+                "message": {"text": "本群已通过以下议题：\n1. 保留旧议题"},
+            }
+        ]
+        proposal = storage.get_case(case_id)
+        payload = proposal.get("payload") or {}
+        assert payload["topic_repealed_at"]
+
+        actions = [
+            row[0]
+            for row in db.conn.execute(
+                """SELECT action
+                FROM engagement_events
+                WHERE domain_type = 'topic' AND subject_id = ?
+                ORDER BY event_id ASC""",
+                (str(repeal_topic_id),),
+            ).fetchall()
+        ]
+        assert actions[-1] == "repealed"
+    finally:
+        if db is not None:
+            db.conn.close()
+        tmp.cleanup()
+
+
+def test_approved_ordinary_proposal_handoffs_notice_refresh_when_bot_is_not_owner() -> None:
+    tmp = TemporaryDirectory()
+    db = None
+    try:
+        root = Path(tmp.name)
+        db = GroupDatabase(9527, root)
+        group = _FakeGroup(db, root)
+        group.member_role = "admin"
+        group.member_list = [
+            {"user_id": 114514, "role": "admin"},
+            {"user_id": 300, "role": "owner"},
+        ]
+        service = _FakeService(group)
+        manager = build_governance_manager(service)
+        storage = manager.storage
+
+        for user_id in (100, 101, 102):
+            _add_member(storage, user_id)
+        storage.set_role_status(
+            user_id=100,
+            role_code="elder",
+            status="active",
+            source="test_seed",
+            operator_id=100,
+            notes="test_seed",
+        )
+        topic_id = db.add_topic(100, "废除目标议题")
+
+        asyncio.run(
+            manager.create_proposal_command(
+                _make_event(101),
+                SimpleNamespace(extract_plain_text=lambda: f"普通议题案 废除旧议题 | 议题失效 | 废除议题 #{topic_id} | 通过后即生效 | 否"),
+            )
+        )
+        case = storage.find_open_case_by_type("ordinary_proposal")
+        assert case is not None
+        case_id = int(case["case_id"])
+        proposal = storage.get_case(case_id)
+        assert proposal is not None
+        result_text = asyncio.run(
+            manager._finalize_proposal_vote(
+                case_id=case_id,
+                case=proposal,
+                tallies={1: 3, 2: 0, 3: 0},
+                voter_count=3,
+            )
+        )
+
+        resolved_case = storage.get_case(case_id)
+        assert resolved_case is not None
+        payload = resolved_case.get("payload") or {}
+        assert payload.get("topic_notice_refreshed") is False
+        assert "[CQ:at,qq=300]" in result_text
+        assert "无法直接刷新议题公告" in result_text
     finally:
         if db is not None:
             db.conn.close()

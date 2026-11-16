@@ -17,7 +17,7 @@ class PlayerManager:
         player_dict (Dict[str, List[Any]]): 根据职业划分的玩家字典，角色名称为键，玩家列表为值。
         last_words (Dict[Any, str]): 遗言字典，用于存储已死亡玩家的遗言。
     """
-    def __init__(self, group_id: int, player_registry: PlayerRegistry, transmitter: Transmitter):
+    def __init__(self, group_id: int, player_registry: PlayerRegistry, transmitter: Transmitter, ai_players=None):
         self.group_id = group_id
         self.player_registry = player_registry
         self.transmitter = transmitter
@@ -26,6 +26,8 @@ class PlayerManager:
         self.all_players: List[Player] = []
         self.player_dict: Dict[Role, List[Player]] = {}
         self.last_words = {}
+        self.ai_players = ai_players
+        self.phase = None
 
     @property
     def players_able_to_act(self):
@@ -47,13 +49,12 @@ class PlayerManager:
         for name, player_id in player_info_list.items():
             role = role_list.pop(0)
             self._add_player_to_list(player_id, name, role)
-        self.player_registry.add_players(self.group_id, [player.id for player in self.player_list])
         for player in self.player_list:
             role = player.role
             if role not in self.player_dict:
                 self.player_dict[role] = []
             self.player_dict[role].append(player)
-        self.player_registry.add_players(self.group_id, list(player_info_list.values()))
+        self.player_registry.add_players(self.group_id, [pid for pid in player_info_list.values() if pid > 0])
         self.all_players = self.player_list.copy()
 
     def _add_player_to_list(self, player_id: int, name: str, role: Role):
@@ -64,16 +65,17 @@ class PlayerManager:
             name (str): 要添加的玩家的昵称
             role (str): 要添加的玩家的职业
         """
-        player_group_name = PlayerDatabase().get_player_name(player_id)
-        self.player_list.append(
-            PlayerFactory.create_player(
-                player_id=player_id,
-                name=name,
-                group_name=player_group_name,
-                role=role,
-                transmitter=self.transmitter
-            )
+        player_group_name = name if player_id < 0 else PlayerDatabase().get_player_name(player_id)
+        player = PlayerFactory.create_player(
+            player_id=player_id,
+            name=name,
+            group_name=player_group_name,
+            role=role,
+            transmitter=self.transmitter
         )
+        if player_id < 0:
+            self.ai_players.register(player)
+        self.player_list.append(player)
 
     def _get_player_by_name(self, name: str) -> Optional[Player]:
         try:
@@ -198,6 +200,7 @@ class PlayerManager:
             players: List[Player],
             phase: Phase
     ):
+        self.phase = phase
         print(f'{','.join([p.name for p in players])}')
         print(f'{','.join([str(p.handled) for p in players])}')
         players_able_to_act = [player for player in players if player.can_act(phase)]

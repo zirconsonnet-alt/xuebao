@@ -356,8 +356,23 @@ async def render_card_message(card_data: Dict[str, Any]) -> Any:
     return await HtmlCardMaker(card_data).create_card()
 
 
-async def run_flow(group: Any, flow: dict) -> None:
+async def run_flow(group: Any, flow: dict, _cleanup=None) -> None:
+    from .interaction_cleanup import InteractionCleanup
+
+    cleanup = _cleanup
+    owns_cleanup = False
+    if cleanup is None and flow.get("routes"):
+        from nonebot.matcher import current_event
+        try:
+            origin = current_event.get()
+        except LookupError:
+            origin = None
+        if origin is not None and getattr(origin, "group_id", None) == getattr(group, "group_id", None):
+            cleanup = InteractionCleanup(group, origin)
+            owns_cleanup = True
     try:
+        if owns_cleanup:
+            await cleanup.consume(cleanup.origin)
         routes = flow.get("routes", {})
         card_data = dict(flow or {})
         try:
@@ -365,15 +380,21 @@ async def run_flow(group: Any, flow: dict) -> None:
         except Exception as exc:
             print(exc)
             fallback_text = format_card_fallback_text(card_data)
-            await group.send_msg(fallback_text or "❌ 卡片渲染失败")
+            receipt = await group.send_msg(fallback_text or "❌ 卡片渲染失败")
         else:
-            await group.send_msg(result)
+            receipt = await group.send_msg(result)
 
         if not routes:
             return
+        if cleanup is not None:
+            cleanup.track(receipt)
 
         timeout = flow.get("timeout", 60)
-        response = await wait_for(timeout)
+        if cleanup is not None:
+            selected = await cleanup.wait_event(timeout=timeout)
+            response = selected.get_message().extract_plain_text().strip() if selected is not None else None
+        else:
+            response = await wait_for(timeout)
         if not response or response.strip().lower() == "退出":
             await group.send_msg("❌ 已取消")
             return
@@ -385,13 +406,16 @@ async def run_flow(group: Any, flow: dict) -> None:
 
         target = routes[cmd]
         if isinstance(target, dict):
-            await run_flow(group, target)
+            await run_flow(group, target, cleanup)
             return
 
         await target()
     except Exception as exc:
         print(exc)
         await group.send_msg("❌ 操作超时或出错")
+    finally:
+        if owns_cleanup:
+            await cleanup.finish()
 
 
 class NoneBotGroupGateway:
@@ -451,13 +475,18 @@ class NoneBotGroupGateway:
         msg: Any,
         *,
         at_user_id: int | None = None,
-    ) -> None:
+    ) -> Any:
         rendered_message = build_group_message(msg, at_user_id=at_user_id)
+        from .tool_delivery import quoted_message
+        rendered_message = quoted_message(rendered_message)
         message_result = await self._bot().send_group_msg(group_id=group_id, message=rendered_message)
         self._bridge_ai_output(group_id, rendered_message, message_result)
+        from .tool_delivery import record_delivery
+        record_delivery(message_result)
+        return message_result
 
     async def delete_msg(self, message_id: int) -> None:
-        await self._bot().delete_msg(message_id)
+        await self._bot().delete_msg(message_id=message_id)
 
     async def set_msg(self, message_id: int) -> None:
         await self._bot().set_essence_msg(message_id=message_id)
@@ -636,7 +665,7 @@ class Group:
         return self.gateway.get_self_id()
 
     async def send_msg(self, msg: Union[Message, str], *, at_user_id: int | None = None):
-        await self.gateway.send_msg(self.group_id, msg, at_user_id=at_user_id)
+        return await self.gateway.send_msg(self.group_id, msg, at_user_id=at_user_id)
 
     async def delete_msg(self, mid: int):
         await self.gateway.delete_msg(mid)
@@ -862,18 +891,54 @@ class GroupContext:
             group_gateway=self.gateway,
         )
 
+    async def _bot_is_platform_owner(self) -> bool:
+        try:
+            member_info = await self.group.get_group_member_info(self.group.self_id)
+        except Exception:
+            return False
+        return str((member_info or {}).get("role") or "").strip().lower() == "owner"
+
+    async def _list_platform_owner_ids(self) -> list[int]:
+        try:
+            members = await self.group.get_group_member_list()
+        except Exception:
+            return []
+        owner_ids: list[int] = []
+        for member in members:
+            try:
+                user_id = int(member.get("user_id") or 0)
+            except Exception:
+                continue
+            if user_id > 0 and str(member.get("role") or "").strip().lower() == "owner" and user_id not in owner_ids:
+                owner_ids.append(user_id)
+        return owner_ids
+
+    @staticmethod
+    def _format_at_users(user_ids: list[int]) -> str:
+        mentions = [f"[CQ:at,qq={int(user_id)}]" for user_id in user_ids if int(user_id) > 0]
+        return " ".join(mentions)
+
     async def process_group_notice(
         self,
         new_content_str: str,
         proposer_id: int,
         joiners: list[int],
     ):
-        await self._approve_topic_use_case.execute(
-            group_id=self.group_id,
-            proposer_id=proposer_id,
-            content=new_content_str,
-            joiners=joiners,
-        )
+        try:
+            await self._approve_topic_use_case.execute(
+                group_id=self.group_id,
+                proposer_id=proposer_id,
+                content=new_content_str,
+                joiners=joiners,
+            )
+        except Exception:
+            if await self._bot_is_platform_owner():
+                raise
+            owner_mentions = self._format_at_users(await self._list_platform_owner_ids())
+            owner_label = owner_mentions or "平台群主"
+            await self.group.send_msg(
+                f"机器人当前不是群主，无法直接刷新已通过议题公告。请{owner_label}协助：请刷新群公告中的已通过议题列表。"
+            )
 
     def __getattr__(self, name: str):
         return getattr(self.group, name)

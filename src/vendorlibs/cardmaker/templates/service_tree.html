@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><style>
+{% if font_path %}
+@font-face { font-family: CardFont; src: url("{{ font_path }}"); }
+{% endif %}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 20px; background: transparent; color: #172c3c; font-family: CardFont, "Microsoft YaHei", sans-serif; }
+.menu { width: {{ card_width }}px; padding: 32px 36px 26px; background: #faf9f5; border-radius: 16px; }
+{% if background %}
+.menu { background-image: linear-gradient(rgba(255,255,255,.60), rgba(255,255,255,.60)), url("{{ background }}"); background-size: 100% 100%; background-position: center; }
+{% endif %}
+.path { margin-bottom: 12px; color: #6e7c85; font-size: 16px; }
+h1 { margin: 0 0 22px; font-size: 34px; font-weight: 700; }
+.row { display: flex; align-items: baseline; gap: 18px; padding: 17px 0; border-top: 1px solid #dfe4e4; }
+.number { width: 22px; flex-shrink: 0; color: #186777; font-size: 25px; font-weight: 700; }
+.content { flex: 1; min-width: 0; }
+.name { font-size: 23px; font-weight: 600; }
+.description { margin-top: 7px; color: #66747e; font-size: 16px; line-height: 1.6; overflow-wrap: anywhere; }
+.status { color: #6b797f; font-size: 15px; white-space: nowrap; }
+.notice { margin: 14px 0 22px; color: #5c656c; font-size: 19px; line-height: 1.7; white-space: pre-wrap; }
+.footer { margin-top: 20px; padding-top: 18px; border-top: 1px solid #dfe4e4; color: #63737b; font-size: 16px; line-height: 1.6; }
+.page { float: right; }
+</style></head><body><main class="menu" data-card-root="true">
+{% if subtitle %}<div class="path">{{ subtitle | e }}</div>{% endif %}
+<h1>{{ title | e }}{% for stat in stats %}<span class="page status">{{ stat.value | e }}</span>{% endfor %}</h1>
+{% if text %}<div class="notice">{{ text | e }}</div>{% endif %}
+{% for item in items %}<div class="row"><div class="number">{{ item.index | e }}</div><div class="content"><div class="name">{{ item.title | e }}</div>{% if item.description %}<div class="description">{{ item.description | e }}</div>{% endif %}</div>{% if item.status %}<div class="status">{{ item.status | e }}</div>{% endif %}</div>{% endfor %}
+<div class="footer">{{ footer | e }}</div>
+</main></body></html>

@@ -161,6 +161,8 @@ class Player(ABC):
         self.name = player_name                 # 玩家的游戏昵称
         self.group_name = group_name            # 玩家的群组昵称
         self.transmitter = transmitter          # 广播器
+        self.is_ai = False
+        self.private_receiver = None
         self.last_message_time = 0              # 上一次给该玩家发消息的时间
         self._is_police = False                 # 是否上警
         self._is_chief = False                  # 是否为警长
@@ -293,7 +295,7 @@ class Player(ABC):
     async def notice(self, info: dict):
         phase = info.get('phase', None)
         if phase == Phase.MORNING and self.role not in [Role.WHITE_WOLF, Role.RIDER]:
-            await self.transmitter.send('🎙️' + MessageSegment.at(self.id) + f' 轮到您发言了。\n（发送“完毕”可结束发言）')
+            await self.transmitter.send('🎙️' + self.mention + f' 轮到您发言了。\n（发送“完毕”可结束发言）')
             await self.transmitter.ban(self.id, 0)
         elif phase == Phase.DAWN:
             await self.transmitter.send(f'🎙️ {self.name}您已被杀害，请发表遗言。\n（发送“完毕”结束发言）')
@@ -304,6 +306,10 @@ class Player(ABC):
     @abstractmethod
     def _notice(self, info: dict):
         pass
+
+    @property
+    def mention(self):
+        return MessageSegment.text(self.name) if self.is_ai else MessageSegment.at(self.id)
 
     @property
     def role(self):
@@ -389,6 +395,9 @@ class Player(ABC):
             return False
 
     async def send(self, message):
+        if self.is_ai:
+            self.private_receiver(message)
+            return
         current_time = time.time()
         wait_time = max(0.0, 1.0 - (current_time - self.last_message_time))
         if wait_time > 0.0:
@@ -738,7 +747,7 @@ class WhiteWolf(Player):
             ]
             await self.send(alive_players)
             await self.send_prompt(content, commands)
-            await self.transmitter.send('🎙️' + MessageSegment.at(self.id) + f' 轮到您发言了。\n（发送“完毕”可结束发言）')
+            await self.transmitter.send('🎙️' + self.mention + f' 轮到您发言了。\n（发送“完毕”可结束发言）')
             await self.transmitter.ban(self.id, 0)
 
 
@@ -930,8 +939,8 @@ class Hunter(Player):
             },
             {
                 'triggers': ('跳过', 'SKIP'),
-                'func': self.shoot_at_day,
-                'args': (Arg.TARGET_PLAYER,)
+                'func': self.skip_at_dusk,
+                'args': tuple()
             }
         ]
         self.have_shot = False
@@ -1136,7 +1145,7 @@ class Rider(Player):
             ]
             await self.send(alive_players)
             await self.send_prompt(content, commands)
-            await self.transmitter.send('🎙️' + MessageSegment.at(self.id) + f' 轮到您发言了。\n（发送“完毕”可结束发言）')
+            await self.transmitter.send('🎙️' + self.mention + f' 轮到您发言了。\n（发送“完毕”可结束发言）')
             await self.transmitter.ban(self.id, 0)
 
 

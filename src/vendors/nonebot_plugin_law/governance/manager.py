@@ -16,7 +16,21 @@ from ..metadata import (
     _build_idempotency_key,
     _build_session_key,
 )
-from ..spec import CASE_TYPE_LABELS, load_law_spec
+from ..spec import (
+    CASE_TYPE_LABELS,
+    CLOSURE_AUTO_PROGRESS_REASONS,
+    CLOSURE_BLOCKED_REASONS,
+    CLOSURE_DEADLINE_REASON_LABELS,
+    CLOSURE_DUE_OUTCOME_LABELS,
+    CLOSURE_FORBIDDEN_AUTOMATIC_EFFECTS,
+    CLOSURE_HANDOFF_REQUIRED_REASONS,
+    CLOSURE_SECTION_ANONYMOUS_AUDITS,
+    CLOSURE_SECTION_DEADLINES,
+    CLOSURE_SECTION_DELIVERIES,
+    CLOSURE_SECTION_ELDER_COUNCIL_RECORDS,
+    CLOSURE_SECTION_FALLBACK_SUPPLEMENTS,
+    load_law_spec,
+)
 from .storage import GovernanceStorage
 
 if TYPE_CHECKING:
@@ -32,6 +46,7 @@ class GovernanceManager:
         "honor_owner_impeachment": "honor_owner_impeachment",
         "elder_impeachment": "elder_impeachment",
         "elder_reboot": "elder_reboot",
+        "migration_succession": "constitutional_amendment",
     }
     _PROPOSAL_TYPE_LABELS = {
         "ordinary_proposal": "普通议题案",
@@ -77,8 +92,42 @@ class GovernanceManager:
     _PROPOSAL_ESCALATION_RATIO = Fraction(1, 10)
     _PROPOSAL_REVIEW_HOURS = 48
     _TEMPORARY_MEASURE_MAX_DAYS = 7
+    _TOPIC_REPEAL_PATTERN = re.compile(r"(?:废除|废止)\s*议题\s*[#＃]?\s*(\d+)")
     _BOOLEAN_TRUE_ALIASES = {"是", "高风险", "涉及高风险", "需要", "需要高风险", "yes", "true", "1"}
     _BOOLEAN_FALSE_ALIASES = {"否", "非高风险", "不涉及高风险", "不需要", "no", "false", "0"}
+    _MAJOR_PROCEDURE_ALIASES = {
+        "宪制修订": "constitutional_amendment",
+        "宪制修订案": "constitutional_amendment",
+        "修宪": "constitutional_amendment",
+        "基础治理": "basic_governance_norm",
+        "基础治理案": "basic_governance_norm",
+        "基础治理条例案": "basic_governance_norm",
+        "普通议题": "ordinary_proposal",
+        "普通议题案": "ordinary_proposal",
+        "弹劾": "impeachment",
+        "荣誉群主弹劾": "honor_owner_impeachment",
+        "元老弹劾": "elder_impeachment",
+        "重组": "elder_reboot",
+        "元老会重组": "elder_reboot",
+        "迁移": "migration_succession",
+        "迁移追认": "migration_succession",
+        "正式处分": "formal_discipline",
+        "限制表决": "formal_discipline_restrict_vote_or_remove",
+        "移出": "formal_discipline_restrict_vote_or_remove",
+    }
+    _RUNTIME_GAP_CASE_TYPES = {
+        "active_confirmation",
+        "voter_roster_confirmation",
+        "migration_succession",
+        "technical_custodian_registration",
+        "technical_handover_request",
+    }
+    _SECRET_PATTERNS = (
+        re.compile(r"\b(?:token|secret|password|passwd|pwd)\s*[:=]\s*\S{6,}", re.IGNORECASE),
+        re.compile(r"(?:令牌|密码|密钥)\s*[:：=]\s*\S{6,}"),
+        re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+        re.compile(r"\b[A-Za-z0-9_./+=-]{48,}\b"),
+    )
     _HONOR_OWNER_CANDIDATE_MIN_JOIN_DAYS = 14
     _HONOR_OWNER_TERM_DAYS = 90
     _HONOR_OWNER_CARETAKER_MAX_DAYS = 7
@@ -391,6 +440,8 @@ class GovernanceManager:
             f"- 平台管理员：{self._format_user_list(human_admin_ids) or '无'}",
         ]
         lines.extend(self._format_law_regime_status_lines())
+        lines.extend(self._format_runtime_gap_status_lines())
+        lines.extend(self._format_closure_status_lines())
         lines.extend(self._format_honor_owner_status_lines(honor_owner_id=honor_owner_id))
         if desired_elder_seat_count > 0:
             if elder_quorum_threshold > 0 and elder_special_threshold > 0:
@@ -424,6 +475,680 @@ class GovernanceManager:
         else:
             lines.append("- 生效冻结：无")
         await self.group.send_msg("\n".join(lines))
+
+    async def closure_scan_command(self, event: GroupMessageEvent, arg: Optional["Message"] = None) -> None:
+        case_id = self._parse_case_id(arg)
+        result = await self.scan_governance_closure(
+            case_id=case_id,
+            actor_id=int(getattr(event, "user_id", 0) or 0),
+        )
+        await self.group.send_msg(self._format_closure_scan_result(result))
+
+    async def register_delivery_command(self, event: GroupMessageEvent, arg: "Message") -> None:
+        plain_text = self._plain_text(arg)
+        case_id = self._parse_case_id(arg)
+        if case_id is None:
+            await self.group.send_msg("请使用“登记送达 <案件ID> <对象> <方式> <结果> [说明]”。")
+            return
+        case = self.storage.get_case(case_id)
+        if not case:
+            await self.group.send_msg(f"未找到治理案件 #{case_id}。")
+            return
+        tokens = plain_text.split(maxsplit=4)
+        if len(tokens) < 4:
+            await self.group.send_msg("请使用“登记送达 <案件ID> <对象> <方式> <结果> [说明]”。")
+            return
+        recipient = tokens[1]
+        method = self._normalize_delivery_method(tokens[2])
+        result = self._normalize_delivery_result(tokens[3])
+        if not method:
+            await self.group.send_msg("送达方式无效。支持：群公告、@、机器人私信、平台私聊、备用渠道。")
+            return
+        if not result:
+            await self.group.send_msg("送达结果无效。支持：已发送、已送达、失败、备用、不可达。")
+            return
+        note = tokens[4] if len(tokens) > 4 else ""
+        now = datetime.now()
+        deemed_delivered_at = self._delivery_deemed_at(method, now) if result in {"sent", "delivered", "alternate_recorded"} else None
+        record = {
+            "recipient": recipient,
+            "method": method,
+            "sent_at": now.isoformat(),
+            "deemed_delivered_at": deemed_delivered_at.isoformat() if deemed_delivered_at else "",
+            "result": result,
+            "failure_reason": self._extract_labeled_suffix(note, "失败原因") if result in {"failed", "unavailable"} else "",
+            "followup_channel": self._extract_labeled_suffix(note, "复核渠道") or self._extract_labeled_suffix(note, "后续渠道"),
+            "operator_id": int(event.user_id),
+            "note": note,
+        }
+        self.storage.append_case_closure_record(case_id, CLOSURE_SECTION_DELIVERIES, record)
+        self.storage.append_closure_audit_summary(
+            actor_id=event.user_id,
+            subject_type="governance_case",
+            subject_id=str(case_id),
+            result="delivery_recorded",
+            context=record,
+        )
+        lines = [f"送达记录已登记：案件 #{case_id}", f"- 方式：{tokens[2]} / 结果：{tokens[3]}"]
+        if deemed_delivered_at:
+            lines.append(f"- 视为送达时间：{deemed_delivered_at.strftime('%Y-%m-%d %H:%M')}")
+        lines.append(f"- 后续渠道：{record['followup_channel'] or '未标注'}")
+        await self.group.send_msg("\n".join(lines))
+
+    async def register_fallback_supplement_command(self, event: GroupMessageEvent, arg: "Message") -> None:
+        plain_text = self._plain_text(arg)
+        tokens = plain_text.split(maxsplit=4)
+        if len(tokens) < 5:
+            await self.group.send_msg("请使用“补录备援 <案件ID或事项> <类型> <主持人> <见证人> <摘要>”。")
+            return
+        case_id = self._parse_case_reference(tokens[0])
+        if case_id is not None and not self.storage.get_case(case_id):
+            await self.group.send_msg(f"未找到治理案件 #{case_id}。")
+            return
+        now = datetime.now()
+        summary = tokens[4].strip()
+        record = {
+            "matter": tokens[0],
+            "fallback_type": tokens[1],
+            "host": tokens[2],
+            "witnesses": [item.strip() for item in re.split(r"[,，、]", tokens[3]) if item.strip()],
+            "summary": summary,
+            "recorded_at": now.isoformat(),
+            "operator_id": int(event.user_id),
+            "record_origin": "manual_fallback",
+            "privacy_level": "restricted_summary" if self._contains_restricted_summary_hint(summary) else "public_summary",
+            "review_channel": "按对应程序申请复核",
+            "needs_reconciliation": True,
+        }
+        if case_id is not None:
+            self.storage.append_case_closure_record(case_id, CLOSURE_SECTION_FALLBACK_SUPPLEMENTS, record)
+            subject_type = "governance_case"
+            subject_id = str(case_id)
+        else:
+            subject_type = "governance_matter"
+            subject_id = tokens[0]
+        self.storage.append_closure_audit_summary(
+            actor_id=event.user_id,
+            subject_type=subject_type,
+            subject_id=subject_id,
+            result="fallback_supplement_recorded",
+            context=record,
+        )
+        await self.group.send_msg(
+            "\n".join(
+                [
+                    f"人工备援补录已登记：{tokens[0]}",
+                    f"- 类型：{tokens[1]}",
+                    f"- 隐私级别：{record['privacy_level']}",
+                    "- 效力边界：该补录不得替代追认、正式表决、复核或高风险正式程序。",
+                ]
+            )
+        )
+
+    async def register_anonymous_audit_command(self, event: GroupMessageEvent, arg: "Message") -> None:
+        plain_text = self._plain_text(arg)
+        case_id = self._parse_case_id(arg)
+        if case_id is None:
+            await self.group.send_msg("请使用“登记匿名审计 <案件ID> <原因> <审计人> [保存至/处理]”。")
+            return
+        case = self.storage.get_case(case_id)
+        if not case:
+            await self.group.send_msg(f"未找到治理案件 #{case_id}。")
+            return
+        tokens = plain_text.split(maxsplit=3)
+        if len(tokens) < 3:
+            await self.group.send_msg("请使用“登记匿名审计 <案件ID> <原因> <审计人> [保存至/处理]”。")
+            return
+        reason = self._normalize_anonymous_audit_reason(tokens[1])
+        if not reason:
+            await self.group.send_msg("匿名审计原因无效。支持：重复投票、身份冒用、机器人故障、计票错误、程序争议。")
+            return
+        note = tokens[3] if len(tokens) > 3 else ""
+        disposal = self._anonymous_audit_disposal_from_note(note)
+        retention_until = self._anonymous_audit_retention_from_note(note)
+        status = disposal or "retention_active"
+        record = {
+            "audit_reason": reason,
+            "auditors": [item.strip() for item in re.split(r"[,，、]", tokens[2]) if item.strip()],
+            "opened_at": datetime.now().isoformat(),
+            "retention_until": retention_until.isoformat() if retention_until else "",
+            "extension_reason": self._extract_labeled_suffix(note, "延期理由"),
+            "status": status,
+            "disposal": disposal,
+            "public_summary": self._anonymous_vote_public_summary(case),
+            "affects_result": "待审计确认" if disposal == "" else "仅记录处理状态",
+        }
+        self.storage.append_case_closure_record(case_id, CLOSURE_SECTION_ANONYMOUS_AUDITS, record)
+        self.storage.append_closure_audit_summary(
+            actor_id=event.user_id,
+            subject_type="governance_case",
+            subject_id=str(case_id),
+            result="anonymous_audit_recorded",
+            context=record,
+        )
+        lines = [
+            f"匿名审计已登记：案件 #{case_id}",
+            f"- 原因：{tokens[1]}",
+            f"- 状态：{self._anonymous_audit_status_label(status)}",
+            "- 公开边界：只公开统计、门槛计算、争议状态和审计状态；不公开个人票向。",
+        ]
+        if retention_until:
+            lines.append(f"- 保存至：{retention_until.strftime('%Y-%m-%d %H:%M')}")
+        await self.group.send_msg("\n".join(lines))
+
+    async def register_elder_council_record_command(self, event: GroupMessageEvent, arg: "Message") -> None:
+        plain_text = self._plain_text(arg)
+        tokens = plain_text.split(maxsplit=3)
+        if len(tokens) < 4:
+            await self.group.send_msg("请使用“登记元老会议事 <案件ID或事项> <事项类型> <参与/回避/表态摘要> <结论或期限>”。")
+            return
+        case_id = self._parse_case_reference(tokens[0])
+        if case_id is not None and not self.storage.get_case(case_id):
+            await self.group.send_msg(f"未找到治理案件 #{case_id}。")
+            return
+        record = self._build_elder_council_record(
+            matter=tokens[0],
+            matter_type=tokens[1],
+            summary=tokens[2],
+            conclusion=tokens[3],
+            actor_id=int(event.user_id),
+        )
+        if case_id is not None:
+            self.storage.append_case_closure_record(case_id, CLOSURE_SECTION_ELDER_COUNCIL_RECORDS, record)
+            subject_type = "governance_case"
+            subject_id = str(case_id)
+        else:
+            subject_type = "elder_council_matter"
+            subject_id = tokens[0]
+        self.storage.append_closure_audit_summary(
+            actor_id=event.user_id,
+            subject_type=subject_type,
+            subject_id=subject_id,
+            result="elder_council_recorded",
+            context=record,
+        )
+        lines = [f"元老会议事已登记：{tokens[0]}", f"- 结论：{record['result']}"]
+        if record["is_collective_decision"]:
+            lines.append("- 判断：已形成元老会集体决定。")
+        else:
+            lines.append("- 判断：未形成集体决定；单名或少数元老表态仅作为个人意见记录。")
+        if record["result"] in {"timed_out", "no_quorum", "transferred"}:
+            lines.append(f"- 后续：自动推进或补位路径：{record['next_actor']}")
+        await self.group.send_msg("\n".join(lines))
+
+    async def create_active_confirmation_command(
+        self,
+        event: GroupMessageEvent,
+        arg: Optional["Message"] = None,
+    ) -> None:
+        if not await self._ensure_governance_participant(event.user_id):
+            await self.group.send_msg("当前处于治理禁权状态，不能发起活跃确认。")
+            return
+        open_case = self.storage.find_open_case_by_type("active_confirmation")
+        if open_case:
+            await self.group.send_msg(f"当前已有进行中的活跃确认案件 #{open_case['case_id']}，请先推进或关闭。")
+            return
+        await self.sync_members(silent=True)
+        profiles = self.storage.list_member_profiles()
+        if not profiles:
+            await self.group.send_msg("当前没有成员档案，请先执行“同步治理成员”。")
+            return
+        now = datetime.now()
+        cutoff_ts = int((now - timedelta(days=30)).timestamp())
+        candidate_member_ids = [int(profile["user_id"]) for profile in profiles if int(profile["user_id"]) != int(self.group.self_id)]
+        already_active_member_ids: List[int] = []
+        for profile in profiles:
+            if int(profile["user_id"]) == int(self.group.self_id):
+                continue
+            try:
+                last_sent_time = int(profile.get("last_sent_time") or 0)
+            except Exception:
+                last_sent_time = 0
+            if last_sent_time >= cutoff_ts:
+                already_active_member_ids.append(int(profile["user_id"]))
+        confirmed_member_ids = [int(event.user_id)] if int(event.user_id) in candidate_member_ids else []
+        active_or_confirmed = set(already_active_member_ids) | set(confirmed_member_ids)
+        deferred_member_ids = [
+            user_id
+            for user_id in candidate_member_ids
+            if user_id not in active_or_confirmed and not self.storage.has_role(user_id, "suspended")
+        ]
+        confirmation_hours = self._config_int("governance_active_confirmation_hours", 48)
+        ends_at = now + timedelta(hours=confirmation_hours)
+        description = self._plain_text(arg) or "周期性活跃确认"
+        case_id = self.storage.create_case(
+            case_type="active_confirmation",
+            title="活跃确认",
+            description=description,
+            proposer_id=event.user_id,
+            target_user_id=None,
+            status="active",
+            phase="confirmation_open",
+            support_threshold=0,
+            vote_duration_seconds=0,
+            payload={
+                "scope": "periodic",
+                "started_at": now.isoformat(),
+                "ends_at": ends_at.isoformat(),
+                "candidate_member_ids": candidate_member_ids,
+                "already_active_member_ids": already_active_member_ids,
+                "confirmed_member_ids": confirmed_member_ids,
+                "deferred_threshold_member_ids": deferred_member_ids,
+                "recovered_member_ids": [],
+                "summary_ref": f"active_confirmation:{now.strftime('%Y%m%d%H%M')}",
+            },
+        )
+        self._record_runtime_gap_status_change(
+            actor_id=event.user_id,
+            case_id=case_id,
+            action="active_confirmation_created",
+            result="created",
+            context={"candidate_count": len(candidate_member_ids), "deferred_count": len(deferred_member_ids)},
+        )
+        await self.group.send_msg(
+            "\n".join(
+                [
+                    f"已发起活跃确认案件 #{case_id}。",
+                    f"- 成员档案：{len(candidate_member_ids)} 人",
+                    f"- 近 30 日已有活动：{len(already_active_member_ids)} 人",
+                    f"- 暂缓计入投票人数门槛分母：{len(deferred_member_ids)} 人",
+                    f"- 确认截止：{ends_at.strftime('%Y-%m-%d %H:%M')}",
+                    "- 暂缓计入不是禁权，不影响成员身份、申辩、复核或恢复确认。",
+                ]
+            )
+        )
+
+    async def create_voter_roster_confirmation_command(self, event: GroupMessageEvent, arg: "Message") -> None:
+        if not await self._ensure_governance_participant(event.user_id):
+            await self.group.send_msg("当前处于治理禁权状态，不能发起名册确认。")
+            return
+        fields, error = self._parse_pipe_fields(
+            self._plain_text(arg),
+            min_count=2,
+            usage="请使用“发起名册确认 <关联案件ID或事项标题> | <事项类型>”。",
+        )
+        if error:
+            await self.group.send_msg(error)
+            return
+        linked_case_ref = fields[0]
+        procedure_text = fields[1]
+        linked_case_id = self._parse_case_reference(linked_case_ref)
+        linked_case = self.storage.get_case(linked_case_id) if linked_case_id is not None else None
+        procedure_type = self._normalize_major_procedure_type(procedure_text)
+        now = datetime.now()
+        roster_member_ids = self._current_voting_member_ids()
+        latest_active_confirmation = self._latest_active_confirmation_case()
+        deferred_member_ids = self._case_member_id_list(latest_active_confirmation, "deferred_threshold_member_ids") if latest_active_confirmation else []
+        deferred_member_ids = [user_id for user_id in deferred_member_ids if user_id in roster_member_ids]
+        excluded_member_ids = self._excluded_member_ids_for_case(linked_case)
+        excluded_member_ids = [user_id for user_id in excluded_member_ids if user_id in roster_member_ids]
+        roster_count_a = len(roster_member_ids)
+        deferred_count_b = len(deferred_member_ids)
+        excluded_count_x = len(excluded_member_ids)
+        threshold_denominator = max(roster_count_a - deferred_count_b - excluded_count_x, 0)
+        publicity_hours = self._config_int("governance_roster_publicity_hours", 48)
+        objection_hours = self._config_int("governance_roster_objection_hours", 12)
+        publicity_ends_at = now + timedelta(hours=publicity_hours)
+        objection_ends_at = now + timedelta(hours=objection_hours)
+        linked_title = str((linked_case or {}).get("title") or linked_case_ref).strip()
+        case_id = self.storage.create_case(
+            case_type="voter_roster_confirmation",
+            title=f"名册确认：{linked_title}",
+            description=f"{procedure_text} 名册确认",
+            proposer_id=event.user_id,
+            target_user_id=None,
+            status="active",
+            phase="roster_publicity",
+            support_threshold=0,
+            vote_duration_seconds=0,
+            payload={
+                "linked_case_id": linked_case_id,
+                "linked_case_ref": linked_case_ref,
+                "linked_case_pending": linked_case_id is not None and linked_case is None,
+                "procedure_type": procedure_type,
+                "procedure_label": procedure_text,
+                "notice_roster_snapshot_at": now.isoformat(),
+                "roster_member_ids": roster_member_ids,
+                "roster_count_a": roster_count_a,
+                "deferred_threshold_member_ids": deferred_member_ids,
+                "deferred_count_b": deferred_count_b,
+                "excluded_member_ids": excluded_member_ids,
+                "excluded_count_x": excluded_count_x,
+                "threshold_denominator": threshold_denominator,
+                "publicity_started_at": now.isoformat(),
+                "publicity_ends_at": publicity_ends_at.isoformat(),
+                "objection_ends_at": objection_ends_at.isoformat(),
+                "objections": [],
+                "disputed_member_ids": [],
+                "extension_notice": self._build_roster_extension_notice(roster_count_a, latest_active_confirmation),
+            },
+        )
+        if linked_case:
+            self.storage.update_case_payload(
+                int(linked_case["case_id"]),
+                self._merge_case_payload(
+                    linked_case,
+                    {
+                        "roster_confirmation_case_id": case_id,
+                        "roster_threshold_denominator": threshold_denominator,
+                    },
+                ),
+            )
+        self._record_runtime_gap_status_change(
+            actor_id=event.user_id,
+            case_id=case_id,
+            action="voter_roster_confirmation_created",
+            result="created",
+            context={"linked_case_id": linked_case_id, "threshold_denominator": threshold_denominator},
+        )
+        lines = [
+            f"已发起名册确认案件 #{case_id}。",
+            f"- 关联事项：{linked_title}",
+            f"- 事项类型：{procedure_text}",
+            f"- 名册数 A：{roster_count_a}",
+            f"- 暂缓计入 B：{deferred_count_b}",
+            f"- 依法排除 X：{excluded_count_x}",
+            f"- 投票人数门槛分母 A-B-X：{threshold_denominator}",
+            f"- 公示截止：{publicity_ends_at.strftime('%Y-%m-%d %H:%M')}",
+            f"- 异议截止：{objection_ends_at.strftime('%Y-%m-%d %H:%M')}",
+        ]
+        extension_notice = self._build_roster_extension_notice(roster_count_a, latest_active_confirmation)
+        if extension_notice:
+            lines.append(f"- 顺延提示：{extension_notice}")
+        await self.group.send_msg("\n".join(lines))
+
+    async def create_roster_objection_command(self, event: GroupMessageEvent, arg: "Message") -> None:
+        plain_text = self._plain_text(arg)
+        case_id = self._parse_case_id(arg)
+        if case_id is None:
+            await self.group.send_msg("请使用“名册异议 <名册确认案件ID> @成员 <理由或证据摘要>”。")
+            return
+        case = self.storage.get_case(case_id)
+        if not case or case["case_type"] != "voter_roster_confirmation":
+            await self.group.send_msg("未找到对应名册确认案件。")
+            return
+        target_user_id, remaining = self._parse_target_argument(event, arg)
+        if not target_user_id:
+            await self.group.send_msg("请在名册异议中 @ 被异议成员。")
+            return
+        reason = re.sub(r"^\s*\d+\s*", "", remaining).strip() or "资格异议待补充理由"
+        payload = case.get("payload") or {}
+        objections = payload.get("objections") or []
+        if not isinstance(objections, list):
+            objections = []
+        objection_record = {
+            "objector_id": int(event.user_id),
+            "target_user_id": int(target_user_id),
+            "reason": reason,
+            "created_at": datetime.now().isoformat(),
+            "status": "unresolved",
+            "source_text": plain_text,
+        }
+        disputed_member_ids = self._case_member_id_list(case, "disputed_member_ids")
+        if int(target_user_id) not in disputed_member_ids:
+            disputed_member_ids.append(int(target_user_id))
+        self.storage.update_case_payload(
+            case_id,
+            self._merge_case_payload(
+                case,
+                {
+                    "objections": [*objections, objection_record],
+                    "disputed_member_ids": sorted(disputed_member_ids),
+                    "latest_objection_at": objection_record["created_at"],
+                    "dispute_vote_boundary": "投票前不能完成核验的对象允许投票，但票据进入争议票统计，不公开个人票向。",
+                },
+            ),
+        )
+        self._record_runtime_gap_status_change(
+            actor_id=event.user_id,
+            case_id=case_id,
+            action="roster_objection_recorded",
+            result="recorded",
+            context={"target_user_id": target_user_id, "reason": reason},
+        )
+        await self.group.send_msg(
+            "\n".join(
+                [
+                    f"已记录名册异议：案件 #{case_id}",
+                    f"- 被异议成员：{self._format_user(target_user_id)}",
+                    f"- 理由摘要：{reason}",
+                    "- 当前处理：列入争议成员；如投票前无法核验，其票据按争议票封存并进入双视图计算。",
+                ]
+            )
+        )
+
+    async def show_governance_vote_result_command(self, event: GroupMessageEvent, arg: "Message") -> None:
+        case_id = self._parse_case_id(arg)
+        if case_id is None:
+            await self.group.send_msg("请使用“治理投票结果 <案件ID>”。")
+            return
+        case = self.storage.get_case(case_id)
+        if not case:
+            await self.group.send_msg("未找到对应治理案件。")
+            return
+        tallies = self.storage.count_case_votes(case_id)
+        voter_count = self.storage.count_case_voters(case_id)
+        summary = self._build_unified_tally_summary(case=case, tallies=tallies, voter_count=voter_count)
+        lines = [f"治理投票结果：案件 #{case_id}"]
+        if str(case.get("status") or "") in {"active", "voting", "runoff_voting", "supporting"} and not case.get("resolved_at"):
+            lines.append(f"- 当前阶段：{self._format_case_stage(case)}，结果尚未最终确认。")
+        lines.extend(self._format_unified_tally_summary_lines(summary))
+        await self.group.send_msg("\n".join(lines))
+
+    async def create_migration_succession_command(self, event: GroupMessageEvent, arg: "Message") -> None:
+        if not await self._ensure_governance_participant(event.user_id):
+            await self.group.send_msg("当前处于治理禁权状态，不能发起迁移承接。")
+            return
+        fields, error = self._parse_pipe_fields(
+            self._plain_text(arg),
+            min_count=5,
+            usage="请使用“发起迁移承接 <原因> | <新群信息或取得方式> | <权限安排> | <记录保全> | <追认期限>”。",
+        )
+        if error:
+            await self.group.send_msg(error)
+            return
+        due_at = self._parse_duration_or_deadline(fields[4])
+        if due_at is None:
+            await self.group.send_msg("追认期限无法识别，请使用 72h、3d 或 YYYY-MM-DD HH:MM。")
+            return
+        case_id = await self._create_migration_case(
+            event=event,
+            trigger_kind="planned_migration",
+            crisis_facts=fields[0],
+            new_group_info=fields[1],
+            permission_arrangement=fields[2],
+            record_preservation_plan=fields[3],
+            ratification_due_at=due_at,
+        )
+        await self.group.send_msg(
+            "\n".join(
+                [
+                    f"已发起迁移/正当性承接案件 #{case_id}。",
+                    f"- 危机事实：{fields[0]}",
+                    f"- 新群取得方式：{fields[1]}",
+                    f"- 追认期限：{due_at.strftime('%Y-%m-%d %H:%M')}",
+                    "- 正式追认前，新群/备份渠道不得当然取代原群正当性。",
+                ]
+            )
+        )
+
+    async def register_backup_first_command(self, event: GroupMessageEvent, arg: "Message") -> None:
+        if not await self._ensure_governance_participant(event.user_id):
+            await self.group.send_msg("当前处于治理禁权状态，不能登记备份群先行。")
+            return
+        fields, error = self._parse_pipe_fields(
+            self._plain_text(arg),
+            min_count=4,
+            usage="请使用“登记备份群先行 <原因> | <备份群取得方式> | <临时主持人> | <追认期限>”。",
+        )
+        if error:
+            await self.group.send_msg(error)
+            return
+        due_at = self._parse_duration_or_deadline(fields[3])
+        if due_at is None:
+            await self.group.send_msg("追认期限无法识别，请使用 72h、3d 或 YYYY-MM-DD HH:MM。")
+            return
+        case_id = await self._create_migration_case(
+            event=event,
+            trigger_kind="emergency_backup_first",
+            crisis_facts=fields[0],
+            new_group_info=fields[1],
+            permission_arrangement=f"临时主持人：{fields[2]}",
+            record_preservation_plan="备份渠道仅承接通知、记录保全、身份核验、临时讨论和追认准备。",
+            ratification_due_at=due_at,
+        )
+        await self.group.send_msg(
+            "\n".join(
+                [
+                    f"已登记备份群先行案件 #{case_id}。",
+                    f"- 原因：{fields[0]}",
+                    f"- 备份群取得方式：{fields[1]}",
+                    f"- 临时主持人：{fields[2]}",
+                    f"- 追认期限：{due_at.strftime('%Y-%m-%d %H:%M')}",
+                    "- 当前状态：临时备份渠道，正式追认前不得自称新正统群。",
+                ]
+            )
+        )
+
+    async def register_technical_custodian_command(self, event: GroupMessageEvent, arg: "Message") -> None:
+        raw_text = str(arg or "")
+        plain_text = self._plain_text(arg)
+        if self._contains_plaintext_secret(plain_text):
+            await self.group.send_msg("登记内容疑似包含明文密钥、令牌或密码。请改用状态摘要，不要在群内保存凭据明文。")
+            return
+        fields, error = self._parse_pipe_fields(
+            plain_text,
+            min_count=6,
+            usage="请使用“登记技术保管人 @成员 | <账号范围> | <权限范围> | <保管范围> | <交接义务> | <复核渠道>”。",
+        )
+        if error:
+            await self.group.send_msg(error)
+            return
+        target_match = re.search(r"\[CQ:at,qq=(\d+)]", raw_text)
+        target_user_id = int(target_match.group(1)) if target_match else None
+        if target_user_id is None:
+            await self.group.send_msg("请在登记技术保管人命令中 @ 保管人。")
+            return
+        await self._ensure_member_profile(target_user_id)
+        now = datetime.now()
+        update_days = self._config_int("governance_technical_custodian_update_days", 90)
+        expires_at = now + timedelta(days=update_days)
+        self._supersede_matching_custodian_registrations(
+            custodian_user_id=target_user_id,
+            account_scope=fields[1],
+            operator_id=event.user_id,
+        )
+        case_id = self.storage.create_case(
+            case_type="technical_custodian_registration",
+            title=f"技术保管登记：{self._format_user(target_user_id)}",
+            description=fields[3],
+            proposer_id=event.user_id,
+            target_user_id=target_user_id,
+            status="active",
+            phase="registered",
+            support_threshold=0,
+            vote_duration_seconds=0,
+            payload={
+                "custodian_user_id": target_user_id,
+                "account_scope": fields[1],
+                "permission_scope": fields[2],
+                "custody_scope": fields[3],
+                "secret_state_summary": "未保存明文凭据，仅登记保管范围摘要。",
+                "handover_obligation": fields[4],
+                "review_channel": fields[5],
+                "registered_at": now.isoformat(),
+                "expires_at": expires_at.isoformat(),
+                "status": "active",
+                "registered_by": int(event.user_id),
+            },
+        )
+        self._record_runtime_gap_status_change(
+            actor_id=event.user_id,
+            case_id=case_id,
+            action="technical_custodian_registered",
+            result="registered",
+            context={"custodian_user_id": target_user_id, "expires_at": expires_at.isoformat()},
+        )
+        await self.group.send_msg(
+            "\n".join(
+                [
+                    f"已登记技术保管人：案件 #{case_id}",
+                    f"- 保管人：{self._format_user(target_user_id)}",
+                    f"- 账号范围：{fields[1]}",
+                    f"- 权限范围：{fields[2]}",
+                    f"- 下次更新期限：{expires_at.strftime('%Y-%m-%d %H:%M')}",
+                    "- 凭据处理：未保存明文密钥、令牌或后台密码。",
+                ]
+            )
+        )
+
+    async def create_technical_handover_request_command(self, event: GroupMessageEvent, arg: "Message") -> None:
+        raw_text = str(arg or "")
+        plain_text = self._plain_text(arg)
+        if self._contains_plaintext_secret(plain_text):
+            await self.group.send_msg("交接请求疑似包含明文密钥、令牌或密码。请改用公开摘要，不要在群内保存凭据明文。")
+            return
+        fields, error = self._parse_pipe_fields(
+            plain_text,
+            min_count=4,
+            usage="请使用“发起技术交接 <登记ID或@成员> | <原因> | <响应期限> | <公开摘要>”。",
+        )
+        if error:
+            await self.group.send_msg(error)
+            return
+        registration_case_id = self._parse_case_reference(fields[0])
+        registration_case = self.storage.get_case(registration_case_id) if registration_case_id is not None else None
+        target_match = re.search(r"\[CQ:at,qq=(\d+)]", raw_text)
+        target_user_id = int(target_match.group(1)) if target_match else None
+        if target_user_id is None and registration_case and registration_case["case_type"] == "technical_custodian_registration":
+            target_user_id = int((registration_case.get("payload") or {}).get("custodian_user_id") or 0) or None
+        due_at = self._parse_duration_or_deadline(fields[2])
+        if due_at is None:
+            await self.group.send_msg("响应期限无法识别，请使用 24h、3d 或 YYYY-MM-DD HH:MM。")
+            return
+        now = datetime.now()
+        case_id = self.storage.create_case(
+            case_type="technical_handover_request",
+            title=f"技术交接请求：{self._format_user(target_user_id)}",
+            description=fields[1],
+            proposer_id=event.user_id,
+            target_user_id=target_user_id,
+            status="active",
+            phase="pending_response",
+            support_threshold=0,
+            vote_duration_seconds=0,
+            payload={
+                "target_custodian_user_id": target_user_id,
+                "requester_id": int(event.user_id),
+                "registration_case_id": registration_case_id,
+                "request_reason": fields[1],
+                "requested_scope": self._technical_handover_scope_from_registration(registration_case),
+                "response_due_at": due_at.isoformat(),
+                "public_summary": fields[3],
+                "response_status": "pending",
+                "next_procedure": "等待响应；拒绝或逾期后转复核、方舟计划、迁移或权限交接程序。",
+                "requested_at": now.isoformat(),
+                "target_unverified": target_user_id is None,
+            },
+        )
+        self._record_runtime_gap_status_change(
+            actor_id=event.user_id,
+            case_id=case_id,
+            action="technical_handover_requested",
+            result="requested",
+            context={"target_user_id": target_user_id, "response_due_at": due_at.isoformat()},
+        )
+        await self.group.send_msg(
+            "\n".join(
+                [
+                    f"已发起技术交接请求案件 #{case_id}。",
+                    f"- 交接对象：{self._format_user(target_user_id)}",
+                    f"- 原因：{fields[1]}",
+                    f"- 响应期限：{due_at.strftime('%Y-%m-%d %H:%M')}",
+                    f"- 公开摘要：{fields[3]}",
+                ]
+            )
+        )
 
     async def set_honor_owner_command(self, event: GroupMessageEvent, arg: "Message") -> None:
         if not await self._ensure_bootstrap_permission(event):
@@ -1077,6 +1802,10 @@ class GovernanceManager:
                 "紧急动议当前由现有紧急程序承接；请改用“发起紧急防护 @成员 [理由]”处理正在发生的安全风险。"
             )
             return
+        action_payload = self._proposal_action_payload(proposal_type=proposal_type, request=request)
+        if action_payload.get("error"):
+            await self.group.send_msg(str(action_payload["error"]))
+            return
         now = datetime.now()
         review_due_at = now + timedelta(hours=self._PROPOSAL_REVIEW_HOURS)
         vote_duration_seconds = self._proposal_vote_duration_seconds(proposal_type)
@@ -1106,6 +1835,7 @@ class GovernanceManager:
                 "non_retroactivity_boundary_notice": self._proposal_non_retroactivity_note(),
                 "proposal_review_channel": "申请提案复核 <案件ID> [理由]",
                 "review_requests": [],
+                **action_payload,
             },
         )
         lines = [
@@ -1221,6 +1951,15 @@ class GovernanceManager:
         if request["error"]:
             await self.group.send_msg(str(request["error"]))
             return
+        proposal_type = str((case.get("payload") or {}).get("proposal_type") or "ordinary_proposal")
+        action_payload = self._proposal_action_payload(
+            proposal_type=proposal_type,
+            request=request,
+            clear_when_missing=True,
+        )
+        if action_payload.get("error"):
+            await self.group.send_msg(str(action_payload["error"]))
+            return
         now = datetime.now()
         review_due_at = now + timedelta(hours=self._PROPOSAL_REVIEW_HOURS)
         self.storage.update_case_fields(
@@ -1238,6 +1977,7 @@ class GovernanceManager:
                         "review_started_at": now.isoformat(),
                         "review_due_at": review_due_at.isoformat(),
                         "correction_items": "",
+                        **action_payload,
                     },
                 ),
             },
@@ -1530,6 +2270,13 @@ class GovernanceManager:
         if case["case_type"] == "formal_discipline" and case["status"] == "approved" and str(case.get("phase") or "") == "approved":
             await self._retry_formal_discipline_execution(case=case)
             return
+        if case["case_type"] == "migration_succession":
+            await self._advance_migration_succession_case(case=case, event=event)
+            return
+        if case["case_type"] == "technical_handover_request":
+            _, action_text = self._parse_case_id_and_reason(arg)
+            await self._advance_technical_handover_case(case=case, event=event, action_text=action_text)
+            return
         if case["case_type"] == "elder_reboot" and case["status"] == "cooling":
             cooldown_until = self._parse_datetime(case.get("cooldown_until"))
             if cooldown_until and datetime.now() < cooldown_until:
@@ -1571,6 +2318,14 @@ class GovernanceManager:
         if not authorized:
             await self.group.send_msg(denied_reason)
             return
+        if not await self._bot_is_platform_owner():
+            await self.group.send_msg(
+                await self._build_platform_owner_handoff_message(
+                    action_label="执行治理禁言",
+                    detail=f"请对 {self._format_user(target_user_id)} 执行 {duration_minutes} 分钟禁言。",
+                )
+            )
+            return
         await self.group.ban(target_user_id, duration_minutes * 60)
         if source_case_id:
             source_case = self.storage.get_case(source_case_id)
@@ -1601,8 +2356,34 @@ class GovernanceManager:
             await self.group.send_msg(denied_reason)
             return
         reason_text = plain_text.strip()
-        if source_case_id is None and self.storage.get_active_role_user("honor_owner") == event.user_id and not reason_text:
+        is_direct_honor_owner_kick = source_case_id is None and self.storage.get_active_role_user("honor_owner") == event.user_id
+        if is_direct_honor_owner_kick and not reason_text:
             await self.group.send_msg("直接执行治理放逐属于高风险操作，请同时说明理由并留痕。用法：治理放逐 @成员 理由。")
+            return
+        if not await self._bot_is_platform_owner():
+            detail = f"请对 {self._format_user(target_user_id)} 执行治理放逐。"
+            if reason_text:
+                detail += f" 理由：{reason_text}"
+            if is_direct_honor_owner_kick:
+                self._record_honor_owner_high_risk_action(
+                    actor_id=int(event.user_id),
+                    action_type="kick_member",
+                    target_user_id=int(target_user_id),
+                    reason=reason_text,
+                )
+            await self.group.send_msg(
+                "\n".join(
+                    [
+                        await self._build_platform_owner_handoff_message(
+                            action_label="执行治理放逐",
+                            detail=detail,
+                        ),
+                        "- 高风险操作理由已留痕。"
+                        if is_direct_honor_owner_kick
+                        else "- 等待平台群主或技术保管人接力执行。",
+                    ]
+                )
+            )
             return
         await self.group.kick(target_user_id)
         if source_case_id:
@@ -1796,6 +2577,40 @@ class GovernanceManager:
             "platform_owner_ids": sorted(platform_owner_ids),
         }
 
+    async def _bot_is_platform_owner(self) -> bool:
+        try:
+            member_info = await self.group.get_group_member_info(int(self.group.self_id))
+        except Exception:
+            return False
+        return str((member_info or {}).get("role") or "").strip().lower() == "owner"
+
+    async def _list_platform_owner_ids(self) -> List[int]:
+        try:
+            members = await self.group.get_group_member_list()
+        except Exception:
+            return []
+        owner_ids: List[int] = []
+        for member in members:
+            try:
+                user_id = int(member.get("user_id") or 0)
+            except Exception:
+                continue
+            role_code = str(member.get("role") or "").strip().lower()
+            if user_id > 0 and role_code == "owner" and user_id not in owner_ids:
+                owner_ids.append(user_id)
+        return owner_ids
+
+    @staticmethod
+    def _format_at_users(user_ids: List[int]) -> str:
+        mentions = [f"[CQ:at,qq={int(user_id)}]" for user_id in user_ids if int(user_id) > 0]
+        return " ".join(mentions)
+
+    async def _build_platform_owner_handoff_message(self, *, action_label: str, detail: str) -> str:
+        owner_ids = await self._list_platform_owner_ids()
+        owner_mentions = self._format_at_users(owner_ids)
+        owner_label = owner_mentions or "平台群主"
+        return f"机器人当前不是群主，无法直接{action_label}。请{owner_label}协助：{detail}"
+
     async def _ensure_bootstrap_permission(self, event: GroupMessageEvent) -> bool:
         if self._has_bootstrap_override_authority(user_id=event.user_id, event=event):
             return True
@@ -1827,6 +2642,607 @@ class GovernanceManager:
             message_id=event_ref,
             sender=SimpleNamespace(role="admin"),
         )
+
+    async def scan_governance_closure(
+        self,
+        *,
+        case_id: Optional[int] = None,
+        actor_id: Optional[int] = None,
+    ) -> Dict[str, object]:
+        if case_id is not None:
+            case = self.storage.get_case(int(case_id))
+            cases = [case] if case else []
+        else:
+            cases = list(reversed(self.storage.list_active_cases(limit=64)))
+        result: Dict[str, object] = {
+            "checked": len(cases),
+            "missing_case_id": case_id if case_id is not None and not cases else None,
+            "due_items": [],
+            "advanced_items": [],
+            "blocked_items": [],
+            "handoff_items": [],
+            "periodic_items": [],
+            "record_items": [],
+        }
+        for case in cases:
+            if not case:
+                continue
+            item = self._build_closure_deadline_item(case)
+            if not item:
+                continue
+            self._record_closure_deadline_item(case, item, actor_id=actor_id)
+            outcome = str(item["outcome"])
+            if outcome == "auto_progress_allowed":
+                advanced = await self._advance_closure_item(case, item, actor_id=actor_id)
+                if advanced:
+                    result["advanced_items"].append(advanced)
+                else:
+                    result["blocked_items"].append(item)
+            elif outcome == "blocked":
+                result["blocked_items"].append(item)
+            elif outcome == "handoff_required":
+                result["handoff_items"].append(item)
+            else:
+                result["due_items"].append(item)
+        if case_id is None:
+            periodic_items = self._build_periodic_obligation_items()
+            for item in periodic_items:
+                self.storage.append_closure_audit_summary(
+                    actor_id=actor_id,
+                    subject_type="governance_periodic_obligation",
+                    subject_id=str(item["obligation_type"]),
+                    result=str(item["status"]),
+                    context=item,
+                )
+            result["periodic_items"] = periodic_items
+            result["record_items"] = self._build_record_closure_items()
+        return result
+
+    def _build_closure_deadline_item(self, case: Dict[str, object]) -> Optional[Dict[str, object]]:
+        reason = self._detect_due_governance_action(case)
+        if not reason:
+            return None
+        due_at = self._closure_due_at_for_reason(case, reason)
+        outcome = self._closure_outcome_for_reason(reason)
+        return {
+            "case_id": int(case["case_id"]),
+            "case_type": str(case.get("case_type") or ""),
+            "case_label": CASE_TYPE_LABELS.get(str(case.get("case_type") or ""), str(case.get("case_type") or "")),
+            "node": reason,
+            "node_label": CLOSURE_DEADLINE_REASON_LABELS.get(reason, reason),
+            "due_at": due_at.isoformat() if due_at else "",
+            "outcome": outcome,
+            "outcome_label": CLOSURE_DUE_OUTCOME_LABELS.get(outcome, outcome),
+            "next_action": self._closure_next_action_for_reason(reason, outcome),
+            "minimum_conditions": self._closure_minimum_conditions_for_reason(reason),
+        }
+
+    def _closure_due_at_for_reason(self, case: Dict[str, object], reason: str) -> Optional[datetime]:
+        key_by_reason = {
+            "nomination_publicity_elapsed": "nomination_closes_at",
+            "questioning_elapsed": "questioning_closes_at",
+            "proposal_review_due": "review_due_at",
+            "proposal_discussion_elapsed": "discussion_closes_at",
+            "response_window_elapsed": "response_window_closes_at",
+            "honor_owner_response_elapsed": "response_due_at",
+            "temporary_measure_elapsed": "temporary_measure_ends_at",
+            "formal_bridge_due": "formal_bridge_due_at",
+            "initial_review_due": "initial_review_due_at",
+            "acceptance_due": "acceptance_due_at",
+            "notice_due": "deemed_service_deadline",
+            "defense_due": "defense_closes_at",
+            "review_start_due": "start_check_due_at",
+            "migration_ratification_due": "ratification_due_at",
+            "technical_handover_due": "response_due_at",
+        }
+        if reason == "cooling_elapsed":
+            return self._parse_datetime(case.get("cooldown_until"))
+        if reason in {"notice_ready", "reopened_followup", "denied_followup", "runoff_ready"}:
+            return self._parse_datetime(case.get("updated_at")) or datetime.now()
+        key = key_by_reason.get(reason)
+        return self._case_payload_datetime(case, key) if key else None
+
+    @staticmethod
+    def _closure_outcome_for_reason(reason: str) -> str:
+        if reason in CLOSURE_AUTO_PROGRESS_REASONS:
+            return "auto_progress_allowed"
+        if reason in CLOSURE_HANDOFF_REQUIRED_REASONS:
+            return "handoff_required"
+        if reason in CLOSURE_BLOCKED_REASONS:
+            return "blocked"
+        return "remind_only"
+
+    @staticmethod
+    def _closure_minimum_conditions_for_reason(reason: str) -> str:
+        if reason in CLOSURE_AUTO_PROGRESS_REASONS:
+            return "期限届满且现有程序节点已成立；仅推进程序，不产生最终处分或平台控制权效果。"
+        if reason in CLOSURE_HANDOFF_REQUIRED_REASONS:
+            return "需人工复核、表决、追认或平台接力；机器人不得替代实体裁判。"
+        if reason in CLOSURE_BLOCKED_REASONS:
+            return "最低可核验条件不足或涉及重大权利影响；只能提醒补正。"
+        return "仅记录提醒。"
+
+    @staticmethod
+    def _closure_next_action_for_reason(reason: str, outcome: str) -> str:
+        if outcome == "auto_progress_allowed":
+            return "按既有案件推进规则进入下一程序节点。"
+        if outcome == "blocked":
+            return "补齐送达、受理、回应或最低可核验材料后再推进。"
+        if outcome == "handoff_required":
+            return "交主持人、元老会、全体表决权成员或平台实操接力处理。"
+        return "发送提醒并等待人工处理。"
+
+    async def _advance_closure_item(
+        self,
+        case: Dict[str, object],
+        item: Dict[str, object],
+        *,
+        actor_id: Optional[int],
+    ) -> Optional[Dict[str, object]]:
+        case_id = int(case["case_id"])
+        before_status = str(case.get("status") or "")
+        before_phase = str(case.get("phase") or "")
+        try:
+            outcome = await self._auto_advance_due_case(case=case, reason=str(item["node"]))
+        except Exception as exc:
+            traceback.print_exc()
+            failed_item = dict(item)
+            failed_item["outcome"] = "blocked"
+            failed_item["outcome_label"] = CLOSURE_DUE_OUTCOME_LABELS["blocked"]
+            failed_item["next_action"] = f"自动推进失败，需人工复核：{exc}"
+            return failed_item
+        refreshed = self.storage.get_case(case_id) or case
+        advanced = dict(item)
+        advanced.update(
+            {
+                "advance_result": outcome,
+                "before_status": before_status,
+                "before_phase": before_phase,
+                "after_status": str(refreshed.get("status") or ""),
+                "after_phase": str(refreshed.get("phase") or ""),
+            }
+        )
+        self.storage.append_closure_audit_summary(
+            actor_id=actor_id,
+            subject_type="governance_case",
+            subject_id=str(case_id),
+            result="advanced" if outcome != "vote_deferred" else "deferred",
+            context=advanced,
+        )
+        return advanced
+
+    def _record_closure_deadline_item(
+        self,
+        case: Dict[str, object],
+        item: Dict[str, object],
+        *,
+        actor_id: Optional[int],
+    ) -> None:
+        record = dict(item)
+        record["recorded_at"] = datetime.now().isoformat()
+        self.storage.append_case_closure_record(int(case["case_id"]), CLOSURE_SECTION_DEADLINES, record)
+        self.storage.append_closure_audit_summary(
+            actor_id=actor_id,
+            subject_type="governance_case",
+            subject_id=str(case["case_id"]),
+            result=str(item["outcome"]),
+            context=record,
+        )
+
+    def _format_closure_scan_result(self, result: Dict[str, object]) -> str:
+        if result.get("missing_case_id"):
+            return f"未找到治理案件 #{result['missing_case_id']}。"
+        lines = [
+            "治理巡检：",
+            f"- 扫描案件：{int(result.get('checked') or 0)}",
+        ]
+        groups = [
+            ("到期提醒", result.get("due_items") or []),
+            ("已自动推进", result.get("advanced_items") or []),
+            ("需补正", result.get("blocked_items") or []),
+            ("需人工接力", result.get("handoff_items") or []),
+            ("周期义务", result.get("periodic_items") or []),
+            ("记录闭环", result.get("record_items") or []),
+        ]
+        if not any(groups_items for _, groups_items in groups):
+            lines.append("- 当前无到期闭环事项。")
+            return "\n".join(lines)
+        for title, items in groups:
+            if not items:
+                continue
+            lines.append(f"- {title}：")
+            for item in items:
+                lines.append("  " + self._format_closure_status_line(item))
+        return "\n".join(lines)
+
+    def _format_closure_status_lines(self) -> List[str]:
+        items = []
+        for case in self.storage.list_active_cases(limit=16):
+            item = self._build_closure_deadline_item(case)
+            if item:
+                items.append(item)
+        periodic_items = self._build_periodic_obligation_items()
+        record_items = self._build_record_closure_items()
+        if not items and not periodic_items and not record_items:
+            return ["- 闭环巡检：当前无到期程序期限"]
+        lines = ["- 闭环巡检："]
+        for item in items[:5]:
+            lines.append("  " + self._format_closure_status_line(item))
+        for item in periodic_items[:5]:
+            lines.append("  " + self._format_closure_status_line(item))
+        for item in record_items[:5]:
+            lines.append("  " + self._format_closure_status_line(item))
+        if len(items) > 5:
+            lines.append(f"  另有 {len(items) - 5} 项，请使用“治理巡检”查看。")
+        return lines
+
+    def _format_closure_status_line(self, item: Dict[str, object]) -> str:
+        if item.get("record_type"):
+            due_at = str(item.get("due_at") or "")
+            due_part = f" / 截止：{due_at[:16].replace('T', ' ')}" if due_at else ""
+            return (
+                f"#{item.get('case_id')} {item.get('case_label')} / {item.get('node_label')}"
+                f" / {item.get('outcome_label')}{due_part} / {item.get('next_action')}"
+            )
+        if item.get("obligation_type"):
+            due_at = str(item.get("next_due_at") or "")
+            due_part = f" / 截止：{due_at[:16].replace('T', ' ')}" if due_at else ""
+            return (
+                f"周期义务 / {item.get('obligation_label')}"
+                f" / {item.get('status_label')}{due_part} / {item.get('next_action')}"
+            )
+        due_at = str(item.get("due_at") or "")
+        due_part = f" / 截止：{due_at[:16].replace('T', ' ')}" if due_at else ""
+        return (
+            f"#{item.get('case_id')} {item.get('case_label')} / {item.get('node_label')}"
+            f" / {item.get('outcome_label')}{due_part} / {item.get('next_action')}"
+        )
+
+    def _build_periodic_obligation_items(self) -> List[Dict[str, object]]:
+        now = datetime.now()
+        items: List[Dict[str, object]] = []
+
+        latest_active = self._latest_active_confirmation_case()
+        active_due_at = None
+        if latest_active:
+            payload = latest_active.get("payload") or {}
+            active_due_at = self._parse_datetime(payload.get("started_at")) or self._parse_datetime(latest_active.get("created_at"))
+            if active_due_at:
+                active_due_at = active_due_at + timedelta(days=30)
+        if active_due_at is None:
+            active_due_at = now
+        if now >= active_due_at:
+            items.append(
+                {
+                    "obligation_type": "active_confirmation",
+                    "obligation_label": "活跃确认",
+                    "scope": "group",
+                    "next_due_at": active_due_at.isoformat(),
+                    "status": "overdue",
+                    "status_label": "已超期",
+                    "responsible_role": "机器人/表决权成员",
+                    "next_action": "发起活跃确认，更新活跃名册和暂缓计入分母名单。",
+                }
+            )
+
+        custodian_cases = self.storage.list_cases_by_type(
+            "technical_custodian_registration",
+            statuses=["active"],
+            limit=20,
+        )
+        if not custodian_cases:
+            items.append(
+                {
+                    "obligation_type": "technical_custodian_registration",
+                    "obligation_label": "技术保管登记",
+                    "scope": "group",
+                    "next_due_at": now.isoformat(),
+                    "status": "overdue",
+                    "status_label": "未登记",
+                    "responsible_role": "技术保管人",
+                    "next_action": "登记技术保管人、权限范围、保管范围和复核渠道。",
+                }
+            )
+        else:
+            for case in custodian_cases:
+                payload = case.get("payload") or {}
+                expires_at = self._parse_datetime(payload.get("expires_at"))
+                if not expires_at:
+                    continue
+                if now >= expires_at or expires_at - now <= timedelta(days=7):
+                    items.append(
+                        {
+                            "obligation_type": "technical_custodian_registration",
+                            "obligation_label": "技术保管登记",
+                            "scope": "group",
+                            "case_id": int(case["case_id"]),
+                            "next_due_at": expires_at.isoformat(),
+                            "status": "overdue" if now >= expires_at else "due_soon",
+                            "status_label": "已超期" if now >= expires_at else "即将到期",
+                            "responsible_role": "技术保管人",
+                            "next_action": "补技术保管登记或发起技术交接/方舟计划复核。",
+                        }
+                    )
+
+        for case in self.storage.list_cases_by_type("migration_succession", statuses=["active"], limit=10):
+            due_at = self._case_payload_datetime(case, "ratification_due_at")
+            if due_at and (now >= due_at or due_at - now <= timedelta(hours=24)):
+                items.append(
+                    {
+                        "obligation_type": "migration_ratification",
+                        "obligation_label": "迁移/备份追认",
+                        "scope": "case",
+                        "case_id": int(case["case_id"]),
+                        "next_due_at": due_at.isoformat(),
+                        "status": "overdue" if now >= due_at else "due_soon",
+                        "status_label": "已超期" if now >= due_at else "即将到期",
+                        "responsible_role": "临时主持人/全体表决权成员",
+                        "next_action": "按迁移或正当性转移门槛发起追认，未通过不得取代原群。",
+                    }
+                )
+        return items
+
+    def _build_record_closure_items(self) -> List[Dict[str, object]]:
+        items: List[Dict[str, object]] = []
+        now = datetime.now()
+        for case in self.storage.list_recent_cases(limit=32):
+            case_id = int(case["case_id"])
+            case_label = CASE_TYPE_LABELS.get(str(case.get("case_type") or ""), str(case.get("case_type") or ""))
+            for record in self.storage.get_case_closure_section(case, CLOSURE_SECTION_DELIVERIES) or []:
+                if not isinstance(record, dict):
+                    continue
+                if str(record.get("result") or "") in {"failed", "unavailable"}:
+                    items.append(
+                        {
+                            "record_type": "delivery",
+                            "case_id": case_id,
+                            "case_label": case_label,
+                            "node_label": "送达失败/不可达",
+                            "outcome_label": "需人工接力",
+                            "next_action": "补充可用送达渠道，并保留后续陈述和复核入口。",
+                        }
+                    )
+            for record in self.storage.get_case_closure_section(case, CLOSURE_SECTION_FALLBACK_SUPPLEMENTS) or []:
+                if isinstance(record, dict) and bool(record.get("needs_reconciliation")):
+                    items.append(
+                        {
+                            "record_type": "fallback",
+                            "case_id": case_id,
+                            "case_label": case_label,
+                            "node_label": "人工备援待核对",
+                            "outcome_label": "需复核",
+                            "next_action": "核对机器人原始记录和人工补录差异；高风险效果仍需正式程序或追认。",
+                        }
+                    )
+            for record in self.storage.get_case_closure_section(case, CLOSURE_SECTION_ANONYMOUS_AUDITS) or []:
+                if not isinstance(record, dict):
+                    continue
+                status = str(record.get("status") or "")
+                if status in {"deleted", "anonymized", "closed"}:
+                    continue
+                retention_until = self._parse_datetime(record.get("retention_until"))
+                if retention_until and retention_until - now > timedelta(days=1):
+                    continue
+                items.append(
+                    {
+                        "record_type": "anonymous_audit",
+                        "case_id": case_id,
+                        "case_label": case_label,
+                        "node_label": "匿名审计生命周期",
+                        "outcome_label": "待处理",
+                        "due_at": retention_until.isoformat() if retention_until else "",
+                        "next_action": "到期删除、不可逆匿名化或记录延期理由；不得公开个人票向。",
+                    }
+                )
+            for record in self.storage.get_case_closure_section(case, CLOSURE_SECTION_ELDER_COUNCIL_RECORDS) or []:
+                if not isinstance(record, dict):
+                    continue
+                if str(record.get("result") or "") in {"timed_out", "no_quorum", "individual_opinion"}:
+                    items.append(
+                        {
+                            "record_type": "elder_council",
+                            "case_id": case_id,
+                            "case_label": case_label,
+                            "node_label": "元老会议事未形成集体决定",
+                            "outcome_label": "需补位",
+                            "next_action": str(record.get("next_actor") or "按章程自动推进或补位。"),
+                        }
+                    )
+        return items
+
+    def _format_forbidden_high_risk_automatic_effect(self, action_label: str, detail: str = "") -> str:
+        forbidden = "、".join(CLOSURE_FORBIDDEN_AUTOMATIC_EFFECTS)
+        lines = [
+            f"{action_label}暂不能自动执行高风险治理效果。",
+            f"- 边界：机器人不得自动产生{forbidden}。",
+        ]
+        if detail:
+            lines.append(f"- 说明：{detail}")
+        lines.append("- 需要正式程序、复核、追认或人工接力。")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _normalize_delivery_method(raw_text: str) -> str:
+        text = str(raw_text or "").strip()
+        aliases = {
+            "群公告": "group_announcement",
+            "公告": "group_announcement",
+            "@": "mention",
+            "提醒": "mention",
+            "机器人私信": "bot_private_message",
+            "私信": "bot_private_message",
+            "平台私聊": "platform_private_chat",
+            "平台私信": "platform_private_chat",
+            "备用渠道": "approved_backup_channel",
+            "站外渠道": "approved_backup_channel",
+            "备份渠道": "approved_backup_channel",
+        }
+        return aliases.get(text, "")
+
+    @staticmethod
+    def _normalize_delivery_result(raw_text: str) -> str:
+        text = str(raw_text or "").strip()
+        aliases = {
+            "已发送": "sent",
+            "发送": "sent",
+            "已送达": "delivered",
+            "送达": "delivered",
+            "失败": "failed",
+            "送达失败": "failed",
+            "备用": "alternate_recorded",
+            "已备用": "alternate_recorded",
+            "不可达": "unavailable",
+        }
+        return aliases.get(text, "")
+
+    @staticmethod
+    def _delivery_deemed_at(method: str, sent_at: datetime) -> datetime:
+        if method in {"group_announcement", "mention"}:
+            return sent_at
+        if method in {"bot_private_message", "platform_private_chat"}:
+            return sent_at + timedelta(hours=6)
+        if method == "approved_backup_channel":
+            return sent_at + timedelta(hours=12)
+        return sent_at
+
+    @staticmethod
+    def _extract_labeled_suffix(text: str, label: str) -> str:
+        pattern = rf"{re.escape(label)}\s*[:：]\s*(.+)"
+        match = re.search(pattern, str(text or ""))
+        return match.group(1).strip() if match else ""
+
+    @staticmethod
+    def _contains_restricted_summary_hint(text: str) -> bool:
+        restricted_words = ("匿名票向", "隐私", "骚扰", "未成年人", "现实安全", "敏感证据", "封存")
+        return any(word in str(text or "") for word in restricted_words)
+
+    @staticmethod
+    def _normalize_anonymous_audit_reason(raw_text: str) -> str:
+        text = str(raw_text or "").strip()
+        aliases = {
+            "重复投票": "duplicate_vote",
+            "刷票": "duplicate_vote",
+            "身份冒用": "identity_impersonation",
+            "身份争议": "identity_dispute",
+            "机器人故障": "bot_fault",
+            "入口故障": "bot_fault",
+            "计票错误": "tally_error",
+            "程序争议": "procedural_dispute",
+        }
+        return aliases.get(text, "")
+
+    def _anonymous_audit_retention_from_note(self, note: str) -> Optional[datetime]:
+        match = re.search(r"保存至\s*(\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?)", str(note or ""))
+        if not match:
+            return None
+        return self._parse_duration_or_deadline(match.group(1))
+
+    @staticmethod
+    def _anonymous_audit_disposal_from_note(note: str) -> str:
+        text = str(note or "")
+        if "匿名化" in text:
+            return "anonymized"
+        if "删除" in text:
+            return "deleted"
+        if "延期" in text:
+            return "review_extended"
+        return ""
+
+    @staticmethod
+    def _anonymous_audit_status_label(status: str) -> str:
+        labels = {
+            "retention_active": "保存期内",
+            "review_extended": "已延期",
+            "due_for_disposal": "待到期处理",
+            "anonymized": "已匿名化",
+            "deleted": "已删除",
+            "closed": "已关闭",
+        }
+        return labels.get(status, status or "未标注")
+
+    @staticmethod
+    def _anonymous_vote_public_summary(case: Dict[str, object]) -> Dict[str, object]:
+        payload = case.get("payload") or {}
+        tally = payload.get("tally") if isinstance(payload, dict) else {}
+        if not isinstance(tally, dict):
+            tally = {}
+        return {
+            "case_type": str(case.get("case_type") or ""),
+            "approve": int(tally.get("approve") or tally.get("yes") or 0),
+            "reject": int(tally.get("reject") or tally.get("no") or 0),
+            "abstain": int(tally.get("abstain") or 0),
+            "privacy_boundary": "不公开个人票向",
+        }
+
+    def _build_elder_council_record(
+        self,
+        *,
+        matter: str,
+        matter_type: str,
+        summary: str,
+        conclusion: str,
+        actor_id: int,
+    ) -> Dict[str, object]:
+        participants = self._parse_elder_member_list(summary, "参与")
+        recusals = self._parse_elder_member_list(summary, "回避")
+        approve = self._parse_elder_member_list(summary, "赞成")
+        reject = self._parse_elder_member_list(summary, "反对")
+        abstain = self._parse_elder_member_list(summary, "弃权")
+        no_response = self._parse_elder_member_list(summary, "未回应")
+        active_elder_count = self._elder_current_member_count()
+        quorum_required = self._elder_meeting_quorum_threshold()
+        special_required = self._elder_special_decision_threshold()
+        is_high_risk = any(word in matter_type for word in ("高风险", "弹劾", "紧急代理", "延长", "迁移", "方舟"))
+        required = special_required if is_high_risk else self._elder_majority_threshold()
+        conclusion_text = str(conclusion or "")
+        timed_out = "超时" in conclusion_text or "逾期" in conclusion_text
+        no_quorum = len(participants) < quorum_required
+        accepted = ("通过" in conclusion_text or "成立" in conclusion_text or "同意" in conclusion_text) and len(approve) >= required and not no_quorum
+        rejected = "驳回" in conclusion_text or "不通过" in conclusion_text or "拒绝" in conclusion_text
+        if timed_out:
+            result = "timed_out"
+        elif no_quorum:
+            result = "no_quorum"
+        elif accepted:
+            result = "accepted"
+        elif rejected:
+            result = "rejected"
+        else:
+            result = "individual_opinion"
+        return {
+            "matter": matter,
+            "matter_type": matter_type,
+            "initiator_id": actor_id,
+            "participants": participants,
+            "recusals": recusals,
+            "votes": {
+                "approve": approve,
+                "reject": reject,
+                "abstain": abstain,
+                "no_response": no_response,
+            },
+            "threshold": {
+                "active_elder_count": active_elder_count,
+                "quorum_required": quorum_required,
+                "required": required,
+                "threshold_type": "special" if is_high_risk else "ordinary",
+            },
+            "result": result,
+            "is_collective_decision": result in {"accepted", "rejected"},
+            "reason_summary": self._extract_labeled_suffix(conclusion_text, "理由") or conclusion_text,
+            "recorded_at": datetime.now().isoformat(),
+            "review_channel": "按程序复核或联署绕过",
+            "next_actor": "机器人/已公告日常代理/其他未回避元老/任意2表决权成员"
+            if result in {"timed_out", "no_quorum", "individual_opinion"}
+            else "",
+        }
+
+    @staticmethod
+    def _parse_elder_member_list(summary: str, label: str) -> List[int]:
+        match = re.search(rf"{re.escape(label)}\s*[:：]\s*([^;；]*)", str(summary or ""))
+        if not match:
+            return []
+        return [int(item) for item in re.findall(r"\d+", match.group(1))]
 
     def _detect_due_governance_action(self, case: Dict[str, object]) -> str:
         case_type = str(case.get("case_type") or "")
@@ -1906,6 +3322,14 @@ class GovernanceManager:
                 return "reopened_followup"
             if status == "rejected" and phase == "denied":
                 return "denied_followup"
+        if case_type == "migration_succession" and status == "active":
+            ratification_due_at = self._case_payload_datetime(case, "ratification_due_at")
+            if ratification_due_at and now >= ratification_due_at:
+                return "migration_ratification_due"
+        if case_type == "technical_handover_request" and status == "active":
+            response_due_at = self._case_payload_datetime(case, "response_due_at")
+            if response_due_at and now >= response_due_at:
+                return "technical_handover_due"
         return ""
 
     async def _queue_case_vote_start(
@@ -1972,6 +3396,12 @@ class GovernanceManager:
             return "advanced"
         if case["case_type"] == "formal_discipline_review":
             await self._advance_formal_discipline_review_case(case=case, event=event)
+            return "advanced"
+        if case["case_type"] == "migration_succession":
+            await self._advance_migration_succession_case(case=case, event=event)
+            return "advanced"
+        if case["case_type"] == "technical_handover_request":
+            await self._advance_technical_handover_case(case=case, event=event)
             return "advanced"
         return "ignored"
 
@@ -2101,6 +3531,10 @@ class GovernanceManager:
 
     async def _sync_platform_admin(self, target_user_id: Optional[int]) -> List[str]:
         warnings: List[str] = []
+        if not await self._bot_is_platform_owner():
+            target_display = self._format_user(target_user_id) if target_user_id is not None else "当前应保留的成员"
+            detail = f"请将 {target_display} 设为平台管理员，并取消其他人类管理员。"
+            return [await self._build_platform_owner_handoff_message(action_label="同步平台管理员", detail=detail)]
         try:
             members = await self.group.get_group_member_list()
         except Exception as exc:
@@ -2510,6 +3944,13 @@ class GovernanceManager:
                 tallies=tallies,
                 voter_count=voter_count,
             )
+        if case["case_type"] == "migration_succession":
+            return await self._finalize_migration_succession_vote(
+                case_id=case_id,
+                case=case,
+                tallies=tallies,
+                voter_count=voter_count,
+            )
         yes_votes = int(tallies.get(1, 0))
         no_votes = int(tallies.get(2, 0))
         member_count = max(self.storage.member_count(), voter_count)
@@ -2639,7 +4080,13 @@ class GovernanceManager:
             elif case["case_type"] == "elder_impeachment":
                 resolution_lines.append("执行结果：已恢复被冻结的元老职权，弹劾记录保留。")
             status = "rejected"
+        unified_tally_summary = self._build_unified_tally_summary(case=case, tallies=tallies, voter_count=voter_count)
         self.storage.resolve_case_status(case_id=case_id, status=status, phase="closed", resolved_at=datetime.now().isoformat())
+        latest_case_for_payload = self.storage.get_case(case_id) or case
+        self.storage.update_case_payload(
+            case_id,
+            self._merge_case_payload(latest_case_for_payload, {"runtime_gap_tally_summary": unified_tally_summary}),
+        )
         self.storage.release_case_locks(case_id)
         lines = [
             f"治理案件 #{case_id}（{CASE_TYPE_LABELS.get(case['case_type'], case['case_type'])}）投票结束。",
@@ -2648,6 +4095,7 @@ class GovernanceManager:
             f"- 参与投票：{voter_count} 人",
         ]
         lines.extend(f"- {line}" for line in resolution_lines)
+        lines.extend(self._format_unified_tally_summary_lines(unified_tally_summary))
         return "\n".join(lines)
 
     async def _finalize_proposal_vote(
@@ -2665,6 +4113,7 @@ class GovernanceManager:
         no_votes = int(tallies.get(2, 0))
         abstain_votes = int(tallies.get(3, 0))
         roster_total = max(self._current_voting_member_count(), voter_count)
+        unified_tally_summary = self._build_unified_tally_summary(case=case, tallies=tallies, voter_count=voter_count)
         approved, threshold_lines = self._evaluate_threshold_ref_vote_result(
             threshold_ref=threshold_ref,
             yes_votes=yes_votes,
@@ -2686,6 +4135,14 @@ class GovernanceManager:
             tally_payload=tally_payload,
             closed_at=now,
         )
+        execution_patch: Dict[str, object] = {}
+        execution_lines: List[str] = []
+        if approved:
+            execution_patch, execution_lines = await self._execute_approved_proposal_action(
+                case_id=case_id,
+                case=case,
+                closed_at=now,
+            )
         resolution_status = "approved" if approved else "rejected"
         self.storage.resolve_case_status(case_id=case_id, status=resolution_status, phase="closed", resolved_at=now.isoformat())
         self.storage.update_case_fields(
@@ -2697,12 +4154,14 @@ class GovernanceManager:
                         "threshold_set": threshold_ref,
                         "tally": tally_payload,
                         "decision_summary": decision_summary,
+                        "runtime_gap_tally_summary": unified_tally_summary,
                         "law_version_snapshot": self._current_law_version_label(),
                         "public_summary_ref": f"proposal_case:{case_id}:public_summary",
                         "published_at": now.isoformat(),
                         "closed_at": now.isoformat(),
                         "effective_at": now.isoformat() if approved else "",
                         "non_retroactivity_boundary_notice": self._proposal_non_retroactivity_note(),
+                        **execution_patch,
                     },
                 )
             },
@@ -2731,6 +4190,8 @@ class GovernanceManager:
         ]
         lines.extend(f"- {line}" for line in threshold_lines)
         lines.append(f"- 表决结果：{'通过' if approved else '未通过'}")
+        lines.extend(f"- {line}" for line in execution_lines)
+        lines.extend(self._format_unified_tally_summary_lines(unified_tally_summary))
         lines.append(f"- 结果摘要：{decision_summary}")
         lines.append("- 表决结果已在群内公示；如认为存在程序错误，可使用“申请提案复核 <案件ID> [理由]”。")
         return "\n".join(lines)
@@ -3518,6 +4979,7 @@ class GovernanceManager:
         yes_votes = int(tallies.get(1, 0))
         no_votes = int(tallies.get(2, 0))
         member_count = max(self.storage.member_count(), voter_count)
+        unified_tally_summary = self._build_unified_tally_summary(case=case, tallies=tallies, voter_count=voter_count)
         approved, threshold_lines = self._evaluate_threshold_ref_vote_result(
             threshold_ref=self._formal_discipline_threshold_ref(current_sanction),
             yes_votes=yes_votes,
@@ -3543,6 +5005,7 @@ class GovernanceManager:
                 tally_payload=tally_payload,
                 closed_at=now,
             )
+            decision_patch["runtime_gap_tally_summary"] = unified_tally_summary
             self.storage.update_case_fields(
                 case_id,
                 {
@@ -3556,6 +5019,7 @@ class GovernanceManager:
             success, execution_lines = await self._execute_formal_discipline_case(case=latest_case)
             lines.append("- 表决结果：通过")
             lines.extend(f"- {line}" for line in execution_lines)
+            lines.extend(self._format_unified_tally_summary_lines(unified_tally_summary))
             if not success:
                 lines.append(f"- 请在排除执行失败原因后，使用“推进治理案件 {case_id}”重试执行。")
             return "\n".join(lines)
@@ -3575,6 +5039,7 @@ class GovernanceManager:
                         {
                             "current_sanction": next_sanction,
                             "previous_vote_tally": tally_payload,
+                            "runtime_gap_tally_summary": unified_tally_summary,
                             "fallback_from_sanction": current_sanction,
                             "fallback_started_at": now.isoformat(),
                         },
@@ -3594,10 +5059,17 @@ class GovernanceManager:
         self.storage.update_case_fields(
             case_id,
             {
-                "payload_json": self._merge_case_payload(case, rejection_patch),
+                "payload_json": self._merge_case_payload(
+                    case,
+                    {
+                        **rejection_patch,
+                        "runtime_gap_tally_summary": unified_tally_summary,
+                    },
+                ),
             },
         )
         lines.append("- 表决结果：未通过，当前正式处分案件已结束。")
+        lines.extend(self._format_unified_tally_summary_lines(unified_tally_summary))
         return "\n".join(lines)
 
     async def _finalize_honor_owner_election_vote(
@@ -4782,6 +6254,43 @@ class GovernanceManager:
     def _parse_proposal_request(self, raw_text: str) -> Dict[str, object]:
         return self._parse_proposal_segments(raw_text, require_type=True)
 
+    def _proposal_action_payload(
+        self,
+        *,
+        proposal_type: str,
+        request: Dict[str, object],
+        clear_when_missing: bool = False,
+    ) -> Dict[str, object]:
+        empty_payload: Dict[str, object] = (
+            {"proposal_action": "", "target_topic_id": 0, "target_topic_content": ""}
+            if clear_when_missing
+            else {}
+        )
+        if proposal_type != "ordinary_proposal":
+            return empty_payload
+        target_topic_id = self._extract_repeal_topic_id(
+            f"{request.get('title') or ''}\n{request.get('proposed_text_or_measure') or ''}"
+        )
+        if target_topic_id is None:
+            return empty_payload
+        topic = self.group.db.get_topic(target_topic_id)
+        if not topic:
+            return {"error": f"未找到待废除议题 #{target_topic_id}。"}
+        if bool(topic.get("repealed")):
+            return {"error": f"议题 #{target_topic_id} 已废除，不能重复发起废除提案。"}
+        return {
+            "proposal_action": "repeal_topic",
+            "target_topic_id": int(target_topic_id),
+            "target_topic_content": str(topic.get("content") or ""),
+        }
+
+    @classmethod
+    def _extract_repeal_topic_id(cls, text: str) -> Optional[int]:
+        match = cls._TOPIC_REPEAL_PATTERN.search(str(text or ""))
+        if not match:
+            return None
+        return int(match.group(1))
+
     def _parse_vacancy_dispute_request(self, raw_text: str) -> Dict[str, object]:
         request = self._parse_proposal_segments(raw_text, require_type=False)
         if not request["error"]:
@@ -4869,6 +6378,107 @@ class GovernanceManager:
             f"；结果公示时间 {closed_at.strftime('%Y-%m-%d %H:%M')}"
             f"；生效/期限说明：{effective_note}"
         )
+
+    async def _execute_approved_proposal_action(
+        self,
+        *,
+        case_id: int,
+        case: Dict[str, object],
+        closed_at: datetime,
+    ) -> tuple[Dict[str, object], List[str]]:
+        payload = case.get("payload") or {}
+        action = str(payload.get("proposal_action") or "").strip()
+        if action != "repeal_topic":
+            return {}, []
+
+        try:
+            topic_id = int(payload.get("target_topic_id") or 0)
+        except Exception:
+            topic_id = 0
+        topic = self.group.db.get_topic(topic_id) if topic_id > 0 else None
+        if not topic:
+            return (
+                {
+                    "proposal_execution_status": "failed",
+                    "proposal_execution_error": f"待废除议题 #{topic_id} 不存在。",
+                },
+                [f"执行结果：待废除议题 #{topic_id} 不存在，未执行废除。"],
+            )
+
+        already_repealed = bool(topic.get("repealed"))
+        repealed = self.group.db.repeal_topic(
+            topic_id=topic_id,
+            actor_id=int(case.get("proposer_id") or 0),
+            source_case_id=case_id,
+        )
+        notice_refreshed = False
+        notice_hint = ""
+        notice_error = ""
+        try:
+            notice_refreshed, notice_hint = await self._refresh_topic_notice()
+        except Exception as exc:
+            notice_error = str(exc)
+
+        topic_content = str(topic.get("content") or "")
+        execution_status = "already_executed" if already_repealed and not repealed else "executed"
+        patch: Dict[str, object] = {
+            "proposal_execution_status": execution_status,
+            "topic_repealed_at": closed_at.isoformat(),
+            "topic_notice_refreshed": notice_refreshed,
+        }
+        if notice_error:
+            patch["topic_notice_refresh_error"] = notice_error
+
+        lines = [f"执行结果：已废除议题 #{topic_id}《{topic_content}》"]
+        if notice_refreshed:
+            lines.append("公告列表已刷新")
+        elif notice_hint:
+            lines.append(notice_hint)
+        elif notice_error:
+            lines.append(f"公告刷新失败：{notice_error}")
+        else:
+            lines.append("公告刷新未执行")
+        return patch, lines
+
+    async def _refresh_topic_notice(self) -> tuple[bool, str]:
+        get_notice = getattr(self.group, "get_notice", None)
+        del_notice = getattr(self.group, "del_notice", None)
+        send_notice = getattr(self.group, "send_notice", None)
+        if not callable(get_notice) or not callable(del_notice) or not callable(send_notice):
+            return False, ""
+        if not await self._bot_is_platform_owner():
+            detail = "请刷新群公告中的已通过议题列表。"
+            return (
+                False,
+                await self._build_platform_owner_handoff_message(
+                    action_label="刷新议题公告",
+                    detail=detail,
+                ),
+            )
+
+        all_topics = self.group.db.get_all_topics()
+        if all_topics:
+            notice_lines = ["本群已通过以下议题："]
+            for idx, topic in enumerate(all_topics, start=1):
+                notice_lines.append(f"{idx}. {topic['content']}")
+            notice_content = "\n".join(notice_lines)
+        else:
+            notice_content = "当前暂无已通过议题"
+
+        notice_id = None
+        for notice in await get_notice():
+            message = notice.get("message") if isinstance(notice, dict) else None
+            if isinstance(message, dict):
+                text = str(message.get("text") or "")
+            else:
+                text = str(message or "")
+            if text.startswith("本群已通过以下议题：") or text == "当前暂无已通过议题":
+                notice_id = notice.get("notice_id") if isinstance(notice, dict) else None
+                break
+        if notice_id is not None:
+            await del_notice(notice_id)
+        await send_notice(notice_content)
+        return True, ""
 
     def _formal_discipline_reviewable(self, source_case: Dict[str, object], *, legacy_exception_basis: str = "") -> bool:
         if source_case["case_type"] != "formal_discipline":
@@ -5583,6 +7193,17 @@ class GovernanceManager:
             "reopened": "已启动复核",
             "denied": "复核驳回",
             "approved": "待执行",
+            "confirmation_open": "确认期",
+            "roster_publicity": "名册公示",
+            "objection_review": "异议复核",
+            "ready_for_vote": "待投票",
+            "notice_and_preservation": "通知保全",
+            "emergency_backup_open": "备份先行",
+            "ratification_pending": "待追认",
+            "registered": "已登记",
+            "superseded": "已被替代",
+            "pending_response": "等待响应",
+            "escalated": "已转后续程序",
             "closed": "已关闭",
         }
         if phase and phase not in {"draft", "support", "vote"}:
@@ -5611,6 +7232,19 @@ class GovernanceManager:
             return self._format_user(target_user_id)
         if case["case_type"] == "ordinary_proposal":
             return "全体表决权成员"
+        if case["case_type"] == "active_confirmation":
+            return "全体成员"
+        if case["case_type"] == "voter_roster_confirmation":
+            linked_case_id = int((case.get("payload") or {}).get("linked_case_id") or 0)
+            return f"关联案件 #{linked_case_id}" if linked_case_id > 0 else "待关联事项"
+        if case["case_type"] == "migration_succession":
+            return "原群与承接渠道"
+        if case["case_type"] == "technical_custodian_registration":
+            custodian_id = int((case.get("payload") or {}).get("custodian_user_id") or 0)
+            return self._format_user(custodian_id) if custodian_id > 0 else "待核验保管人"
+        if case["case_type"] == "technical_handover_request":
+            target_id = int((case.get("payload") or {}).get("target_custodian_user_id") or 0)
+            return self._format_user(target_id) if target_id > 0 else "待核验保管人"
         if case["case_type"] in {"honor_owner_election", "elder_election"}:
             if case["case_type"] == "honor_owner_election":
                 pending_candidates = self._pending_honor_owner_nomination_target_ids(case)
@@ -5633,6 +7267,72 @@ class GovernanceManager:
         payload = case.get("payload") or {}
         if not isinstance(payload, dict):
             return ""
+
+        if case["case_type"] == "active_confirmation":
+            extras: List[str] = []
+            ends_at = self._parse_datetime(payload.get("ends_at"))
+            if ends_at:
+                extras.append(f"确认截止：{ends_at.strftime('%m-%d %H:%M')}")
+            extras.append(f"暂缓计入：{len(self._case_member_id_list(case, 'deferred_threshold_member_ids'))}")
+            return "；".join(extras)
+
+        if case["case_type"] == "voter_roster_confirmation":
+            extras = [
+                f"A-B-X：{self._case_payload_int(case, 'threshold_denominator')}",
+                f"异议：{len(payload.get('objections') or []) if isinstance(payload.get('objections') or [], list) else 0}",
+                f"争议成员：{len(self._case_member_id_list(case, 'disputed_member_ids'))}",
+            ]
+            objection_ends_at = self._parse_datetime(payload.get("objection_ends_at"))
+            if objection_ends_at:
+                extras.append(f"异议截止：{objection_ends_at.strftime('%m-%d %H:%M')}")
+            return "；".join(extras)
+
+        if case["case_type"] == "migration_succession":
+            extras = []
+            trigger_kind = str(payload.get("trigger_kind") or "").strip()
+            if trigger_kind == "emergency_backup_first":
+                extras.append("类型：备份群先行")
+            else:
+                extras.append("类型：迁移承接")
+            ratification_due_at = self._parse_datetime(payload.get("ratification_due_at"))
+            if ratification_due_at:
+                extras.append(f"追认截止：{ratification_due_at.strftime('%m-%d %H:%M')}")
+            successor_status = str(payload.get("successor_group_status") or "").strip()
+            if successor_status:
+                extras.append(f"承接状态：{self._migration_status_label(successor_status)}")
+            handoff_actions = payload.get("handoff_actions") or []
+            if isinstance(handoff_actions, list) and handoff_actions:
+                extras.append(f"平台接力：{len(handoff_actions)} 项")
+            return "；".join(extras)
+
+        if case["case_type"] == "technical_custodian_registration":
+            extras = []
+            account_scope = str(payload.get("account_scope") or "").strip()
+            if account_scope:
+                extras.append(f"账号范围：{account_scope}")
+            permission_scope = str(payload.get("permission_scope") or "").strip()
+            if permission_scope:
+                extras.append(f"权限范围：{permission_scope}")
+            expires_at = self._parse_datetime(payload.get("expires_at"))
+            if expires_at:
+                if datetime.now() > expires_at:
+                    extras.append(f"登记超期：{expires_at.strftime('%m-%d %H:%M')}")
+                else:
+                    extras.append(f"更新期限：{expires_at.strftime('%m-%d %H:%M')}")
+            payload_status = str(payload.get("status") or "").strip()
+            if payload_status and payload_status != "active":
+                extras.append(f"状态：{payload_status}")
+            return "；".join(extras)
+
+        if case["case_type"] == "technical_handover_request":
+            extras = []
+            response_due_at = self._parse_datetime(payload.get("response_due_at"))
+            if response_due_at:
+                extras.append(f"响应截止：{response_due_at.strftime('%m-%d %H:%M')}")
+            response_status = str(payload.get("response_status") or "").strip()
+            if response_status:
+                extras.append(f"响应状态：{self._technical_handover_status_label(response_status)}")
+            return "；".join(extras)
 
         if case["case_type"] == "ordinary_proposal":
             extras: List[str] = []
@@ -6563,6 +8263,662 @@ class GovernanceManager:
                 )
             },
         )
+
+    @staticmethod
+    def _parse_pipe_fields(raw_text: str, *, min_count: int, usage: str) -> tuple[List[str], str]:
+        fields = [field.strip() for field in str(raw_text or "").split("|")]
+        fields = [field for field in fields if field]
+        if len(fields) < min_count:
+            return [], usage
+        return fields, ""
+
+    @staticmethod
+    def _parse_case_reference(raw_text: str) -> Optional[int]:
+        match = re.search(r"#?\s*(\d+)", str(raw_text or "").strip())
+        return int(match.group(1)) if match else None
+
+    def _parse_duration_or_deadline(self, raw_text: str) -> Optional[datetime]:
+        value = str(raw_text or "").strip()
+        if not value:
+            return None
+        duration_match = re.fullmatch(r"(\d+)\s*(m|min|分钟|h|小时|d|天)", value, flags=re.IGNORECASE)
+        if duration_match:
+            amount = int(duration_match.group(1))
+            unit = duration_match.group(2).lower()
+            if unit in {"m", "min", "分钟"}:
+                return datetime.now() + timedelta(minutes=amount)
+            if unit in {"h", "小时"}:
+                return datetime.now() + timedelta(hours=amount)
+            return datetime.now() + timedelta(days=amount)
+        normalized = value.replace("T", " ")
+        for fmt in ("%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(normalized, fmt)
+            except ValueError:
+                continue
+        return self._parse_datetime(value)
+
+    def _normalize_major_procedure_type(self, raw_text: str) -> str:
+        text = str(raw_text or "").strip()
+        return self._MAJOR_PROCEDURE_ALIASES.get(text, text or "major_procedure")
+
+    @classmethod
+    def _contains_plaintext_secret(cls, raw_text: str) -> bool:
+        text = str(raw_text or "")
+        return any(pattern.search(text) for pattern in cls._SECRET_PATTERNS)
+
+    def _current_voting_member_ids(self) -> List[int]:
+        self._release_expired_formal_discipline_locks()
+        member_ids = self.storage.list_member_profile_ids()
+        member_ids = [user_id for user_id in member_ids if user_id != int(self.group.self_id)]
+        restricted_ids = set(self.storage.get_active_role_users("suspended"))
+        for lock in self.storage.list_active_locks():
+            if str(lock.get("lock_type") or "").strip() != "formal_discipline_restrict_vote":
+                continue
+            try:
+                target_user_id = int(lock.get("target_user_id") or 0)
+            except Exception:
+                target_user_id = 0
+            if target_user_id > 0:
+                restricted_ids.add(target_user_id)
+        return [user_id for user_id in member_ids if user_id not in restricted_ids]
+
+    def _latest_active_confirmation_case(self) -> Optional[Dict[str, object]]:
+        cases = self.storage.list_cases_by_type(
+            "active_confirmation",
+            statuses=["active", "approved"],
+            limit=1,
+        )
+        return cases[0] if cases else None
+
+    def _excluded_member_ids_for_case(self, linked_case: Optional[Dict[str, object]]) -> List[int]:
+        if not linked_case:
+            return []
+        case_type = str(linked_case.get("case_type") or "")
+        target_user_id = int(linked_case.get("target_user_id") or 0)
+        if target_user_id <= 0:
+            return []
+        if case_type in {
+            "honor_owner_impeachment",
+            "elder_impeachment",
+            "formal_discipline",
+            "formal_discipline_review",
+        }:
+            return [target_user_id]
+        return []
+
+    def _build_roster_extension_notice(
+        self,
+        roster_count_a: int,
+        active_confirmation_case: Optional[Dict[str, object]],
+    ) -> str:
+        if not active_confirmation_case:
+            return ""
+        recovered_ids = self._case_member_id_list(active_confirmation_case, "recovered_member_ids")
+        if not recovered_ids:
+            return ""
+        ratio = self._config_float("governance_roster_recovery_extension_ratio", 0.1)
+        floor = self._ceil_ratio(max(roster_count_a, 1), ratio)
+        if len(recovered_ids) <= floor:
+            return ""
+        return (
+            f"恢复确认人数 {len(recovered_ids)} 人已超过原活跃名册 {ratio:g} 比例阈值，"
+            "重大事项应重公示或顺延；投票期恢复不回溯提高本次门槛分母。"
+        )
+
+    def _record_runtime_gap_status_change(
+        self,
+        *,
+        actor_id: int,
+        case_id: int,
+        action: str,
+        result: str,
+        context: Dict[str, object],
+    ) -> None:
+        self.metadata.record_audit_event(
+            actor_id=actor_id,
+            action=action,
+            subject_type="governance_case",
+            subject_id=str(case_id),
+            session_key=None,
+            result=result,
+            context=context,
+        )
+
+    def _record_manual_backup_trace(
+        self,
+        *,
+        actor_id: int,
+        case_id: int,
+        record_kind: str,
+        summary: str,
+    ) -> None:
+        self._record_runtime_gap_status_change(
+            actor_id=actor_id,
+            case_id=case_id,
+            action="manual_backup_trace_recorded",
+            result="recorded",
+            context={"record_kind": record_kind, "summary": summary},
+        )
+
+    async def _create_migration_case(
+        self,
+        *,
+        event: GroupMessageEvent,
+        trigger_kind: str,
+        crisis_facts: str,
+        new_group_info: str,
+        permission_arrangement: str,
+        record_preservation_plan: str,
+        ratification_due_at: datetime,
+    ) -> int:
+        now = datetime.now()
+        phase = "emergency_backup_open" if trigger_kind == "emergency_backup_first" else "notice_and_preservation"
+        case_id = self.storage.create_case(
+            case_type="migration_succession",
+            title="迁移/备份群承接追认",
+            description=crisis_facts,
+            proposer_id=event.user_id,
+            target_user_id=None,
+            status="active",
+            phase=phase,
+            support_threshold=0,
+            vote_duration_seconds=self._config_int("governance_migration_vote_duration_seconds", 24 * 3600),
+            payload={
+                "trigger_kind": trigger_kind,
+                "crisis_facts": crisis_facts,
+                "new_group_info": new_group_info,
+                "permission_arrangement": permission_arrangement,
+                "record_preservation_plan": record_preservation_plan,
+                "ratification_due_at": ratification_due_at.isoformat(),
+                "original_group_status": "continues_until_ratified",
+                "successor_group_status": "pending_ratification",
+                "handoff_actions": [],
+                "result_summary": "待追认",
+                "created_at": now.isoformat(),
+            },
+        )
+        if trigger_kind == "emergency_backup_first":
+            self._record_manual_backup_trace(
+                actor_id=event.user_id,
+                case_id=case_id,
+                record_kind="migration_backup_first",
+                summary=record_preservation_plan,
+            )
+        if not await self._bot_is_platform_owner():
+            self._record_owner_handoff_action(
+                actor_id=event.user_id,
+                case_id=case_id,
+                action_label="迁移/备份群承接",
+                detail="治理案件已形成，平台公告、群主权限、成员导入和记录保全需平台群主或技术保管人接力。",
+            )
+        self._record_runtime_gap_status_change(
+            actor_id=event.user_id,
+            case_id=case_id,
+            action="migration_succession_created",
+            result="created",
+            context={"trigger_kind": trigger_kind, "ratification_due_at": ratification_due_at.isoformat()},
+        )
+        return case_id
+
+    def _record_owner_handoff_action(
+        self,
+        *,
+        actor_id: int,
+        case_id: int,
+        action_label: str,
+        detail: str,
+    ) -> None:
+        case = self.storage.get_case(case_id)
+        if case:
+            payload = case.get("payload") or {}
+            handoff_actions = payload.get("handoff_actions") or []
+            if not isinstance(handoff_actions, list):
+                handoff_actions = []
+            handoff_actions.append(
+                {
+                    "action_label": action_label,
+                    "detail": detail,
+                    "recorded_at": datetime.now().isoformat(),
+                    "status": "pending_platform_owner_or_custodian",
+                }
+            )
+            self.storage.update_case_payload(case_id, self._merge_case_payload(case, {"handoff_actions": handoff_actions}))
+        self._record_runtime_gap_status_change(
+            actor_id=actor_id,
+            case_id=case_id,
+            action="platform_owner_handoff_recorded",
+            result="pending",
+            context={"action_label": action_label, "detail": detail},
+        )
+
+    async def _advance_migration_succession_case(
+        self,
+        *,
+        case: Dict[str, object],
+        event: GroupMessageEvent,
+    ) -> None:
+        case_id = int(case["case_id"])
+        if str(case.get("status") or "") != "active":
+            await self.group.send_msg(f"案件 #{case_id} 当前状态为 {case['status']}，无需推进。")
+            return
+        phase = str(case.get("phase") or "")
+        due_at = self._case_payload_datetime(case, "ratification_due_at")
+        if phase in {"notice_and_preservation", "emergency_backup_open", "ratification_pending"}:
+            self.storage.update_case_fields(
+                case_id,
+                {
+                    "phase": "ratification_pending",
+                    "payload_json": self._merge_case_payload(
+                        case,
+                        {
+                            "ratification_started_at": datetime.now().isoformat(),
+                            "ratification_notice": "已进入迁移/备份群承接追认表决。",
+                        },
+                    ),
+                },
+            )
+            deadline_note = f"追认期限：{due_at.strftime('%Y-%m-%d %H:%M')}" if due_at else "追认期限：未标注"
+            await self.group.send_msg(
+                f"案件 #{case_id} 已进入迁移/备份群承接追认表决。\n"
+                f"- {deadline_note}\n"
+                "- 表决通过后新群/备份渠道承接治理正当性；未通过则原群正当性继续有效。"
+            )
+            await self._start_case_vote(case_id=case_id, event=event)
+            return
+        await self.group.send_msg(f"案件 #{case_id} 当前阶段为 {self._format_case_stage(case)}，无需推进。")
+
+    async def _finalize_migration_succession_vote(
+        self,
+        *,
+        case_id: int,
+        case: Dict[str, object],
+        tallies: Dict[int, int],
+        voter_count: int,
+    ) -> str:
+        yes_votes = int(tallies.get(1, 0))
+        no_votes = int(tallies.get(2, 0))
+        summary = self._build_unified_tally_summary(case=case, tallies=tallies, voter_count=voter_count)
+        approved = bool(summary["included_view"].get("approved"))
+        now = datetime.now()
+        if approved:
+            patch = {
+                "original_group_status": "superseded_by_ratified_successor",
+                "successor_group_status": "ratified_successor",
+                "result_summary": "追认通过，新群/备份渠道取得承接资格；原群不再当然代表本群。",
+                "ratified_at": now.isoformat(),
+                "tally": summary,
+            }
+            status = "approved"
+        else:
+            patch = {
+                "original_group_status": "continues_as_legitimate_group",
+                "successor_group_status": "backup_only_or_failed_ratification",
+                "result_summary": "追认未通过，原群治理正当性继续有效；备份渠道仅保留通知和记录保全功能。",
+                "rejected_at": now.isoformat(),
+                "tally": summary,
+            }
+            status = "rejected"
+        self.storage.resolve_case_status(case_id=case_id, status=status, phase="closed", resolved_at=now.isoformat())
+        self.storage.update_case_payload(case_id, self._merge_case_payload(case, patch))
+        if approved and not await self._bot_is_platform_owner():
+            self._record_owner_handoff_action(
+                actor_id=int(case.get("proposer_id") or 0),
+                case_id=case_id,
+                action_label="迁移追认结果执行",
+                detail="追认通过后的平台公告、权限安排、成员导入和旧群保全需平台群主或技术保管人接力。",
+            )
+        lines = [
+            f"治理案件 #{case_id}（迁移/备份承接）投票结束。",
+            f"- 赞成：{yes_votes} 票",
+            f"- 反对：{no_votes} 票",
+            f"- 参与投票：{voter_count} 人",
+            f"- 表决结果：{'通过' if approved else '未通过'}",
+            f"- 承接结论：{patch['result_summary']}",
+        ]
+        lines.extend(self._format_unified_tally_summary_lines(summary))
+        return "\n".join(lines)
+
+    def _supersede_matching_custodian_registrations(
+        self,
+        *,
+        custodian_user_id: int,
+        account_scope: str,
+        operator_id: int,
+    ) -> None:
+        for case in self.storage.list_cases_by_type(
+            "technical_custodian_registration",
+            statuses=["active"],
+            limit=100,
+        ):
+            payload = case.get("payload") or {}
+            if not isinstance(payload, dict):
+                continue
+            same_custodian = int(payload.get("custodian_user_id") or 0) == int(custodian_user_id)
+            same_scope = str(payload.get("account_scope") or "").strip() == str(account_scope or "").strip()
+            if not (same_custodian or same_scope):
+                continue
+            self.storage.update_case_fields(
+                int(case["case_id"]),
+                {
+                    "status": "approved",
+                    "phase": "superseded",
+                    "resolved_at": datetime.now().isoformat(),
+                    "payload_json": self._merge_case_payload(
+                        case,
+                        {
+                            "status": "superseded",
+                            "superseded_at": datetime.now().isoformat(),
+                            "superseded_by_operator_id": int(operator_id),
+                        },
+                    ),
+                },
+            )
+
+    @staticmethod
+    def _technical_handover_scope_from_registration(registration_case: Optional[Dict[str, object]]) -> str:
+        if not registration_case or registration_case.get("case_type") != "technical_custodian_registration":
+            return "待核验登记范围"
+        payload = registration_case.get("payload") or {}
+        return str(payload.get("custody_scope") or payload.get("permission_scope") or "待核验登记范围").strip()
+
+    async def _advance_technical_handover_case(
+        self,
+        *,
+        case: Dict[str, object],
+        event: GroupMessageEvent,
+        action_text: str = "",
+    ) -> None:
+        case_id = int(case["case_id"])
+        if str(case.get("status") or "") != "active":
+            await self.group.send_msg(f"案件 #{case_id} 当前状态为 {case['status']}，无需推进。")
+            return
+        now = datetime.now()
+        due_at = self._case_payload_datetime(case, "response_due_at")
+        action_text = str(action_text or "").strip()
+        if "拒绝" in action_text or "不配合" in action_text:
+            response_status = "refused"
+            reason = action_text
+        elif due_at and now >= due_at:
+            response_status = "timed_out"
+            reason = "响应期限届满，未记录配合交接。"
+        else:
+            remain = self._format_remaining_time(due_at) if due_at else "未知"
+            await self.group.send_msg(f"案件 #{case_id} 仍在等待技术交接响应，约剩余 {remain}。")
+            return
+        self.storage.update_case_fields(
+            case_id,
+            {
+                "phase": "escalated",
+                "payload_json": self._merge_case_payload(
+                    case,
+                    {
+                        "response_status": response_status,
+                        "response_recorded_at": now.isoformat(),
+                        "response_reason": reason,
+                        "next_procedure": "待复核；必要时可发起方舟计划、迁移承接或权限交接程序。",
+                    },
+                ),
+            },
+        )
+        self._record_runtime_gap_status_change(
+            actor_id=event.user_id,
+            case_id=case_id,
+            action="technical_handover_response_escalated",
+            result=response_status,
+            context={"reason": reason},
+        )
+        await self.group.send_msg(
+            "\n".join(
+                [
+                    f"技术交接请求案件 #{case_id} 已转入后续程序。",
+                    f"- 状态：{self._technical_handover_status_label(response_status)}",
+                    f"- 说明：{reason}",
+                    "- 后续：不得自动处分；应提交复核、方舟计划、迁移承接或权限交接程序。",
+                ]
+            )
+        )
+
+    def _format_runtime_gap_status_lines(self) -> List[str]:
+        lines: List[str] = []
+        custodian_cases = self.storage.list_cases_by_type(
+            "technical_custodian_registration",
+            statuses=["active"],
+            limit=10,
+        )
+        if custodian_cases:
+            case = custodian_cases[0]
+            payload = case.get("payload") or {}
+            custodian_id = int(payload.get("custodian_user_id") or case.get("target_user_id") or 0)
+            registered_at = self._parse_datetime(payload.get("registered_at"))
+            expires_at = self._parse_datetime(payload.get("expires_at"))
+            line = f"- 技术保管人：{self._format_user(custodian_id)}"
+            if registered_at:
+                line += f"，登记于 {registered_at.strftime('%Y-%m-%d %H:%M')}"
+            if expires_at:
+                if datetime.now() > expires_at:
+                    line += f"，已超期（更新期限 {expires_at.strftime('%Y-%m-%d %H:%M')}）"
+                else:
+                    line += f"，更新期限 {expires_at.strftime('%Y-%m-%d %H:%M')}"
+            lines.append(line)
+        else:
+            lines.append("- 技术保管人：未登记")
+
+        handover_cases = self.storage.list_cases_by_type(
+            "technical_handover_request",
+            statuses=["active"],
+            limit=5,
+        )
+        if handover_cases:
+            parts = []
+            for case in handover_cases:
+                payload = case.get("payload") or {}
+                status = self._technical_handover_status_label(str(payload.get("response_status") or "pending"))
+                due_at = self._parse_datetime(payload.get("response_due_at"))
+                suffix = f"至 {due_at.strftime('%m-%d %H:%M')}" if due_at else "未标期限"
+                parts.append(f"#{case['case_id']} {status}/{suffix}")
+            lines.append("- 技术交接：待处理 " + "；".join(parts))
+        else:
+            lines.append("- 技术交接：无待处理请求")
+
+        migration_cases = self.storage.list_cases_by_type(
+            "migration_succession",
+            statuses=["active", "approved", "rejected"],
+            limit=3,
+        )
+        if migration_cases:
+            case = migration_cases[0]
+            payload = case.get("payload") or {}
+            status_label = self._migration_status_label(str(payload.get("successor_group_status") or "pending_ratification"))
+            lines.append(f"- 迁移/备份承接：最近案件 #{case['case_id']}，{status_label}")
+        return lines
+
+    @staticmethod
+    def _migration_status_label(status: str) -> str:
+        labels = {
+            "pending_ratification": "待追认",
+            "ratified_successor": "已承接",
+            "superseded_by_ratified_successor": "原群已由新群承接",
+            "backup_only_or_failed_ratification": "仅保全/追认未通过",
+            "continues_until_ratified": "原群暂续",
+            "continues_as_legitimate_group": "原群正当性继续",
+        }
+        return labels.get(status, status or "未标注")
+
+    @staticmethod
+    def _technical_handover_status_label(status: str) -> str:
+        labels = {
+            "pending": "等待响应",
+            "accepted": "已接受",
+            "refused": "已拒绝",
+            "timed_out": "已逾期",
+            "escalated": "待后续程序",
+            "closed": "已关闭",
+        }
+        return labels.get(status, status or "未标注")
+
+    def _threshold_ref_for_case(self, case: Dict[str, object]) -> str:
+        case_type = str(case.get("case_type") or "")
+        payload = case.get("payload") or {}
+        if case_type == "ordinary_proposal":
+            return self._proposal_threshold_ref(str(payload.get("proposal_type") or "ordinary_proposal"))
+        if case_type == "formal_discipline":
+            return self._formal_discipline_threshold_ref(self._formal_discipline_current_sanction(case))
+        return self._CASE_THRESHOLD_REFS.get(case_type, "")
+
+    def _calculate_threshold_view(
+        self,
+        *,
+        threshold_ref: str,
+        approve: int,
+        reject: int,
+        abstain: int,
+        turnout: int,
+        denominator: int,
+    ) -> Dict[str, object]:
+        threshold_spec = self._get_threshold_spec(threshold_ref) if threshold_ref else {}
+        valid_votes = approve + reject
+        if not threshold_spec:
+            turnout_floor = 0
+            turnout_passed = turnout > 0
+            approval_floor = 1
+            approval_passed = approve > reject and approve > 0
+            approved = turnout_passed and approval_passed
+            approval_rule = "赞成票多于反对票"
+        else:
+            turnout_ratio = threshold_spec.get("turnout_min_of_all_voting_members")
+            turnout_floor = self._ceil_ratio(denominator, turnout_ratio)
+            turnout_passed = turnout >= turnout_floor
+            approval_spec = threshold_spec.get("approval") or {}
+            approval_type = str(approval_spec.get("type") or "").strip()
+            if approval_type == "approve_gte_effective_votes_2_over_3":
+                super_majority_floor = self._ceil_ratio(max(valid_votes, 0), Fraction(2, 3))
+                turnout_floor_for_approval = self._ceil_ratio(turnout, approval_spec.get("approve_min_of_turnout"))
+                approval_floor = max(super_majority_floor, turnout_floor_for_approval)
+                approval_passed = approve >= approval_floor
+                approval_rule = f"赞成不少于有效票 2/3，且不少于投票人数的 {approval_spec.get('approve_min_of_turnout')}"
+            else:
+                approval_floor = self._ceil_ratio(turnout, approval_spec.get("approve_min_of_turnout"))
+                approval_passed = approve > reject and approve >= approval_floor
+                approval_rule = f"赞成多于反对，且不少于投票人数的 {approval_spec.get('approve_min_of_turnout')}"
+            approved = turnout_passed and approval_passed
+        ratio = approve / valid_votes if valid_votes > 0 else 0
+        return {
+            "approve": approve,
+            "reject": reject,
+            "abstain": abstain,
+            "turnout": turnout,
+            "valid_votes": valid_votes,
+            "approval_ratio": ratio,
+            "turnout_floor": turnout_floor,
+            "turnout_passed": turnout_passed,
+            "approval_floor": approval_floor,
+            "approval_passed": approval_passed,
+            "approval_rule": approval_rule,
+            "approved": approved,
+        }
+
+    def _build_unified_tally_summary(
+        self,
+        *,
+        case: Dict[str, object],
+        tallies: Dict[int, int],
+        voter_count: int,
+    ) -> Dict[str, object]:
+        case_id = int(case["case_id"])
+        roster_case = self.storage.find_latest_roster_confirmation_for_case(case_id)
+        roster_payload = roster_case.get("payload") if roster_case else {}
+        if not isinstance(roster_payload, dict):
+            roster_payload = {}
+        roster_count_a = int(roster_payload.get("roster_count_a") or max(self._current_voting_member_count(), voter_count))
+        deferred_count_b = int(roster_payload.get("deferred_count_b") or 0)
+        excluded_count_x = int(roster_payload.get("excluded_count_x") or 0)
+        denominator = int(roster_payload.get("threshold_denominator") or max(roster_count_a - deferred_count_b - excluded_count_x, 0))
+        disputed_member_ids = [
+            int(user_id)
+            for user_id in (roster_payload.get("disputed_member_ids") or [])
+            if int(user_id) > 0
+        ]
+        disputed_rows = self.storage.list_disputed_vote_rows(case_id, disputed_member_ids)
+        disputed_voter_ids = sorted({int(row["user_id"]) for row in disputed_rows})
+        excluded_tallies = self.storage.count_case_votes_excluding_users(case_id, disputed_voter_ids)
+        excluded_turnout = self.storage.count_case_voters_excluding_users(case_id, disputed_voter_ids)
+        threshold_ref = self._threshold_ref_for_case(case)
+        included_view = self._calculate_threshold_view(
+            threshold_ref=threshold_ref,
+            approve=int(tallies.get(1, 0)),
+            reject=int(tallies.get(2, 0)),
+            abstain=int(tallies.get(3, 0)),
+            turnout=int(voter_count),
+            denominator=max(denominator, 0),
+        )
+        excluded_view = self._calculate_threshold_view(
+            threshold_ref=threshold_ref,
+            approve=int(excluded_tallies.get(1, 0)),
+            reject=int(excluded_tallies.get(2, 0)),
+            abstain=int(excluded_tallies.get(3, 0)),
+            turnout=int(excluded_turnout),
+            denominator=max(denominator, 0),
+        )
+        dispute_affects = bool(disputed_voter_ids) and (
+            bool(included_view["approved"]) != bool(excluded_view["approved"])
+            or bool(included_view["turnout_passed"]) != bool(excluded_view["turnout_passed"])
+        )
+        if dispute_affects:
+            final_conclusion = "待复核：争议票足以影响结论或人数门槛。"
+        else:
+            final_conclusion = "通过" if bool(included_view["approved"]) else "未通过"
+        review_due_at = datetime.now() + timedelta(hours=48)
+        return {
+            "linked_case_id": case_id,
+            "roster_confirmation_case_id": int((roster_case or {}).get("case_id") or 0),
+            "roster_count_a": roster_count_a,
+            "deferred_count_b": deferred_count_b,
+            "excluded_count_x": excluded_count_x,
+            "threshold_denominator": denominator,
+            "turnout_threshold_formula": f"ceil(({roster_count_a}-{deferred_count_b}-{excluded_count_x})×人数门槛比例)",
+            "actual_turnout": int(voter_count),
+            "approve_count": int(tallies.get(1, 0)),
+            "reject_count": int(tallies.get(2, 0)),
+            "abstain_count": int(tallies.get(3, 0)),
+            "invalid_count": 0,
+            "disputed_count": len(disputed_voter_ids),
+            "disputed_member_ids": disputed_voter_ids,
+            "valid_vote_count": int(tallies.get(1, 0)) + int(tallies.get(2, 0)),
+            "approval_ratio": included_view["approval_ratio"],
+            "turnout_passed": included_view["turnout_passed"],
+            "approval_passed": included_view["approval_passed"],
+            "included_view": included_view,
+            "excluding_disputes_view": excluded_view,
+            "final_conclusion": final_conclusion,
+            "review_due_at": review_due_at.isoformat(),
+            "audit_boundary": "匿名或权利敏感投票只公开统计、公式、争议处理和复核期限，不公开个人票向。",
+        }
+
+    def _format_unified_tally_summary_lines(self, summary: Dict[str, object]) -> List[str]:
+        included_view = summary.get("included_view") if isinstance(summary.get("included_view"), dict) else {}
+        excluded_view = summary.get("excluding_disputes_view") if isinstance(summary.get("excluding_disputes_view"), dict) else {}
+        ratio = float(summary.get("approval_ratio") or 0)
+        lines = [
+            f"- 名册数 A：{summary.get('roster_count_a')}",
+            f"- 暂缓计入 B：{summary.get('deferred_count_b')}",
+            f"- 依法排除 X：{summary.get('excluded_count_x')}",
+            f"- A-B-X 门槛分母：{summary.get('threshold_denominator')}",
+            f"- 投票人数：{summary.get('actual_turnout')}",
+            f"- 赞成/反对/弃权/无效/争议：{summary.get('approve_count')}/{summary.get('reject_count')}/{summary.get('abstain_count')}/{summary.get('invalid_count')}/{summary.get('disputed_count')}",
+            f"- 有效票：{summary.get('valid_vote_count')}",
+            f"- 赞成比例：{ratio:.2%}",
+            f"- 人数门槛：{'达到' if included_view.get('turnout_passed') else '未达到'}（需 {included_view.get('turnout_floor')}）",
+            f"- 赞成门槛：{'达到' if included_view.get('approval_passed') else '未达到'}（需 {included_view.get('approval_floor')}）",
+            f"- 包含争议票视图：投票 {included_view.get('turnout')}，赞成 {included_view.get('approve')}，反对 {included_view.get('reject')}，结论 {'通过' if included_view.get('approved') else '未通过'}",
+            f"- 排除争议票视图：投票 {excluded_view.get('turnout')}，赞成 {excluded_view.get('approve')}，反对 {excluded_view.get('reject')}，结论 {'通过' if excluded_view.get('approved') else '未通过'}",
+            f"- 最终结论：{summary.get('final_conclusion')}",
+            f"- 审计边界：{summary.get('audit_boundary')}",
+        ]
+        review_due_at = self._parse_datetime(summary.get("review_due_at"))
+        if review_due_at:
+            lines.append(f"- 异议与复核期限：{review_due_at.strftime('%Y-%m-%d %H:%M')}")
+        return lines
 
     def _build_case_ballot(self, case: Dict[str, object]) -> Dict[str, object]:
         if case["case_type"] == "ordinary_proposal":

@@ -1,0 +1,86 @@
+{
+  "downloaded_at": "2026-11-16T06:38:43.643971+00:00",
+  "sources": [
+    {
+      "name": "turtlebench",
+      "homepage": "https://huggingface.co/datasets/Duguce/TurtleBench1.5k",
+      "license": "Apache-2.0（数据卡声明）",
+      "files": [
+        "https://huggingface.co/datasets/Duguce/TurtleBench1.5k/resolve/main/chinese/staging/stories.json"
+      ],
+      "readme": "https://huggingface.co/datasets/Duguce/TurtleBench1.5k/raw/main/README.md",
+      "inputs": [
+        {
+          "url": "https://huggingface.co/datasets/Duguce/TurtleBench1.5k/resolve/main/chinese/staging/stories.json",
+          "sha256": "798a80ca4001dae4b71780f9eda7373b6983528ca674f6236919914c0b9deb63",
+          "records": 32
+        }
+      ],
+      "unique_puzzles": 32,
+      "output": "turtlebench.json"
+    },
+    {
+      "name": "turtlebench_extended_zh",
+      "homepage": "https://huggingface.co/datasets/nycu-ai113-dl-final-project/TurtleBench-extended-zh",
+      "license": "数据卡标记 Apache-2.0，同时声明仅限学术研究",
+      "files": [
+        "https://huggingface.co/datasets/nycu-ai113-dl-final-project/TurtleBench-extended-zh/resolve/main/train_8k.json",
+        "https://huggingface.co/datasets/nycu-ai113-dl-final-project/TurtleBench-extended-zh/resolve/main/test_1.5k.json"
+      ],
+      "readme": "https://huggingface.co/datasets/nycu-ai113-dl-final-project/TurtleBench-extended-zh/raw/main/README.md",
+      "inputs": [
+        {
+          "url": "https://huggingface.co/datasets/nycu-ai113-dl-final-project/TurtleBench-extended-zh/resolve/main/train_8k.json",
+          "sha256": "553bbf9369a69b356d5b52cec93e05cce28fa97c5ee1c896f8da469eb9bfc248",
+          "records": 8086
+        },
+        {
+          "url": "https://huggingface.co/datasets/nycu-ai113-dl-final-project/TurtleBench-extended-zh/resolve/main/test_1.5k.json",
+          "sha256": "2832489f4efb8d7f654e7c0ec2b08196c502a4d0d3021139d002262030aeb9ed",
+          "records": 1371
+        }
+      ],
+      "unique_puzzles": 563,
+      "output": "turtlebench_extended_zh.json"
+    },
+    {
+      "name": "astrbot_soupai",
+      "homepage": "https://github.com/KONpiGG/astrbot_plugin_soupai",
+      "license": "仓库 LICENSE 为 AGPL-3.0，README 声明 MIT；题目独立授权未核实",
+      "files": [
+        "https://raw.githubusercontent.com/KONpiGG/astrbot_plugin_soupai/master/network_soupai.json"
+      ],
+      "readme": "https://raw.githubusercontent.com/KONpiGG/astrbot_plugin_soupai/master/README.md",
+      "license_url": "https://raw.githubusercontent.com/KONpiGG/astrbot_plugin_soupai/master/LICENSE",
+      "inputs": [
+        {
+          "url": "https://raw.githubusercontent.com/KONpiGG/astrbot_plugin_soupai/master/network_soupai.json",
+          "sha256": "c37b4cff58e22509d28d68eff3aca2db53027f66ad322727953c249fd8dd555e",
+          "records": 289
+        }
+      ],
+      "unique_puzzles": 193,
+      "output": "astrbot_soupai.json"
+    },
+    {
+      "name": "situation_puzzle",
+      "homepage": "https://github.com/ZeroTang05/Situation-Puzzle",
+      "license": "GPL-3.0（仓库声明）；含第三方改编故事，逐题来源见来源快照",
+      "files": [
+        "https://raw.githubusercontent.com/ZeroTang05/Situation-Puzzle/dev/data/library.json"
+      ],
+      "readme": "https://raw.githubusercontent.com/ZeroTang05/Situation-Puzzle/dev/README.md",
+      "license_url": "https://raw.githubusercontent.com/ZeroTang05/Situation-Puzzle/dev/LICENSE",
+      "attribution_url": "https://raw.githubusercontent.com/ZeroTang05/Situation-Puzzle/dev/data/sources.md",
+      "inputs": [
+        {
+          "url": "https://raw.githubusercontent.com/ZeroTang05/Situation-Puzzle/dev/data/library.json",
+          "sha256": "3d8fe4f0471fb6e2a878d9dffbb6a0618739dc1aed5ba768ed4fbbbceb497f7c",
+          "records": 446
+        }
+      ],
+      "unique_puzzles": 446,
+      "output": "situation_puzzle.json"
+    }
+  ]
+}

@@ -1,14 +1,34 @@
 """AI 工具执行辅助。"""
 
 import json
+import re
 from typing import Any, Dict, List
 
 from src.support.core import tool_registry
 
 from .tool_rendering import ToolResultRenderMixin
+from .message_history import tool_history_blocks
 
 
 class ToolExecutionMixin(ToolResultRenderMixin):
+    @staticmethod
+    def _resolve_scheduled_music_selection(arguments: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        if arguments.get("tool_name") not in {"multincm_get_song_url", "multincm_upload_song"}:
+            return arguments
+        music_args = arguments.get("tool_arguments")
+        results = context.get("_music_search_results") or []
+        if not isinstance(music_args, dict) or not results:
+            return arguments
+        try:
+            selection = int(music_args.get("song_id"))
+            actual_ids = [int(item["id"]) for item in results]
+        except (TypeError, ValueError, KeyError):
+            return arguments
+        # 已是真实 ID 时保持原值；仅把本轮搜索结果中的有效序号固化为真实 ID。
+        if selection in actual_ids or not 1 <= selection <= len(actual_ids):
+            return arguments
+        return {**arguments, "tool_arguments": {**music_args, "song_id": actual_ids[selection - 1]}}
+
     @staticmethod
     def _normalize_scheduled_target_name(raw_name: Any) -> str:
         return str(raw_name or "").strip()
@@ -41,12 +61,11 @@ class ToolExecutionMixin(ToolResultRenderMixin):
         if not expected_ids:
             return False
 
-        recorded_ids = {
-            msg.get("tool_call_id")
-            for msg in self.msg_list
-            if msg.get("role") == "tool" and msg.get("tool_call_id")
-        }
-        return all(tool_call_id in recorded_ids for tool_call_id in expected_ids)
+        return any(
+            block[0].get("role") == "assistant"
+            and {call.get("id") for call in block[0].get("tool_calls", [])} == set(expected_ids)
+            for block in tool_history_blocks(self.msg_list)
+        )
 
     async def _execute_tool_calls(self, message, context: Dict[str, Any]) -> Dict[str, Any]:
         print(f"[工具调用] 执行 {len(message.tool_calls)} 个工具")
@@ -59,13 +78,51 @@ class ToolExecutionMixin(ToolResultRenderMixin):
         mcp_sessions = (context or {}).get("mcp_sessions") or {}
         use_mcp_only = bool(mcp_tool_map)
         scheduled_tool_targets = self._get_scheduled_tool_targets(context)
+        execution_results = context.setdefault("_tool_execution_results", {})
+        image_results = context.setdefault('_image_request_results', [])
+        context.setdefault('_image_submission', {})
+        numbers = {'一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10}
+        requested_text = str(context.get('message') or '')
+        counts = re.findall(r'(?:画|绘制|生成)(?:出|成|一下|\s)*([一二两三四五六七八九十]|\d+)\s*[张幅]', requested_text)
+        image_limit = sum(numbers.get(value, int(value) if value.isdigit() else 1) for value in counts) if counts else 1
+        if '各一张' in requested_text:
+            image_limit = max(image_limit, 2)
 
-        for tool_call in message.tool_calls:
+        calls = list(message.tool_calls)
+        if any(call.function.name == "schedule_tool_call" for call in calls):
+            calls.sort(key=lambda call: call.function.name != "multincm_search_song")
+        for tool_call in calls:
             func_name = tool_call.function.name
             try:
                 func_args = json.loads(tool_call.function.arguments)
-            except json.JSONDecodeError:
-                func_args = {}
+                if not isinstance(func_args, dict):
+                    raise ValueError("工具参数必须是 JSON 对象")
+            except (ValueError, TypeError) as exc:
+                result = {"success": False, "message": f"工具参数无效：{exc}"}
+                tool_results.append({"name": func_name, "success": False, "message": result["message"]})
+                tool_calls_data.append({"tool_call": tool_call, "result": result})
+                execution_results[tool_call.id] = result
+                continue
+
+            if tool_call.id in execution_results:
+                result = execution_results[tool_call.id]
+                tool_results.append({"name": func_name, **{key: result.get(key) for key in ('success', 'message', 'points_refunded', 'refund_failed', 'delivered', 'terminal')}})
+                tool_calls_data.append({"tool_call": tool_call, "result": result})
+                continue
+
+            if func_name == 'generate_image' and len(image_results) >= image_limit:
+                result = {**image_results[-1], 'duplicate': True, 'points_refunded': 0,
+                          'message': '本轮已按请求处理绘画任务，不重复生成或扣分。'}
+                execution_results[tool_call.id] = result
+                tool_results.append({'name': func_name, **{key: result.get(key) for key in ('success', 'message', 'points_refunded', 'refund_failed', 'delivered', 'pending')}})
+                tool_calls_data.append({'tool_call': tool_call, 'result': result})
+                continue
+
+            if func_name == "schedule_tool_call" and not use_mcp_only:
+                normalized_args = self._resolve_scheduled_music_selection(func_args, context)
+                if normalized_args is not func_args:
+                    func_args = normalized_args
+                    tool_call.function.arguments = json.dumps(func_args, ensure_ascii=False)
 
             print(f"[工具调用] {func_name}: {func_args}")
 
@@ -81,6 +138,7 @@ class ToolExecutionMixin(ToolResultRenderMixin):
                     }
                 )
                 tool_calls_data.append({"tool_call": tool_call, "result": result})
+                execution_results[tool_call.id] = result
                 rendered = self._render_tool_result_for_user(tool_name=func_name, result=result)
                 if rendered:
                     user_lines.append(rendered)
@@ -130,8 +188,17 @@ class ToolExecutionMixin(ToolResultRenderMixin):
             else:
                 tool_context = dict(context or {})
                 tool_context["_tool_call_id"] = getattr(tool_call, "id", "")
-                result = await tool_registry.execute_tool(func_name, func_args, tool_context)
+                try:
+                    result = await tool_registry.execute_tool(func_name, func_args, tool_context)
+                except Exception as exc:
+                    result = {"success": False, "message": f"工具执行异常：{exc}"}
 
+            execution_results[tool_call.id] = result
+            if func_name == 'generate_image':
+                image_results.append(result)
+            if func_name == "multincm_search_song" and not use_mcp_only:
+                data = result.get("data") or {}
+                context["_music_search_results"] = data.get("results", []) if result.get("success") and isinstance(data, dict) else []
             print(f"[工具结果] {result}")
             if func_name == "schedule_tool_call" and result.get("success", False):
                 target_tool_name = self._normalize_scheduled_target_name(func_args.get("tool_name"))
@@ -142,6 +209,10 @@ class ToolExecutionMixin(ToolResultRenderMixin):
                     "name": func_name,
                     "success": result.get("success", False),
                     "message": result.get("message", ""),
+                    "points_refunded": result.get("points_refunded", 0),
+                    "refund_failed": result.get("refund_failed", False),
+                    "delivered": result.get("delivered", False),
+                    "terminal": result.get("terminal", False),
                 }
             )
             tool_calls_data.append({"tool_call": tool_call, "result": result})
@@ -149,56 +220,46 @@ class ToolExecutionMixin(ToolResultRenderMixin):
             if rendered:
                 user_lines.append(rendered)
 
-        await self._send_tool_feedback(tool_results)
-
-        self.add_message(
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": tc["tool_call"].id,
-                        "type": "function",
-                        "function": {
-                            "name": tc["tool_call"].function.name,
-                            "arguments": tc["tool_call"].function.arguments,
-                        },
+        assistant_record = {
+            "role": "assistant",
+            "content": message.content or "",
+            "tool_calls": [
+                {
+                    "id": tc["tool_call"].id,
+                    "type": "function",
+                    "function": {
+                        "name": tc["tool_call"].function.name,
+                        "arguments": tc["tool_call"].function.arguments,
                     }
-                    for tc in tool_calls_data
-                ],
-            }
-        )
+                }
+                for tc in tool_calls_data
+            ],
+        }
+        if getattr(message, "reasoning_content", None):
+            assistant_record["reasoning_content"] = message.reasoning_content
+        records = [assistant_record]
         for tc in tool_calls_data:
-            self.add_message(
+            records.append(
                 {
                     "role": "tool",
                     "tool_call_id": tc["tool_call"].id,
                     "content": json.dumps(tc["result"], ensure_ascii=False),
                 }
             )
-
+        if not self._has_recorded_tool_results(message):
+            self.add_messages(records)
         any_failed = any(not result.get("success", False) for result in tool_results)
+        context.setdefault('_task_tool_results', []).extend([
+            {'name': item['tool_call'].function.name, 'result': item['result']}
+            for item in tool_calls_data
+        ])
+        delivery_complete = not any_failed and bool(tool_results) and (
+            any(result.get('terminal') for result in tool_results)
+            or any(result.get('delivered') for result in tool_results) and all(
+                result.get('delivered') or result['name'] == 'multincm_search_song' for result in tool_results
+            )
+        )
         user_text = "\n\n".join(user_lines).strip()
-        return {"tool_results": tool_results, "user_text": user_text, "any_failed": any_failed}
-
-    async def _send_tool_feedback(self, tool_results: List[Dict[str, Any]]):
-        failed_feedback: List[str] = []
-        for result in tool_results:
-            tool_name = result.get("name", "未知工具")
-            if result["success"]:
-                continue
-
-            error_msg = str(result.get("message") or "未知错误")
-            if len(error_msg) > 50:
-                error_msg = error_msg[:50] + "..."
-            failed_feedback.append(f"❌ {tool_name}: {error_msg}")
-
-        if not failed_feedback:
-            return
-        if len(failed_feedback) == 1:
-            await self.send_text(failed_feedback[0])
-            return
-        await self.send_text("工具执行遇到问题：\n" + "\n".join(failed_feedback))
-
+        return {"tool_results": tool_results, "user_text": user_text, "any_failed": any_failed, 'delivery_complete': delivery_complete}
 
 __all__ = ["ToolExecutionMixin"]

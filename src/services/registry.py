@@ -537,6 +537,18 @@ async def run_service(
 
         action_meta = _resolve_service_action_meta(service.__class__, action, method)
         allow_when_disabled = bool(action_meta.get("allow_when_disabled", False)) if action_meta else False
+        if action_meta and event is not None and action == service.__class__.get_default_action_name() and action not in {'enable_service', 'disable_service'}:
+            from .menu_navigation import open_service_navigation
+            await open_service_navigation(service_manager, event, kwargs.get('matcher'), service_enum, detach=True)
+            return {'status': True, 'message': 'feature_menu_opened'}
+        from .feature_navigation import SETTINGS_ACTIONS
+        if action not in {'enable_service', 'disable_service', 'service_entry'} | SETTINGS_ACTIONS and not allow_when_disabled:
+            from .feature_catalog import feature_for_action, feature_enabled
+            feature = feature_for_action(service_enum, action)
+            if feature is not None and not feature_enabled(service.group, feature, service_manager):
+                if action_meta and action_meta.get('trigger_type', 'command') == 'command':
+                    await service.group.send_msg(f'{feature.title}未开启，请联系管理员在机器人设置中开启。')
+                return {'status': False, 'error': 'feature_disabled'}
 
         availability_checker = getattr(service, "check_service_availability", None)
         if callable(availability_checker):

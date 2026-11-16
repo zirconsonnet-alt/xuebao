@@ -1,0 +1,7 @@
+[
+  "bot.py",
+  "src/app.py",
+  "src/services/_ai/conversation_runtime.py",
+  "src/services/multincm.py",
+  "src/services/_ai/command_history.py"
+]

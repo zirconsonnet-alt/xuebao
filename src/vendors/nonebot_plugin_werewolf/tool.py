@@ -10,10 +10,17 @@ from nonebot.adapters.onebot.v11 import MessageEvent
 from nonebot_plugin_waiter import waiter
 
 
-async def wait_for(wait_time):
+async def wait_for(wait_time, *, group_id=None, user_id=None, choices=None):
     @waiter(waits=["message"], keep_session=True, block=False)
     async def _(event: MessageEvent):
-        return event.get_message().extract_plain_text().strip()
+        if group_id is not None and getattr(event, 'group_id', None) != group_id:
+            return
+        if user_id is not None and event.user_id != user_id:
+            return
+        text = event.get_message().extract_plain_text().strip()
+        if choices is not None and text not in choices:
+            return
+        return text
     result = await _.wait(timeout=wait_time, default=False)
     return result
 

@@ -76,7 +76,7 @@ class _ServiceMenuMatcher:
         self._service = service
 
     async def send(self, message: Any):
-        await self._service.group.send_msg(message)
+        return await self._service.group.send_msg(message)
 
     async def finish(self, message: Any = ""):
         if message:
@@ -98,6 +98,7 @@ def service_action(
     block: bool = True,
     visible: bool = True,
     tool_callable: bool = False,
+    tool_name: Optional[str] = None,
     require_admin: bool = False,
     require_owner: bool = False,
     allow_when_disabled: bool = False,
@@ -125,6 +126,7 @@ def service_action(
                 "visible": visible,
                 "trigger_type": "command",
                 "tool_callable": tool_callable,
+                "tool_name": tool_name,
                 "require_admin": require_admin,
                 "require_owner": require_owner,
                 "allow_when_disabled": allow_when_disabled,
@@ -365,8 +367,20 @@ class BaseService(ABC):
         if "arg" in params:
             arg_text = ""
             if self._should_prompt_for_arg(command):
-                await self.group.send_msg("请输入参数内容（60 秒内），或输入“退出”取消。")
-                response = await wait_for(60)
+                from src.support.interaction_cleanup import InteractionCleanup
+
+                cleanup = InteractionCleanup(self.group, event) if event is not None and getattr(event, "group_id", None) else None
+                try:
+                    receipt = await self.group.send_msg("请输入参数内容（60 秒内），或输入“退出”取消。")
+                    if cleanup is not None:
+                        cleanup.track(receipt)
+                        selected = await cleanup.wait_event(timeout=60)
+                        response = selected.get_message().extract_plain_text().strip() if selected is not None else None
+                    else:
+                        response = await wait_for(60)
+                finally:
+                    if cleanup is not None:
+                        await cleanup.finish()
                 if not response or response.strip().lower() == "退出":
                     await self.group.send_msg("❌ 已取消。")
                     return None
@@ -452,6 +466,12 @@ class BaseService(ABC):
         return {}
 
     def is_feature_enabled(self, handler_name: str, *, default: bool = True) -> bool:
+        from .feature_catalog import feature_for_action
+        feature = feature_for_action(self.service_type, handler_name)
+        if feature is not None:
+            value = self.group.db.get_service_state_entry(self.service_type.value, 'features', feature.key)
+            if isinstance(value, bool):
+                return bool(value and self.enabled)
         flags = self._get_feature_flags()
         if handler_name not in flags:
             return default
@@ -631,30 +651,45 @@ class BaseService(ABC):
         enable: bool,
         service_name: Optional[str] = None,
         check_admin: bool = True,
+        notify: bool = True,
     ):
         service_name = service_name or self.get_service_switch_name()
         current_enabled = getattr(self, "enabled", False)
         if enable and current_enabled:
-            await self.group.send_msg(f"🚫 本群{service_name}已开启！")
+            if notify:
+                await self.group.send_msg(f"🚫 本群{service_name}已开启！")
             return False
         if not enable and not current_enabled:
-            await self.group.send_msg(f"🚫 本群{service_name}已关闭！")
+            if notify:
+                await self.group.send_msg(f"🚫 本群{service_name}已关闭！")
             return False
         if check_admin:
             mi = await self.group.get_group_member_info(self.group.self_id)
             if mi["role"] == "member":
-                await self.group.send_msg(f"❌ 机器人不是管理员，无法操作 {service_name}！")
+                if notify:
+                    await self.group.send_msg(f"❌ 机器人不是管理员，无法操作 {service_name}！")
                 return False
         setattr(self, "enabled", enable)
         state = "开启" if enable else "关闭"
-        await self.group.send_msg(f"✅ 本群{service_name}{state}成功！")
+        if notify:
+            await self.group.send_msg(f"✅ 本群{service_name}{state}成功！")
         return True
 
     async def enable_service(self):
-        await self.toggle_service(True, check_admin=self.enable_requires_bot_admin)
+        changed = await self.toggle_service(True, check_admin=self.enable_requires_bot_admin)
+        if changed:
+            from .feature_catalog import FEATURES
+            for feature in FEATURES:
+                if feature.service == self.service_type:
+                    self.group.db.upsert_service_state_entry(self.service_type.value, 'features', feature.key, True)
 
     async def disable_service(self):
-        await self.toggle_service(False, check_admin=self.disable_requires_bot_admin)
+        changed = await self.toggle_service(False, check_admin=self.disable_requires_bot_admin)
+        if changed:
+            from .feature_catalog import FEATURES
+            for feature in FEATURES:
+                if feature.service == self.service_type:
+                    self.group.db.upsert_service_state_entry(self.service_type.value, 'features', feature.key, False)
 
 
 def check_enabled(func):

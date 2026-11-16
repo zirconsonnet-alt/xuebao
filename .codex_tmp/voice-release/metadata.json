@@ -1,0 +1,22 @@
+{
+  "release": "voice-tts-20261116043019",
+  "stage": "/tmp/xuebao-voice-tts-y4tpwn7e",
+  "backup": "/home/bylou/xuebao/backups/voice-tts-20261116043019",
+  "old_image": "sha256:13df4f165f097fb32cf70ee00db41b29b0e310f505b08b110dcf5f24efde5aa9",
+  "image": "xuebao-bot:voice-tts-20261116043019",
+  "files": [
+    "pyproject.toml",
+    "poetry.lock"
+  ],
+  "hashes": {
+    "pyproject.toml": "555f34dae1026c174d4cb0efcb80e6fb64c99597bc360d16f0cb97e18d451122",
+    "poetry.lock": "b684ba20b0e1528135b4f49dfb5d835df1f79b14de4625beb8f2b4920d3209d6"
+  },
+  "wheel_sha256": "2a3c79d6235a7a736d681233823ce5492e829b43eb47beae49aa181237a8f9a4",
+  "voice_switches_before": {
+    "1034063784": false,
+    "760430808": true
+  },
+  "deployed_at": "2026-11-15T20:32:10.208847+00:00",
+  "napcat_shared_audio_read_verified": true
+}

@@ -531,6 +531,9 @@ class GroupStateMixin:
         if not content:
             return False
 
+        if getattr(self, '_turn_active', False):
+            return True
+
         self.add_message(make_dict("assistant", content))
         return True
 

@@ -1,0 +1,36 @@
+{
+  "release": "service-tree-20261116040623",
+  "stage": "/tmp/xuebao-service-tree-48ndsfcr",
+  "backup": "/home/bylou/xuebao/backups/service-tree-20261116040623",
+  "old_image": "sha256:dbf4e0c8642c26650d116e396dfa975831d5303b85ce4280a6040837a4887daf",
+  "image": "xuebao-bot:service-tree-20261116040623",
+  "files": [
+    "src/app.py",
+    "src/services/menu_navigation.py",
+    "src/vendorlibs/cardmaker/templates/service_tree.html"
+  ],
+  "hashes": {
+    "src/app.py": "4ccee1abd90fecd4ab1decfaecab106da9a0236f2a2db181bb9577025dcae5d2",
+    "src/services/menu_navigation.py": "1aa49c3d695e3952a1b61c9a7406cddbe1639095a262fe0b043a3a5adfcd4ebc",
+    "src/vendorlibs/cardmaker/templates/service_tree.html": "2f047d8fbd6ab6875343d5478e9e3bf68520f17c9f2868127c4294bc33a7177b"
+  },
+  "deployed_at": "2026-11-15T20:10:18.160959+00:00",
+  "enabled_group_id": 1034063784,
+  "enabled_service_count": 27,
+  "changed_service_switches": [
+    "file",
+    "request",
+    "activity",
+    "title",
+    "chat",
+    "schedule",
+    "wordcloud",
+    "meme",
+    "werewolf",
+    "math_game",
+    "whateat",
+    "reminder",
+    "bison",
+    "suno"
+  ]
+}

@@ -13,6 +13,7 @@ class Transmitter:
     def __init__(self, group_id):
         self.group_id = group_id
         self.last_message_time = 0
+        self.public_observer = None
 
     async def send(self, msg):
         current_time = time.time()
@@ -21,14 +22,14 @@ class Transmitter:
             await asyncio.sleep(wait_time)
         bot = get_bot()
         try:
-            _ = asyncio.create_task(
-                bot.send_group_msg(
-                    group_id=self.group_id,
-                    message=msg,
-                    auto_escape=False
-                )
+            await bot.send_group_msg(
+                group_id=self.group_id,
+                message=msg,
+                auto_escape=False
             )
             self.last_message_time = time.time()
+            if self.public_observer:
+                self.public_observer(msg)
         except ActionFailed:
             logger.debug("超时异常，请忽视！")
 
@@ -39,14 +40,15 @@ class Transmitter:
             await asyncio.sleep(wait_time)
         bot = get_bot()
         try:
-            _ = asyncio.create_task(
-                bot.send_forward_msg(
-                    message_type='group',
-                    group_id=self.group_id,
-                    messages=msg
-                )
+            await bot.send_forward_msg(
+                message_type='group',
+                group_id=self.group_id,
+                messages=msg
             )
             self.last_message_time = time.time()
+            if self.public_observer:
+                for node in msg:
+                    self.public_observer(node.data.get('content', ''))
         except ActionFailed:
             logger.debug("超时异常，请忽视！")
 
@@ -63,6 +65,8 @@ class Transmitter:
             await player.send(msg)
 
     async def ban(self, player_id: int, duration: int):
+        if int(player_id) <= 0:
+            return
         bot = get_bot()
         try:
             _ = asyncio.create_task(
@@ -76,6 +80,8 @@ class Transmitter:
             logger.debug("超时异常，请忽视！")
 
     async def set_name(self, user_id, name):
+        if int(user_id) <= 0:
+            return
         await nonebot.get_bot().set_group_card(
             group_id=self.group_id,
             user_id=user_id,
@@ -119,6 +125,14 @@ class Transmitter:
                 }
             )
         )
+
+    async def play_music(self, title, filename):
+        try:
+            music = await self.get_file_by_name(filename)
+            picture = await self.get_file_by_name('background.webp')
+            await self.send_card(title, music, picture)
+        except Exception as exc:
+            logger.warning(f'狼人杀媒体不可用，继续文字游戏：{type(exc).__name__}')
 
     @staticmethod
     async def get_file_by_name(name: str) -> str:

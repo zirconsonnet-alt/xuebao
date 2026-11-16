@@ -588,6 +588,7 @@ class MultiNCMService(BaseService):
             return {
                 "success": True,
                 "message": "已发送音乐卡片" if card_sent else "音乐卡片发送失败，已改为发送文本链接",
+                "delivered": True,
                 "data": {
                     "id": song.id,
                     "name": info.display_name,
@@ -634,6 +635,7 @@ class MultiNCMService(BaseService):
             return {
                 "success": True,
                 "message": "歌曲已上传到群文件",
+                "delivered": True,
                 "data": {
                     "id": song_id,
                     "name": info.display_name,

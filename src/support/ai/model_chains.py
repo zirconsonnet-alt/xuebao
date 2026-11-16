@@ -15,12 +15,13 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .config import AI_CONFIG_DIR
+from ..llm_policy import DEFAULT_LLM_MODEL, is_deepseek_llm_model
 
 AI_MODEL_CHAINS_CONFIG_PATH = AI_CONFIG_DIR / "ai_model_chains.json"
 AI_MODEL_LISTS_CONFIG_PATH = AI_MODEL_CHAINS_CONFIG_PATH
 
 _MODEL_CHAIN_DEFAULTS: Dict[str, List[str]] = {
-    "llm_models": [],
+    "llm_models": [DEFAULT_LLM_MODEL],
     "vision_models": [],
     "image_generation_models": [],
 }
@@ -66,6 +67,8 @@ def _normalize_model_chains(data: Dict[str, Any]) -> Dict[str, List[str]]:
         if not isinstance(raw_models, list):
             raw_models = default_models
         models = _dedupe_models(raw_models)
+        if key == "llm_models":
+            models = [model for model in models if is_deepseek_llm_model(model)]
         normalized[key] = models or copy.deepcopy(default_models)
     return normalized
 
@@ -83,7 +86,7 @@ def load_ai_model_chains() -> Dict[str, List[str]]:
 def get_llm_model_chain(primary_model: str | None = None) -> List[str]:
     chains = load_ai_model_chains()
     models = list(chains.get("llm_models") or [])
-    if primary_model and primary_model.strip():
+    if primary_model and is_deepseek_llm_model(primary_model.strip()):
         models = [primary_model.strip(), *models]
     return _dedupe_models(models)
 

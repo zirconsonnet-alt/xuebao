@@ -13,10 +13,15 @@ from src.support.ai import config, get_image_generation_models_to_try, get_upstr
 class ImageGenerationApiMixin:
     async def _generate_image_api(self, prompt: str) -> tuple[bool, str]:
         import json as json_module
+        from .image_jobs import current_image_job
+        job = current_image_job()
 
         last_error = "未配置可用的画图模型"
         try:
             async with aiohttp.ClientSession() as session:
+                if job is not None and job.data.get('provider_task_id'):
+                    upstream = get_upstream_context(job.data['provider_model'])
+                    return await self._poll_image_generation(session, upstream.base_url, upstream.headers, job.data['provider_task_id'])
                 for model_name in get_image_generation_models_to_try():
                     if not has_upstream_for_model(model_name):
                         last_error = f"模型 {model_name} 未配置可用上游"
@@ -33,6 +38,7 @@ class ImageGenerationApiMixin:
                         },
                         ensure_ascii=False,
                     ).encode("utf-8")
+                    if job is not None: job.update(status='submitting', provider_model=model_name)
                     async with session.post(
                         f"{upstream.base_url}/images/generations",
                         headers=headers,
@@ -52,6 +58,7 @@ class ImageGenerationApiMixin:
                         task_id = result.get("task_id")
                         request_id = result.get("request_id")
                         if task_id:
+                            if job is not None: job.update(status='running', provider_task_id=task_id)
                             success, value = await self._poll_image_generation(session, upstream.base_url, headers, task_id)
                             if success:
                                 return True, value
@@ -138,6 +145,8 @@ class ImageGenerationApiMixin:
         task_id: str,
     ) -> tuple[bool, str]:
         start_time = time.time()
+        from .image_jobs import current_image_job
+        job = current_image_job()
         poll_url = f"{base_url}/tasks/{task_id}"
         poll_headers = {
             **headers,
@@ -145,7 +154,7 @@ class ImageGenerationApiMixin:
         }
 
         await asyncio.sleep(1.0)
-        while time.time() - start_time < config.image_gen_max_wait:
+        while job is not None or time.time() - start_time < config.image_gen_max_wait:
             try:
                 async with session.get(poll_url, headers=poll_headers) as response:
                     result = await response.json()
@@ -160,12 +169,14 @@ class ImageGenerationApiMixin:
                         return False, f"服务器错误: {error_msg}"
 
                     status = result.get("status") or result.get("task_status")
+                    if job is not None and job.data.get('provider_status') != status:
+                        job.update(provider_status=status)
                     if status in ("SUCCEED", "SUCCEEDED", "SUCCESS"):
                         image_url = self._extract_image_url(result)
                         if image_url:
                             return True, image_url
                         return False, f"任务完成但未获取到图片 URL: {result}"
-                    if status == "FAILED":
+                    if status in {"FAILED", "CANCELLED", "CANCELED", "EXPIRED"}:
                         error_msg = errors.get("message") if isinstance(errors, dict) else None
                         error_msg = error_msg or result.get("message", result.get("error", "未知错误"))
                         return False, f"生成失败: {error_msg}"

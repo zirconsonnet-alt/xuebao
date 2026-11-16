@@ -1,0 +1,25 @@
+--- 
++++ 
+@@ -9,6 +9,7 @@
+ 
+ from src.support.timezone import BOT_TIMEZONE
+ from .message_utils import build_message_record
++from .message_references import reply_message_id
+ 
+ 
+ WINDOW_SECONDS = 90
+@@ -59,13 +60,12 @@
+             return None
+         now = self.clock()
+         media = build_message_record(event.get_message())
+-        reply = getattr(event, 'reply', None)
+         at = [int(segment.data['qq']) for segment in event.get_message() if segment.type == 'at' and str(segment.data.get('qq', '')).isdigit()]
+         sender = getattr(event, 'sender', None)
+         record = dict(message_id=mid, user_id=uid, time=now, order=self.next_order,
+                       text=str(media.get('text') or '')[:1800],
+                       name=str(getattr(sender, 'card', '') or getattr(sender, 'nickname', '') or uid),
+-                      reply_id=int(getattr(reply, 'message_id', 0) or 0), at=at,
++                      reply_id=reply_message_id(event), at=at,
+                       images=media.get('image_urls', [])[:3], videos=media.get('video_urls', [])[:1],
+                       effective=effective)
+         self.next_order += 1

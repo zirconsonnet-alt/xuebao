@@ -14,3 +14,42 @@ services:
       - ${XUEBAO_CACHE_DIR:-./cache}:/app/cache
       - ${XUEBAO_CONFIG_DIR:-./config}:/app/config
     restart: unless-stopped
+
+  ops-panel:
+    image: xuebao-bot
+    container_name: xuebao-ops-panel
+    command: ["uvicorn", "src.ops_panel:app", "--host", "0.0.0.0", "--port", "8787"]
+    depends_on:
+      - bot
+    environment:
+      OPS_PANEL_ALLOWED_CONTAINERS: ${OPS_PANEL_ALLOWED_CONTAINERS:-xuebao-bot,napcat}
+      OPS_PANEL_DOCKER_SOCKET: /var/run/docker.sock
+      OPS_PANEL_TOKEN: ${OPS_PANEL_TOKEN:-}
+      OPS_PANEL_AUDIT_PATH: /app/config/ops-panel-audit.jsonl
+      OPS_PANEL_ALERTS_PATH: /app/config/ops-panel-alerts.jsonl
+    volumes:
+      - ./src/ops_panel.py:/app/src/ops_panel.py:ro
+      - ${XUEBAO_CONFIG_DIR:-./config}:/app/config
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "${OPS_PANEL_BIND:-127.0.0.1}:${OPS_PANEL_PORT:-8787}:8787"
+    restart: unless-stopped
+
+  ops-watchdog:
+    image: xuebao-bot
+    container_name: xuebao-ops-watchdog
+    command: ["python", "-m", "src.ops_watchdog"]
+    depends_on:
+      - bot
+    environment:
+      OPS_PANEL_ALLOWED_CONTAINERS: ${OPS_PANEL_ALLOWED_CONTAINERS:-xuebao-bot,napcat}
+      OPS_PANEL_DOCKER_SOCKET: /var/run/docker.sock
+      OPS_PANEL_ALERTS_PATH: /app/config/ops-panel-alerts.jsonl
+      OPS_ALERT_OWNER_QQ: ${OPS_ALERT_OWNER_QQ:-}
+      OPS_WATCHDOG_INTERVAL_SECONDS: ${OPS_WATCHDOG_INTERVAL_SECONDS:-30}
+    volumes:
+      - ./src/ops_panel.py:/app/src/ops_panel.py:ro
+      - ./src/ops_watchdog.py:/app/src/ops_watchdog.py:ro
+      - ${XUEBAO_CONFIG_DIR:-./config}:/app/config
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped

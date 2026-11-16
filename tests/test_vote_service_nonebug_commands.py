@@ -32,6 +32,7 @@ _VOTE_SERVICE_COMMANDS = [
     ("sync_governance_members", "同步治理成员", False),
     ("show_governance_status", "查看治理状态", False),
     ("show_command_usage", "指令用法", True),
+    ("list_topics", "查看议题", False),
     ("set_honor_owner", "设置荣誉群主", True),
     ("add_elder", "添加元老", True),
     ("remove_elder", "移除元老", True),

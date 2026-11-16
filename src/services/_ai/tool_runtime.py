@@ -14,6 +14,7 @@ from .common import (
     reset_model_invalid_response_state,
 )
 from .tool_orchestration import ToolOrchestrationMixin
+from .model_requests import create_completion
 
 
 class AIAssistantToolRuntimeMixin(ToolOrchestrationMixin):
@@ -149,8 +150,8 @@ class AIAssistantToolRuntimeMixin(ToolOrchestrationMixin):
             "messages": request_messages,
             "temperature": self.temperature,
         }
-        if thinking_enable:
-            request_params["extra_body"] = {"enable_thinking": True}
+        # DeepSeek 的强制函数选择只支持非思考模式。
+        request_params["extra_body"] = {"thinking": {"type": "disabled"}}
 
         mcp_tools = await self._get_mcp_tools_schema_for_request(context)
         schema_context = dict(context)
@@ -182,7 +183,7 @@ class AIAssistantToolRuntimeMixin(ToolOrchestrationMixin):
                 thinking_enable,
             )
 
-        response = client.chat.completions.create(**request_params)
+        response = await create_completion(client, **request_params)
         if isinstance(response, str):
             reset_model_invalid_response_state(model)
             self.add_message(make_dict("assistant", response))
@@ -190,7 +191,7 @@ class AIAssistantToolRuntimeMixin(ToolOrchestrationMixin):
 
         message = extract_completion_message(response)
         reset_model_invalid_response_state(model)
-        if message.tool_calls and self.tools_enable:
+        if message.tool_calls and (context.get('service_config') or {}).get('tools_enable', self.tools_enable):
             return await self._run_tool_loop(
                 first_message=message,
                 context=context,

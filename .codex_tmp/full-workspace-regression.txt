@@ -1,0 +1,1706 @@
+..FFF..F................................................................ [ 10%]
+........................................................................ [ 21%]
+........................................................................ [ 32%]
+........................................................................ [ 43%]
+........................................................................ [ 54%]
+..................F..........................................FFFFFFFFFFF [ 65%]
+F......FFFFF.F......F.FF.F.............................................. [ 76%]
+..............FF................................F....................... [ 87%]
+....................FFF................................................. [ 97%]
+..............                                                           [100%]
+================================== FAILURES ===================================
+__________ test_other_character_name_can_switch_before_response_gate __________
+tests\test_ai_character_switch_trigger.py:90: in test_other_character_name_can_switch_before_response_gate
+    asyncio.run(service.handle_ai_message(event))
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\services\_ai\ai_service_handlers.py:70: in handle_ai_message
+    return await handle_group_message(self, event, bot)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\services\_ai\conversation_runtime.py:104: in handle_group_message
+    if not service.enabled or _is_other_bot(event):
+                              ^^^^^^^^^^^^^^^^^^^^
+src\services\_ai\conversation_runtime.py:21: in _is_other_bot
+    return str(event.user_id) in nonebot.get_bots() or bool(getattr(getattr(event, 'sender', None), 'is_robot', False))
+                                 ^^^^^^^^^^^^^^^^^^
+.venv\Lib\site-packages\nonebot\__init__.py:251: in get_bots
+    return get_driver().bots
+           ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'types.SimpleNamespace' object has no attribute 'bots'
+_ test_current_character_name_still_sends_switch_message_without_redundant_switch _
+tests\test_ai_character_switch_trigger.py:104: in test_current_character_name_still_sends_switch_message_without_redundant_switch
+    asyncio.run(service.handle_ai_message(event))
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\services\_ai\ai_service_handlers.py:70: in handle_ai_message
+    return await handle_group_message(self, event, bot)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\services\_ai\conversation_runtime.py:104: in handle_group_message
+    if not service.enabled or _is_other_bot(event):
+                              ^^^^^^^^^^^^^^^^^^^^
+src\services\_ai\conversation_runtime.py:21: in _is_other_bot
+    return str(event.user_id) in nonebot.get_bots() or bool(getattr(getattr(event, 'sender', None), 'is_robot', False))
+                                 ^^^^^^^^^^^^^^^^^^
+.venv\Lib\site-packages\nonebot\__init__.py:251: in get_bots
+    return get_driver().bots
+           ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'types.SimpleNamespace' object has no attribute 'bots'
+_ test_buffered_group_history_does_not_register_images_from_unaddressed_messages _
+tests\test_ai_character_switch_trigger.py:125: in test_buffered_group_history_does_not_register_images_from_unaddressed_messages
+    asyncio.run(service.handle_ai_message(event))
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\services\_ai\ai_service_handlers.py:70: in handle_ai_message
+    return await handle_group_message(self, event, bot)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\services\_ai\conversation_runtime.py:104: in handle_group_message
+    if not service.enabled or _is_other_bot(event):
+                              ^^^^^^^^^^^^^^^^^^^^
+src\services\_ai\conversation_runtime.py:21: in _is_other_bot
+    return str(event.user_id) in nonebot.get_bots() or bool(getattr(getattr(event, 'sender', None), 'is_robot', False))
+                                 ^^^^^^^^^^^^^^^^^^
+.venv\Lib\site-packages\nonebot\__init__.py:251: in get_bots
+    return get_driver().bots
+           ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'types.SimpleNamespace' object has no attribute 'bots'
+____ test_ai_context_action_prints_snapshot_and_sends_non_bridged_summary _____
+tests\test_ai_debug_actions.py:94: in test_ai_context_action_prints_snapshot_and_sends_non_bridged_summary
+    assert len(bot.sent) == 1
+E   assert 0 == 1
+E    +  where 0 = len([])
+E    +    where [] = <test_ai_debug_actions.DummyBot object at 0x000001CE57A83C20>.sent
+___ test_src_only_scheduler_adapter_and_vendor_may_touch_scheduler_runtime ____
+tests\test_no_direct_scheduler_runtime_imports.py:39: in test_src_only_scheduler_adapter_and_vendor_may_touch_scheduler_runtime
+    assert offenders == []
+E   AssertionError: assert ['src\\servic...led_callback'] == []
+E     
+E     Left contains 3 more items, first extra item: 'src\\services\\reminder.py -> from src.vendors.nonebot_plugin_reminder.reminder import'
+E     Use -v to get more diff
+_________ test_info_service_get_user_info_merges_group_member_fields __________
+tests\test_service_bridge_runtime.py:345: in test_info_service_get_user_info_merges_group_member_fields
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+________ test_service_bridge_multincm_ai_tool_tolerates_extra_context _________
+tests\test_service_bridge_runtime.py:427: in test_service_bridge_multincm_ai_tool_tolerates_extra_context
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+_ test_service_bridge_multincm_get_song_url_returns_clear_error_for_invalid_id _
+tests\test_service_bridge_runtime.py:483: in test_service_bridge_multincm_get_song_url_returns_clear_error_for_invalid_id
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+_________ test_service_bridge_multincm_get_song_url_sends_music_card __________
+tests\test_service_bridge_runtime.py:559: in test_service_bridge_multincm_get_song_url_sends_music_card
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+_ test_service_bridge_multincm_get_song_url_falls_back_to_text_when_card_send_fails _
+tests\test_service_bridge_runtime.py:652: in test_service_bridge_multincm_get_song_url_falls_back_to_text_when_card_send_fails
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+________ test_service_bridge_emojimix_ai_tool_tolerates_extra_context _________
+tests\test_service_bridge_runtime.py:698: in test_service_bridge_emojimix_ai_tool_tolerates_extra_context
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+__________ test_service_bridge_bison_ai_tool_tolerates_extra_context __________
+tests\test_service_bridge_runtime.py:782: in test_service_bridge_bison_ai_tool_tolerates_extra_context
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+____ test_service_bridge_bison_ai_tool_initializes_scheduler_when_missing _____
+tests\test_service_bridge_runtime.py:892: in test_service_bridge_bison_ai_tool_initializes_scheduler_when_missing
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+_______ test_service_bridge_bison_ai_tool_unsubscribes_existing_target ________
+tests\test_service_bridge_runtime.py:983: in test_service_bridge_bison_ai_tool_unsubscribes_existing_target
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+_______ test_service_bridge_bison_ai_tool_unsubscribe_returns_not_found _______
+tests\test_service_bridge_runtime.py:1072: in test_service_bridge_bison_ai_tool_unsubscribe_returns_not_found
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+_________ test_bison_service_proxy_commands_persist_and_sync_runtime __________
+tests\test_service_bridge_runtime.py:1099: in test_bison_service_proxy_commands_persist_and_sync_runtime
+    monkeypatch.setattr(bison_module, "BISON_RUNTIME_CONFIG_PATH", runtime_path)
+E   AttributeError: <module 'src.services.bison' from 'I:\\Projects\\xuebao\\src\\services\\bison.py'> has no attribute 'BISON_RUNTIME_CONFIG_PATH'
+_____________ test_bison_service_set_proxy_rejects_invalid_input ______________
+tests\test_service_bridge_runtime.py:1142: in test_bison_service_set_proxy_rejects_invalid_input
+    monkeypatch.setattr(bison_module, "BISON_RUNTIME_CONFIG_PATH", runtime_path)
+E   AttributeError: <module 'src.services.bison' from 'I:\\Projects\\xuebao\\src\\services\\bison.py'> has no attribute 'BISON_RUNTIME_CONFIG_PATH'
+_________ test_service_bridge_whateat_ai_tool_tolerates_extra_context _________
+tests\test_service_bridge_runtime.py:1423: in test_service_bridge_whateat_ai_tool_tolerates_extra_context
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+_________ test_service_bridge_whateat_ai_tool_propagates_real_failure _________
+tests\test_service_bridge_runtime.py:1466: in test_service_bridge_whateat_ai_tool_propagates_real_failure
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+_ test_service_bridge_wordcloud_history_defaults_to_full_history_when_arg_is_empty _
+tests\test_service_bridge_runtime.py:1517: in test_service_bridge_wordcloud_history_defaults_to_full_history_when_arg_is_empty
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+___ test_service_bridge_wordcloud_history_returns_failure_for_invalid_range ___
+tests\test_service_bridge_runtime.py:1562: in test_service_bridge_wordcloud_history_returns_failure_for_invalid_range
+    result = asyncio.run(
+H:\Python\python\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+H:\Python\python\Lib\asyncio\base_events.py:687: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+src\support\core.py:784: in execute_tool
+    if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                                                   ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'DummyManager' object has no attribute 'get_group'
+---------------------------- Captured stdout call -----------------------------
+[ServiceBridge] ע�� @ai_tool: get_group_honor (InfoService.get_group_honor_core)
+[ServiceBridge] ע�� @ai_tool: get_group_info (InfoService.get_group_info_core)
+[ServiceBridge] ע�� @ai_tool: get_group_member_list (InfoService.get_group_member_list_core)
+[ServiceBridge] ע�� @ai_tool: get_user_info (InfoService.get_user_info_core)
+[ServiceBridge] ע�� @ai_tool: cancel_scheduled_tool_job (ScheduleService.cancel_scheduled_tool_job)
+[ServiceBridge] ע�� @ai_tool: create_reminder (ScheduleService.create_reminder)
+[ServiceBridge] ע�� @ai_tool: list_reminders (ScheduleService.list_reminders)
+[ServiceBridge] ע�� @ai_tool: schedule_tool_call (ScheduleService.schedule_tool_call)
+[ServiceBridge] ע�� @ai_tool: emojimix (EmojimixService.mix_emoji_tool)
+[ServiceBridge] ע�� @ai_tool: draw_tarot_card (TarotService.draw_tarot_core)
+[ServiceBridge] ע�� @ai_tool: tarot_fortune (TarotService.fortune_core)
+[ServiceBridge] ע�� @ai_tool: tarot_reading (TarotService.reading_core)
+[ServiceBridge] ע�� @ai_tool: generate_meme (MemeService.generate_meme_core)
+[ServiceBridge] ע�� @ai_tool: list_memes (MemeService.list_memes_core)
+[ServiceBridge] ע�� @ai_tool: describe_user_avatar (VisionService.describe_avatar_core)
+[ServiceBridge] ע�� @ai_tool: describe_image (VisionService.describe_image_core)
+[ServiceBridge] ע�� @ai_tool: describe_video (VisionService.describe_video_core)
+[ServiceBridge] ע�� @ai_tool: generate_image (VisionService.generate_image_core)
+[ServiceBridge] ע�� @ai_tool: recommend_drink (WhateatService.recommend_drink_tool)
+[ServiceBridge] ע�� @ai_tool: recommend_food (WhateatService.recommend_food_tool)
+[ServiceBridge] ע�� @ai_tool: bison_subscribe (BisonService.subscribe_up)
+[ServiceBridge] ע�� @ai_tool: bison_unsubscribe (BisonService.unsubscribe_up)
+[ServiceBridge] ע�� @ai_tool: multincm_get_song_url (MultiNCMService.get_song_url)
+[ServiceBridge] ע�� @ai_tool: multincm_search_song (MultiNCMService.search_song)
+[ServiceBridge] ע�� @ai_tool: multincm_upload_song (MultiNCMService.upload_song)
+[ServiceBridge] ע�� @ai_tool: audio2midi_transcribe (Audio2MidiService.transcribe_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_lyrics (SunoService.generate_lyrics_tool)
+[ServiceBridge] ע�� @ai_tool: suno_generate_music (SunoService.generate_music_tool)
+[ServiceBridge] ע�� @ai_tool: suno_get_limit (SunoService.get_limit_tool)
+[ServiceBridge] ��ע�� 64 �����񹤾�
+__________ test_run_service_records_explicit_command_into_ai_context __________
+tests\test_service_command_ai_context.py:112: in test_run_service_records_explicit_command_into_ai_context
+    assert len(assistant.msg_list) == 1
+E   assert 0 == 1
+E    +  where 0 = len([])
+E    +    where [] = <test_service_command_ai_context.DummyAssistant object at 0x000001CE57F7C260>.msg_list
+---------------------------- Captured stderr call -----------------------------
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\registry.py", line 529, in run_service
+    service = await service_manager.get_service(
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: test_run_service_records_explicit_command_into_ai_context.<locals>.<lambda>() got an unexpected keyword argument 'self_id'
+______________ test_run_service_records_command_arg_when_enabled ______________
+tests\test_service_command_ai_context.py:164: in test_run_service_records_command_arg_when_enabled
+    assert len(assistant.msg_list) == 1
+E   assert 0 == 1
+E    +  where 0 = len([])
+E    +    where [] = <test_service_command_ai_context.DummyAssistant object at 0x000001CE57FB5520>.msg_list
+---------------------------- Captured stderr call -----------------------------
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\registry.py", line 529, in run_service
+    service = await service_manager.get_service(
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: test_run_service_records_command_arg_when_enabled.<locals>.<lambda>() got an unexpected keyword argument 'self_id'
+_________ test_all_decorated_service_entrypoints_can_execute_directly _________
+tests\test_service_decorator_runtime_matrix.py:1076: in test_all_decorated_service_entrypoints_can_execute_directly
+    _patch_service_specific_methods(monkeypatch, service, attr_name)
+tests\test_service_decorator_runtime_matrix.py:867: in _patch_service_specific_methods
+    monkeypatch.setattr(service, "_check_should_respond", MethodType(lambda self, bot, event, ai: asyncio.sleep(0, result=False), service))
+E   AttributeError: <src.services.ai.AIService object at 0x000001CE57F7CE60> has no attribute '_check_should_respond'
+---------------------------- Captured stdout call -----------------------------
+'NoneType' object has no attribute 'message'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+11-16 19:09:35 [INFO] src | ���Ӷ�ʱ����: governance_closure_scan_task_123456 -> governance_closure_scan_123456 @ 09:00
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+11-16 19:09:35 [INFO] src | ��ע�ᶨʱ�ص�: governance_closure_scan_123456
+'function' object has no attribute 'execute'
+---------------------------- Captured stderr call -----------------------------
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 460, in _run_governance
+    await method(*args)
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 372, in initialize
+    if not await self._ensure_bootstrap_permission(event):
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 2615, in _ensure_bootstrap_permission
+    if self._has_bootstrap_override_authority(user_id=event.user_id, event=event):
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 9162, in _has_bootstrap_override_authority
+    if self.storage.get_active_role_user("honor_owner") == user_id:
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 181, in get_active_role_user
+    row = self.fetchone(
+          ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 712, in fetchone
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 460, in _run_governance
+    await method(*args)
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 481, in closure_scan_command
+    result = await self.scan_governance_closure(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 2656, in scan_governance_closure
+    cases = list(reversed(self.storage.list_active_cases(limit=64)))
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 271, in list_active_cases
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 116, in start_ban_vote
+    if not await self._ensure_motion_initiation_allowed(event, action_label="�������ͶƱ"):
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\services\vote.py", line 438, in _ensure_motion_initiation_allowed
+    allowed, denied_reason = manager.ensure_motion_initiation_permission(
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5697, in ensure_motion_initiation_permission
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 128, in start_general_vote
+    if not await self._ensure_motion_initiation_allowed(event, action_label="����ͨ��ͶƱ"):
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\services\vote.py", line 438, in _ensure_motion_initiation_allowed
+    allowed, denied_reason = manager.ensure_motion_initiation_permission(
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5697, in ensure_motion_initiation_permission
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 104, in start_kick_vote
+    if not await self._ensure_motion_initiation_allowed(event, action_label="�������ͶƱ"):
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\services\vote.py", line 438, in _ensure_motion_initiation_allowed
+    allowed, denied_reason = manager.ensure_motion_initiation_permission(
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5697, in ensure_motion_initiation_permission
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 92, in start_topic_vote
+    if not await self._ensure_motion_initiation_allowed(event, action_label="��������"):
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\services\vote.py", line 438, in _ensure_motion_initiation_allowed
+    allowed, denied_reason = manager.ensure_motion_initiation_permission(
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5697, in ensure_motion_initiation_permission
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 455, in _run_governance
+    await manager.auto_advance_due_cases(
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 3414, in auto_advance_due_cases
+    self._release_expired_formal_discipline_locks()
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 5744, in _release_expired_formal_discipline_locks
+    for lock in self.storage.list_active_locks():
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 702, in list_active_locks
+    return self.fetchall(
+           ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 720, in fetchall
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\vote.py", line 460, in _run_governance
+    await method(*args)
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 399, in sync_members_command
+    if not await self._ensure_bootstrap_permission(event):
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 2615, in _ensure_bootstrap_permission
+    if self._has_bootstrap_override_authority(user_id=event.user_id, event=event):
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\manager.py", line 9162, in _has_bootstrap_override_authority
+    if self.storage.get_active_role_user("honor_owner") == user_id:
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 181, in get_active_role_user
+    row = self.fetchone(
+          ^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\vendors\nonebot_plugin_law\governance\storage.py", line 712, in fetchone
+    cursor = self.db.conn.execute(query, params)
+             ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'function' object has no attribute 'execute'
+______________ test_member_cannot_call_admin_only_service_action ______________
+tests\test_service_runtime_permissions.py:79: in test_member_cannot_call_admin_only_service_action
+    assert result["error"] == "permission_denied"
+E   assert AttributeError("type object 'DummyService' has no attribute 'get_default_action_name'") == 'permission_denied'
+---------------------------- Captured stderr call -----------------------------
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\registry.py", line 540, in run_service
+    if action_meta and event is not None and action == service.__class__.get_default_action_name() and action not in {'enable_service', 'disable_service'}:
+                                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: type object 'DummyService' has no attribute 'get_default_action_name'
+________________ test_owner_can_call_owner_only_service_action ________________
+tests\test_service_runtime_permissions.py:98: in test_owner_can_call_owner_only_service_action
+    assert result == {"status": True}
+E   assert {'error': Att...tatus': False} == {'status': True}
+E     
+E     Differing items:
+E     {'status': False} != {'status': True}
+E     Left contains 2 more items:
+E     {'error': AttributeError("type object 'DummyService' has no attribute 'get_default_action_name'"),
+E      'error_id': '336caa0f'}
+E     Use -v to get more diff
+---------------------------- Captured stderr call -----------------------------
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\registry.py", line 540, in run_service
+    if action_meta and event is not None and action == service.__class__.get_default_action_name() and action not in {'enable_service', 'disable_service'}:
+                                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: type object 'DummyService' has no attribute 'get_default_action_name'
+____________ test_disabled_service_can_be_enabled_via_base_toggle _____________
+tests\test_service_runtime_permissions.py:137: in test_disabled_service_can_be_enabled_via_base_toggle
+    assert result is None
+E   assert {'error': AttributeError("'DummyDb' object has no attribute 'get_service_state_entry'"), 'error_id': '0f33f5bc', 'status': False} is None
+---------------------------- Captured stderr call -----------------------------
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\registry.py", line 570, in run_service
+    if action_meta and not service.is_feature_enabled(action, default=True):
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\services\base.py", line 472, in is_feature_enabled
+    value = self.group.db.get_service_state_entry(self.service_type.value, 'features', feature.key)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'DummyDb' object has no attribute 'get_service_state_entry'
+____________ test_draw_tarot_core_normalizes_bytesio_before_bridge ____________
+tests\test_tarot_service.py:80: in test_draw_tarot_core_normalizes_bytesio_before_bridge
+    assert result["success"] is True
+E   assert False is True
+---------------------------- Captured stdout call -----------------------------
+Image not found at: I:\Projects\xuebao\src\vendors\nonebot_plugin_batarot\image\fool.jpg
+_____________ test_tarot_fortune_normalizes_bytesio_before_bridge _____________
+tests\test_tarot_service.py:125: in test_tarot_fortune_normalizes_bytesio_before_bridge
+    assert result["success"] is True
+E   assert False is True
+---------------------------- Captured stdout call -----------------------------
+Image not found at: I:\Projects\xuebao\src\vendors\nonebot_plugin_batarot\image\magician.jpg
+________________ test_vendor_root_init_files_are_metadata_only ________________
+tests\test_vendor_owner_guardrails.py:101: in test_vendor_root_init_files_are_metadata_only
+    assert violations == []
+E   assert ["src/vendors...ition')", ...] == []
+E     
+E     Left contains 10 more items, first extra item: "src/vendors/nonebot_plugin_law/__init__.py: ������ from .controller import ('VoteController',)"
+E     Use -v to get more diff
+___________ test_vote_service_rejects_use_outside_authorized_group ____________
+tests\test_vote_service_owner_scope_runtime.py:86: in test_vote_service_rejects_use_outside_authorized_group
+    assert result["error"] == "service_unavailable"
+E   assert AttributeError("'_FakeDb' object has no attribute 'get_service_config'") == 'service_unavailable'
+---------------------------- Captured stderr call -----------------------------
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\registry.py", line 548, in run_service
+    if feature is not None and not feature_enabled(service.group, feature, service_manager):
+                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\services\feature_catalog.py", line 72, in feature_enabled
+    config = group.db.get_service_config(feature.service.value) or {}
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: '_FakeDb' object has no attribute 'get_service_config'. Did you mean: 'upsert_service_config'?
+_________ test_vote_service_allows_enable_when_bot_is_not_group_owner _________
+tests\test_vote_service_owner_scope_runtime.py:105: in test_vote_service_allows_enable_when_bot_is_not_group_owner
+    assert result is None
+E   assert {'error': AttributeError("'_FakeDb' object has no attribute 'get_service_state_entry'"), 'error_id': '784b4f32', 'status': False} is None
+---------------------------- Captured stderr call -----------------------------
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\registry.py", line 570, in run_service
+    if action_meta and not service.is_feature_enabled(action, default=True):
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\services\base.py", line 472, in is_feature_enabled
+    value = self.group.db.get_service_state_entry(self.service_type.value, 'features', feature.key)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: '_FakeDb' object has no attribute 'get_service_state_entry'
+__________ test_vote_service_allows_disable_outside_authorized_group __________
+tests\test_vote_service_owner_scope_runtime.py:123: in test_vote_service_allows_disable_outside_authorized_group
+    assert result is None
+E   assert {'error': AttributeError("'_FakeDb' object has no attribute 'get_service_state_entry'"), 'error_id': 'e39cbc4f', 'status': False} is None
+---------------------------- Captured stderr call -----------------------------
+Traceback (most recent call last):
+  File "I:\Projects\xuebao\src\services\registry.py", line 570, in run_service
+    if action_meta and not service.is_feature_enabled(action, default=True):
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "I:\Projects\xuebao\src\services\base.py", line 472, in is_feature_enabled
+    value = self.group.db.get_service_state_entry(self.service_type.value, 'features', feature.key)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: '_FakeDb' object has no attribute 'get_service_state_entry'
+============================== warnings summary ===============================
+.venv\Lib\site-packages\_pytest\pathlib.py:587
+  I:\Projects\xuebao\.venv\Lib\site-packages\_pytest\pathlib.py:587: RuntimeWarning: Failed to get nonebot adapters: NoneBot has not been initialized.
+    importlib.import_module(module_name)
+
+.venv\Lib\site-packages\_pytest\pathlib.py:587
+  I:\Projects\xuebao\.venv\Lib\site-packages\_pytest\pathlib.py:587: RuntimeWarning: No adapters found, please make sure you have installed at least one adapter.
+    importlib.import_module(module_name)
+
+src\vendors\nonebot_plugin_resolver\config.py:5
+  I:\Projects\xuebao\src\vendors\nonebot_plugin_resolver\config.py:5: PydanticDeprecatedSince20: `pydantic.config.Extra` is deprecated, use literal values instead (e.g. `extra='allow'`). Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    class Config(BaseModel, extra=Extra.ignore):
+
+src\vendors\nonebot_plugin_resolver\bootstrap.py:64
+  I:\Projects\xuebao\src\vendors\nonebot_plugin_resolver\bootstrap.py:64: PydanticDeprecatedSince20: The `dict` method is deprecated; use `model_dump` instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    global_config = Config.parse_obj(get_driver().config.dict())
+
+src\vendors\nonebot_plugin_resolver\bootstrap.py:64
+  I:\Projects\xuebao\src\vendors\nonebot_plugin_resolver\bootstrap.py:64: PydanticDeprecatedSince20: The `parse_obj` method is deprecated; use `model_validate` instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    global_config = Config.parse_obj(get_driver().config.dict())
+
+tests/test_activity_persistence_runtime.py::test_activity_creation_and_membership_are_persisted
+tests/test_activity_persistence_runtime.py::test_activity_creation_and_membership_are_persisted
+  I:\Projects\xuebao\.venv\Lib\site-packages\alembic\config.py:546: DeprecationWarning: The version_path_separator configuration parameter is deprecated; please use path_separator
+    util.warn_deprecated(
+
+tests/test_activity_persistence_runtime.py::test_activity_creation_and_membership_are_persisted
+  I:\Projects\xuebao\.venv\Lib\site-packages\alembic\config.py:598: DeprecationWarning: No path_separator found in configuration; falling back to legacy splitting on spaces, commas, and colons for prepend_sys_path.  Consider adding path_separator=os to Alembic config.
+    util.warn_deprecated(
+
+tests/test_vote_service_nonebug_commands.py: 36 warnings
+  I:\Projects\xuebao\.venv\Lib\site-packages\nonebot\utils.py:259: RuntimeWarning: Adapter fake is not found in the uninfo.adapters,please go to the github repo and create an issue for it.
+    return await coro
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_ai_character_switch_trigger.py::test_other_character_name_can_switch_before_response_gate
+FAILED tests/test_ai_character_switch_trigger.py::test_current_character_name_still_sends_switch_message_without_redundant_switch
+FAILED tests/test_ai_character_switch_trigger.py::test_buffered_group_history_does_not_register_images_from_unaddressed_messages
+FAILED tests/test_ai_debug_actions.py::test_ai_context_action_prints_snapshot_and_sends_non_bridged_summary
+FAILED tests/test_no_direct_scheduler_runtime_imports.py::test_src_only_scheduler_adapter_and_vendor_may_touch_scheduler_runtime
+FAILED tests/test_service_bridge_runtime.py::test_info_service_get_user_info_merges_group_member_fields
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_multincm_ai_tool_tolerates_extra_context
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_multincm_get_song_url_returns_clear_error_for_invalid_id
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_multincm_get_song_url_sends_music_card
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_multincm_get_song_url_falls_back_to_text_when_card_send_fails
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_emojimix_ai_tool_tolerates_extra_context
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_bison_ai_tool_tolerates_extra_context
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_bison_ai_tool_initializes_scheduler_when_missing
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_bison_ai_tool_unsubscribes_existing_target
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_bison_ai_tool_unsubscribe_returns_not_found
+FAILED tests/test_service_bridge_runtime.py::test_bison_service_proxy_commands_persist_and_sync_runtime
+FAILED tests/test_service_bridge_runtime.py::test_bison_service_set_proxy_rejects_invalid_input
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_whateat_ai_tool_tolerates_extra_context
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_whateat_ai_tool_propagates_real_failure
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_wordcloud_history_defaults_to_full_history_when_arg_is_empty
+FAILED tests/test_service_bridge_runtime.py::test_service_bridge_wordcloud_history_returns_failure_for_invalid_range
+FAILED tests/test_service_command_ai_context.py::test_run_service_records_explicit_command_into_ai_context
+FAILED tests/test_service_command_ai_context.py::test_run_service_records_command_arg_when_enabled
+FAILED tests/test_service_decorator_runtime_matrix.py::test_all_decorated_service_entrypoints_can_execute_directly
+FAILED tests/test_service_runtime_permissions.py::test_member_cannot_call_admin_only_service_action
+FAILED tests/test_service_runtime_permissions.py::test_owner_can_call_owner_only_service_action
+FAILED tests/test_service_runtime_permissions.py::test_disabled_service_can_be_enabled_via_base_toggle
+FAILED tests/test_tarot_service.py::test_draw_tarot_core_normalizes_bytesio_before_bridge
+FAILED tests/test_tarot_service.py::test_tarot_fortune_normalizes_bytesio_before_bridge
+FAILED tests/test_vendor_owner_guardrails.py::test_vendor_root_init_files_are_metadata_only
+FAILED tests/test_vote_service_owner_scope_runtime.py::test_vote_service_rejects_use_outside_authorized_group
+FAILED tests/test_vote_service_owner_scope_runtime.py::test_vote_service_allows_enable_when_bot_is_not_group_owner
+FAILED tests/test_vote_service_owner_scope_runtime.py::test_vote_service_allows_disable_outside_authorized_group

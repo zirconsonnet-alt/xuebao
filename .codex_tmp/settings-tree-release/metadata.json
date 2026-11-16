@@ -1,0 +1,20 @@
+{
+  "release": "settings-tree-20261116044953",
+  "stage": "/tmp/xuebao-settings-tree-95am_88p",
+  "backup": "/home/bylou/xuebao/backups/settings-tree-20261116044953",
+  "old_image": "sha256:5deb842c0bc7c54efe6c83f8405ce5417905fa36255f0d9b5f309fe1193fb1a5",
+  "image": "xuebao-bot:settings-tree-20261116044953",
+  "files": [
+    "src/app.py",
+    "src/services/menu_navigation.py",
+    "src/services/settings_navigation.py",
+    "src/services/base.py"
+  ],
+  "hashes": {
+    "src/app.py": "c48fce07e9307dd4c52fea0354902d9cd713b13b715af3b58f3dd431a535f027",
+    "src/services/menu_navigation.py": "d1577ec4727ae1341d2059ad29d23812edadb19b731ad675297f8681f7f5edf6",
+    "src/services/settings_navigation.py": "75c982ca2a8e1b84f553fa9b17af56d3c2564dac6e34abe7cde852fa9b33794a",
+    "src/services/base.py": "3a19ca9e22600d21dea72987c015f38ab0d6375be0e001a2d815c68b4bfd5ea5"
+  },
+  "deployed_at": "2026-11-15T20:51:09.620004+00:00"
+}

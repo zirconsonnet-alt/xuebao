@@ -1,0 +1,135 @@
+--- src/services/sp.py.before
++++ src/services/sp.py
+@@ -26,7 +26,14 @@
+         return "sp.jpg"
+ 
+     def get_commands(self) -> List[Tuple[str, Callable]]:
+-        return [("启动", self.start_game)]
++        return [("启动", self.start_game), ("1人模式", self.start_solo_game)]
++
++    async def start_solo_game(self) -> None:
++        if not self.manager.start_solo_game(self.event.group_id, self.event.user_id, self.event.self_id):
++            if self.matcher is not None:
++                await self.matcher.finish("⚠️ 本群已有一个进行中的海龟汤游戏")
++            return {"success": False, "message": "本群已有一个进行中的海龟汤游戏"}
++        return {"success": True, "message": "已提交抽题任务，正在准备汤面。", "pending": True, "terminal": True}
+ 
+     async def start_game(self) -> None:
+         group_id = self.event.group_id
+@@ -56,6 +63,13 @@
+     default_config = {"enabled": False}
+     enabled = config_property("enabled")
+ 
++    @service_action(cmd="海龟汤单人", aliases={"单人海龟汤"},
++                    desc="群友要求玩海龟汤、来一局海龟汤或让雪豹主持时调用；从本地题库随机抽题，雪豹主持，一个人即可开始。",
++                    visible=False, tool_callable=True, tool_name="start_turtle_soup")
++    @check_enabled
++    async def solo_turtle_soup(self, event: GroupMessageEvent, matcher: Matcher = None):
++        return await _TurtleSoupCommandHandler(matcher, event, "").start_solo_game()
++
+     @service_action(cmd="海龟汤", need_arg=True, desc="打开海龟汤菜单")
+     @check_enabled
+     async def turtle_soup_menu(self, event: GroupMessageEvent, matcher: Matcher, arg: Message):
+--- src/vendors/nonebot_plugin_sp/game.py.before
++++ src/vendors/nonebot_plugin_sp/game.py
+@@ -68,13 +68,13 @@
+         question_matcher.append_handler(self.handle_question)
+         answer_matcher = on_message(rule=self.answer_rule(), priority=0, block=False)
+         answer_matcher.append_handler(self.handle_host_answer)
+-        close_matcher = on_command("结束", priority=0, block=True)
++        close_matcher = on_command("结束", rule=self.command_rule(), priority=0, block=True)
+         close_matcher.append_handler(self.close_game_handler)
+-        recorder_matcher = on_command("线索", priority=0, block=True)
++        recorder_matcher = on_command("线索", rule=self.command_rule(), priority=0, block=True)
+         recorder_matcher.append_handler(self.recorder_handler)
+-        soup_matcher = on_command("汤面", priority=0, block=True)
++        soup_matcher = on_command("汤面", rule=self.command_rule(), priority=0, block=True)
+         soup_matcher.append_handler(self.soup_handler)
+-        hint_matcher = on_command("提示", priority=0, block=True)
++        hint_matcher = on_command("提示", rule=self.command_rule(), priority=0, block=True)
+         hint_matcher.append_handler(self.hint_handler)
+         try:
+             warning_sent = False
+@@ -161,6 +161,11 @@
+             text_lines.append(f"{rank}: {MessageSegment.at(player_id)} - {count}次")
+         return "\n".join(text_lines)
+ 
++    def command_rule(self):
++        def _(event: GroupMessageEvent):
++            return event.group_id == self.group_id and self.game_is_running
++        return Rule(_)
++
+     def question_rule(self):
+         def _(event: GroupMessageEvent):
+             question = event.message.extract_plain_text().strip()
+@@ -343,7 +348,7 @@
+         if wait_time > 0.0:
+             await asyncio.sleep(wait_time)
+         try:
+-            bot = nonebot.get_bot()
++            bot = nonebot.get_bot(self.self_id) if hasattr(self, "self_id") else nonebot.get_bot()
+             await bot.send_group_msg(group_id=self.group_id, message=message)
+             self.last_message_time = time.time()
+         except ActionFailed:
+@@ -371,5 +376,14 @@
+         if group_id in self.active_games:
+             del self.active_games[group_id]
+ 
++    def start_solo_game(self, group_id: int, player_id: int, self_id: str) -> bool:
++        if group_id in self.active_games:
++            return False
++        from .solo import SoloTurtleSoupGame
++        game = SoloTurtleSoupGame(group_id, player_id, self_id)
++        self.active_games[group_id] = game
++        game.task = asyncio.create_task(game.start_game())
++        return True
++
+     def is_game_active(self, group_id: int) -> bool:
+         return group_id in self.active_games
+--- src/services/_ai/conversation_runtime.py.before
++++ src/services/_ai/conversation_runtime.py
+@@ -5,6 +5,8 @@
+ import re
+ 
+ import nonebot
++
++from src.vendors.nonebot_plugin_sp.intents import is_start_request as is_turtle_soup_request
+ 
+ from .conversation_state import get_conversation_state
+ from .model_requests import ModelRun, create_completion, model_run
+@@ -36,7 +38,7 @@
+ def _explicit(event, assistant, state, reference=None):
+     text = event.get_message().extract_plain_text().strip()
+     names = [assistant.character.name, assistant.nickname, '雪豹']
+-    if any(name and text.startswith(name) for name in names) or event.is_tome():
++    if any(name and name in text for name in names) or event.is_tome() or is_turtle_soup_request(text):
+         return True
+     reply = getattr(event, 'reply', None)
+     sender = getattr(reply, 'sender', None)
+--- src/services/multincm.py.before
++++ src/services/multincm.py
+@@ -20,7 +20,7 @@
+ from nonebot.plugin import get_plugin, load_plugin
+ 
+ from src.support.core import Services, ai_tool
+-from .base import BaseService, config_property, service_action
++from .base import BaseService, config_property, service_action, service_message
+ 
+ 
+ MULTINCM_VENDOR_PACKAGE = "src.vendors.nonebot_plugin_multincm"
+@@ -159,6 +159,15 @@
+ 
+ 
+ class MultiNCMService(BaseService):
++    @service_message(desc="处理星号点歌请求", rule=lambda event: bool(re.fullmatch(r"\*点歌\s+\S[\s\S]*", event.get_message().extract_plain_text().strip())), priority=1, block=True)
++    async def handle_star_song_request(self, event, bot=None):
++        await self._ensure_runtime()
++        from src.vendors.nonebot_plugin_multincm.data_source.song import SongSearcher
++        from src.vendors.nonebot_plugin_multincm.interaction.commands.search import handle_song_or_list
++        keyword = event.get_message().extract_plain_text().strip().split("点歌", 1)[1].strip()
++        await handle_song_or_list(SongSearcher(keyword))
++
++
+     service_type = Services.Multincm
+     default_config = {"enabled": True}
+     enabled = config_property("enabled")

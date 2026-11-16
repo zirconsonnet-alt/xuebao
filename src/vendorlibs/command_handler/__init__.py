@@ -2,8 +2,6 @@ from abc import abstractmethod
 from typing import Callable, Tuple, List, Union
 from nonebot.internal.matcher import Matcher
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message
-from .tools import command_maker_tuple, send_image, wait_for
-from src.vendorlibs.cardmaker import CardMaker
 
 
 class CommandHandler:
@@ -36,27 +34,37 @@ class CommandHandler:
 
     async def execute(self):
         if not self.msg:
-            await self._show_welcome_card()
-            self.msg = await wait_for(30)
+            from src.services.registry import service_manager
+            from src.services.menu_navigation import wait_menu_event
+            from src.support.interaction_cleanup import InteractionCleanup
+            group = service_manager.get_group(self.event.group_id, self_id=self.event.self_id)
+            self._menu_cleanup = InteractionCleanup(group, self.event)
+            try:
+                await self._menu_cleanup.consume(self.event)
+                if not await self._show_welcome_card():
+                    return
+                selected = await wait_menu_event(self.event, arguments=True)
+                if selected is None: return
+                await self._menu_cleanup.consume(selected)
+                self.msg = selected.get_message().extract_plain_text().strip()
+                if self.msg in {'0', '退出'}: return
+            finally:
+                await self._menu_cleanup.finish()
         if self.msg in self.command_map:
             await self.command_map[self.msg]()
         else:
             await self.matcher.finish("无效指令，请输入序号或有效指令")
 
     async def _show_welcome_card(self):
-        command_text = "\n".join(
-            f"{idx}. {cmd}" for idx, (cmd, _) in enumerate(self.commands, start=1)
-        )
-        card_data = {
-            '标题': f'欢迎来到{self.name}系统',
-            '文字': (
-                '请选择以下操作：\n'
-                f'{command_text}\n\n'
-                '输入【序号】或【指令】开始游戏'
-            ),
-            '图片': self.background
-        }
-        await self.matcher.send(CardMaker(card_data).create_card())
+        from src.services.registry import service_manager
+        from src.services.menu_navigation import build_page, _send_page
+        group = service_manager.get_group(self.event.group_id, self_id=self.event.self_id)
+        card, _ = build_page(self.name, [self.name], [{'title': cmd} for cmd, _ in self.commands], root_title='功能菜单')
+        from src.vendorlibs.cardmaker.resources import resolve_card_resource
+        card['image'] = resolve_card_resource(self.background)
+        card['require_background'] = True
+        card['footer'] = '输入序号或操作名称 · 0 / 退出 结束'
+        return await _send_page(group, card, getattr(self, '_menu_cleanup', None))
 
 
 __all__ = ["CommandHandler"]

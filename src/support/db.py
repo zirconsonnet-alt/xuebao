@@ -562,8 +562,14 @@ class SqliteTopicRepository(TopicRepository):
     def add_topic(self, proposer_id: int, content: str) -> int:
         return self.db.add_topic(proposer_id, content)
 
+    def get_topic(self, topic_id: int) -> Optional[Dict[str, Any]]:
+        return self.db.get_topic(topic_id)
+
     def record_supporters(self, topic_id: int, supporter_ids: List[int]) -> None:
         self.db.record_topic_supporters(topic_id, supporter_ids)
+
+    def repeal_topic(self, *, topic_id: int, actor_id: int, source_case_id: int) -> bool:
+        return self.db.repeal_topic(topic_id=topic_id, actor_id=actor_id, source_case_id=source_case_id)
 
     def get_all_topics(self) -> List[Dict[str, Any]]:
         return self.db.get_all_topics()
@@ -1367,6 +1373,56 @@ class _EmbeddedGroupDatabase:
                 metadata={"source": "topic_approval"},
             )
 
+    def get_topic(self, topic_id: int) -> Optional[Dict[str, Any]]:
+        with self.conn:
+            cursor = self.conn.execute(
+                """SELECT
+                    topic_id,
+                    content,
+                    proposer_id,
+                    created_time
+                FROM topics
+                WHERE topic_id = ?""",
+                (int(topic_id),),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            columns = [column[0] for column in cursor.description]
+            topic = dict(zip(columns, row))
+            if topic.get("created_time"):
+                topic["created_time"] = datetime.fromisoformat(topic["created_time"]).strftime("%Y-%m-%d %H:%M:%S")
+            topic["repealed"] = self.is_topic_repealed(int(topic_id))
+            return topic
+
+    def is_topic_repealed(self, topic_id: int) -> bool:
+        with self.conn:
+            cursor = self.conn.execute(
+                """SELECT 1
+                FROM engagement_events
+                WHERE group_id = ?
+                    AND domain_type = 'topic'
+                    AND subject_id = ?
+                    AND action = 'repealed'
+                LIMIT 1""",
+                (self.group_id, str(int(topic_id))),
+            )
+            return cursor.fetchone() is not None
+
+    def repeal_topic(self, *, topic_id: int, actor_id: int, source_case_id: int) -> bool:
+        topic = self.get_topic(int(topic_id))
+        if not topic or bool(topic.get("repealed")):
+            return False
+        self.add_member(int(actor_id))
+        self.record_engagement_event(
+            domain_type="topic",
+            subject_id=str(int(topic_id)),
+            actor_id=int(actor_id),
+            action="repealed",
+            metadata={"source": "ordinary_proposal", "source_case_id": int(source_case_id)},
+        )
+        return True
+
     def _activate_activity_membership(self, user_id: int, activity_id: int) -> bool:
         cursor = self.conn.execute(
             """SELECT status
@@ -1440,7 +1496,16 @@ class _EmbeddedGroupDatabase:
                     m.created_topics AS proposer_topic_count
                 FROM topics t
                 LEFT JOIN members m ON t.proposer_id = m.member_id
-                ORDER BY t.created_time DESC"""
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM engagement_events e
+                    WHERE e.group_id = ?
+                        AND e.domain_type = 'topic'
+                        AND e.subject_id = CAST(t.topic_id AS TEXT)
+                        AND e.action = 'repealed'
+                )
+                ORDER BY t.created_time DESC""",
+                (self.group_id,),
             )
             topics = []
             columns = [column[0] for column in cursor.description]
@@ -1648,6 +1713,30 @@ class _EmbeddedGroupDatabase:
 
         new_balance = self.get_balance(user_id=user_id, currency="points")
         return True, new_balance, False
+
+    def get_points_refund(self, *, user_id: int, idempotency_key: str) -> int:
+        row = self.conn.execute(
+            """SELECT delta FROM points_ledger
+            WHERE group_id = ? AND user_id = ? AND currency = 'points'
+              AND ref_type = 'points_refund' AND idempotency_key = ?""",
+            (self.group_id, int(user_id), f"refund:{idempotency_key}"),
+        ).fetchone()
+        return max(0, int(row[0])) if row else 0
+
+    def refund_points_cost(self, *, user_id: int, idempotency_key: str) -> int:
+        # 只退回同群、同用户的真实扣分；唯一键保证并发和重复回调只入账一次。
+        with self.conn:
+            self.conn.execute(
+                """INSERT OR IGNORE INTO points_ledger (
+                    group_id, user_id, currency, delta, reason, ref_type, ref_id, idempotency_key
+                ) SELECT group_id, user_id, currency, -delta, reason || ':refund',
+                    'points_refund', CAST(ledger_id AS TEXT), ?
+                  FROM points_ledger
+                  WHERE group_id = ? AND user_id = ? AND currency = 'points'
+                    AND delta < 0 AND idempotency_key = ?""",
+                (f"refund:{idempotency_key}", self.group_id, int(user_id), idempotency_key),
+            )
+        return self.get_points_refund(user_id=user_id, idempotency_key=idempotency_key)
 
     def reserve_sign_in(self, *, user_id: int, sign_date: str) -> bool:
         try:

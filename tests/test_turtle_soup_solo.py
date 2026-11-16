@@ -1,0 +1,409 @@
+import asyncio
+from dataclasses import asdict
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import nonebot
+from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.vendors.nonebot_plugin_sp import ai_host
+from src.vendors.nonebot_plugin_sp.question_bank import (
+    BUNDLED_BANKS, Puzzle, fingerprint, load_puzzles, normalize_records, read_bank,
+)
+
+
+@pytest.fixture
+def solo_module():
+    try:
+        nonebot.get_driver()
+    except ValueError:
+        nonebot.init()
+    from src.vendors.nonebot_plugin_sp import solo
+    return solo
+
+
+def puzzle(**overrides):
+    fields = dict(id=fingerprint("完整汤面", "完整汤底"), title="测试题", surface="完整汤面",
+                  bottom="完整汤底", hints=("先想想时间",))
+    fields.update(overrides)
+    return Puzzle(**fields)
+
+
+def event(text, user=7, group=123, self_id=99):
+    return GroupMessageEvent(time=0, self_id=self_id, post_type="message", message_type="group",
+                             sub_type="normal", user_id=user, group_id=group, message_id=1,
+                             message=Message(text), raw_message=text, font=0,
+                             sender={"user_id": user, "nickname": "群友", "role": "member"})
+
+
+def game_with_output(solo):
+    game = solo.SoloTurtleSoupGame(123, 7, "99")
+    game.puzzle = puzzle()
+    sent = []
+
+    async def send(message):
+        sent.append(str(message))
+
+    game.send = send
+    return game, sent
+
+
+def test_adapt_all_sources_and_deduplicate_training_rows(tmp_path):
+    records = [
+        {"title": "甲", "surface": "同一汤面", "bottom": "同一汤底", "user_guess": "猜测一", "label": "T"},
+        {"surface": "同一汤面", "bottom": "同一汤底", "user_guess": "猜测二", "label": "F"},
+        {"puzzle": "另一汤面", "answer": "另一汤底"},
+        {"story": "第三汤面", "answer": "第三汤底", "hints": ["提示"]},
+        {"surface": "缺少答案"},
+    ]
+    normalized = normalize_records(records, "来源")
+    assert len(normalized) == 3
+    assert normalized[-1].hints == ("提示",)
+    path = tmp_path / "bank.jsonl"
+    path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in records), encoding="utf-8")
+    assert len(read_bank(path)) == 3
+    (tmp_path / "second.json").write_text(json.dumps([asdict(normalized[0])]), encoding="utf-8")
+    assert len(load_puzzles([tmp_path])) == 3
+
+
+def test_bundled_downloads_have_provenance_and_real_puzzles():
+    banks = load_puzzles([BUNDLED_BANKS])
+    assert len(banks) >= 446
+    assert len({item.id for item in banks}) == len(banks)
+    assert all(item.surface and item.bottom and item.sources for item in banks)
+    assert {source for item in banks for source in item.sources} >= {
+        "turtlebench", "turtlebench_extended_zh", "astrbot_soupai", "situation_puzzle",
+    }
+
+
+@pytest.mark.asyncio
+async def test_more_than_40_questions_always_send_complete_puzzle(monkeypatch):
+    captured = []
+
+    async def request(instruction, payload):
+        captured.append(payload)
+        return {"answer": "是", "solved": False}
+
+    monkeypatch.setattr(ai_host, "request_json", request)
+    original = puzzle(surface="完整汤面" * 1000, bottom="完整汤底" * 1000)
+    records = []
+    for index in range(100):
+        result = await ai_host.answer_question(original, records, f"问题{index}？")
+        records.append({"question": "很长的问题" * 100, "answer": result["answer"]})
+    assert len(captured) == 100
+    assert all(item["puzzle"] == asdict(original) for item in captured)
+    assert len(captured[-1]["history"]) < len(records)
+    assert len(records) == 100
+
+
+@pytest.mark.asyncio
+async def test_english_is_fully_translated_before_use_and_cached(monkeypatch, tmp_path):
+    calls = []
+
+    async def request(*args):
+        calls.append(args)
+        return {"title": "门", "surface": "他打开门。", "bottom": "他是锁匠。", "hints": ["想想他的工作。"]}
+
+    monkeypatch.setattr(ai_host, "request_json", request)
+    original = puzzle(language="en", title="Door", surface="He opens a door.",
+                      bottom="He is a locksmith.", hints=("Think about his job.",))
+    first = await ai_host.prepare_chinese(original, tmp_path)
+    second = await ai_host.prepare_chinese(original, tmp_path)
+    assert first == second
+    assert first.language == "zh" and first.bottom == "他是锁匠。"
+    assert first.sources == original.sources
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_untranslated_english_never_becomes_playable(monkeypatch, tmp_path):
+    async def request(*_args):
+        return {"title": "题目", "surface": "中文汤面", "bottom": "Still in English", "hints": []}
+
+    monkeypatch.setattr(ai_host, "request_json", request)
+    with pytest.raises(ValueError, match="翻译不完整"):
+        await ai_host.prepare_chinese(puzzle(language="en", hints=()), tmp_path)
+    assert not list(tmp_path.glob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_changed_hint_invalidates_translation_cache(monkeypatch, tmp_path):
+    calls = []
+
+    async def request(_instruction, payload):
+        calls.append(payload)
+        return {"title": "门", "surface": "他打开门。", "bottom": "他是锁匠。", "hints": ["新提示"]}
+
+    monkeypatch.setattr(ai_host, "request_json", request)
+    original = puzzle(language="en", hints=("First hint",))
+    await ai_host.prepare_chinese(original, tmp_path)
+    changed = puzzle(language="en", hints=("Different hint",))
+    await ai_host.prepare_chinese(changed, tmp_path)
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_invalid_model_verdict_is_rejected(monkeypatch):
+    async def request(*_args):
+        return {"answer": "是，因为完整汤底", "solved": "false"}
+
+    monkeypatch.setattr(ai_host, "request_json", request)
+    with pytest.raises(ValueError, match="格式无效"):
+        await ai_host.answer_question(puzzle(), [], "是这样吗？")
+
+
+@pytest.mark.asyncio
+async def test_hints_also_receive_whole_puzzle_after_history_truncation(monkeypatch):
+    captured = []
+
+    async def request(_instruction, payload):
+        captured.append(payload)
+        return {"hint": "先想想时间"}
+
+    monkeypatch.setattr(ai_host, "request_json", request)
+    records = [{"question": "长问题" * 300, "answer": "不是"} for _ in range(100)]
+    await ai_host.generate_hint(puzzle(), records)
+    assert captured[0]["puzzle"] == asdict(puzzle())
+    assert len(captured[0]["history"]) < 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["是", "不是", "不重要", "是也不是"])
+async def test_everyone_can_ask_and_only_four_answers_are_sent(solo_module, monkeypatch, answer):
+    game, sent = game_with_output(solo_module)
+
+    async def reply(*_args):
+        return {"answer": answer, "solved": False}
+
+    monkeypatch.setattr(ai_host, "answer_question", reply)
+    await game.handle_message(event("是他吗？", user=8))
+    assert len(game.records) == 1 and game.records[0]["answer"] == answer
+    assert game.puzzle.bottom not in "".join(sent)
+    assert sent[-1].endswith(answer)
+
+
+@pytest.mark.asyncio
+async def test_others_can_hint_but_only_owner_can_end(solo_module):
+    game, sent = game_with_output(solo_module)
+    await game.handle_message(event("/提示", user=8))
+    assert game.records == [{"hint": "先想想时间"}]
+    await game.handle_message(event("结束吧", user=8))
+    assert game.game_is_running
+    assert game.puzzle.bottom not in "".join(sent)
+    await game.handle_message(event("结束吧"))
+    assert not game.game_is_running
+    assert game.puzzle.bottom in sent[-1] and game.puzzle.surface not in sent[-1]
+    count = len(sent)
+    await game.handle_message(event("结束吧"))
+    assert len(sent) == count
+
+
+def test_group_bot_and_private_message_isolation(solo_module):
+    game, _ = game_with_output(solo_module)
+    assert game.accepts(event("提问？？", user=8))
+    assert not game.accepts(event("提问？？", group=456))
+    assert not game.accepts(event("提问？？", self_id=100))
+    assert not game.accepts(event("提问？？", user=99))
+    assert not game.accepts(SimpleNamespace(group_id=123))
+    assert not game.accepts(event("这是普通群聊"))
+
+
+@pytest.mark.asyncio
+async def test_existing_human_host_commands_cannot_interfere_with_other_groups(solo_module):
+    human_game = solo_module.TurtleSoupGame(456, 8, "群友", 1, 10)
+    rule = human_game.command_rule()
+    bot = SimpleNamespace(self_id="99")
+    assert not await rule(bot, event("/结束", group=123), {})
+    assert await rule(bot, event("/结束", group=456), {})
+    human_game.game_is_running = False
+    assert not await rule(bot, event("/结束", group=456), {})
+
+
+@pytest.mark.asyncio
+async def test_end_during_inflight_model_discards_late_answer(solo_module, monkeypatch):
+    game, sent = game_with_output(solo_module)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def reply(*_args):
+        started.set()
+        await release.wait()
+        return {"answer": "是", "solved": True}
+
+    monkeypatch.setattr(ai_host, "answer_question", reply)
+    task = asyncio.create_task(game.handle_message(event("是这样吗？", user=8)))
+    await started.wait()
+    await game.handle_message(event("不玩了"))
+    release.set()
+    await task
+    assert len(sent) == 1 and "汤底" in sent[0]
+    assert game.records == []
+
+
+@pytest.mark.asyncio
+async def test_solved_closes_and_reveals(solo_module, monkeypatch):
+    game, sent = game_with_output(solo_module)
+
+    async def reply(*_args):
+        return {"answer": "是", "solved": True}
+
+    monkeypatch.setattr(ai_host, "answer_question", reply)
+    await game.handle_message(event("我还原了真相？", user=8))
+    assert game.winner == 8 and not game.game_is_running
+    assert "猜中了" in sent[-1] and game.puzzle.bottom in sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_failure_does_not_end_or_reveal(solo_module, monkeypatch):
+    game, sent = game_with_output(solo_module)
+
+    async def reply(*_args):
+        raise ValueError(game.puzzle.bottom)
+
+    monkeypatch.setattr(ai_host, "answer_question", reply)
+    await game.handle_message(event("是这样吗？"))
+    assert game.game_is_running and game.records == []
+    assert game.puzzle.bottom not in "".join(sent)
+
+
+@pytest.mark.asyncio
+async def test_idle_warning_does_not_extend_ten_minute_deadline(solo_module, monkeypatch):
+    from src.support import ai
+    game, sent = game_with_output(solo_module)
+    manager = solo_module.TurtleSoupGameManager()
+    monkeypatch.setattr(manager, "active_games", {123: game})
+    clock = [0]
+    monkeypatch.setattr(solo_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(solo_module, "load_puzzles", lambda: [puzzle()])
+    monkeypatch.setattr(ai, "get_llm_models_to_try", lambda: ["deepseek-flash"])
+    monkeypatch.setattr(ai, "has_llm_upstream_for_model", lambda _model: True)
+    matchers = []
+
+    class FakeMatcher:
+        def __init__(self):
+            self.destroyed = False
+
+        def append_handler(self, handler):
+            self.handler = handler
+
+        def destroy(self):
+            self.destroyed = True
+
+    def create_matcher(**kwargs):
+        matchers.append(FakeMatcher())
+        return matchers[-1]
+
+    class FakeEvent:
+        async def wait(self):
+            clock[0] += 60
+
+        def set(self):
+            pass
+
+    game._ended = FakeEvent()
+    monkeypatch.setattr(solo_module, "on_message", create_matcher)
+    await game.start_game()
+    assert any("1分钟内" in message for message in sent)
+    assert any("10分钟" in message and game.puzzle.bottom in message for message in sent)
+    assert matchers[0].destroyed and not manager.is_game_active(123)
+
+
+@pytest.mark.asyncio
+async def test_modes_share_group_reservation(solo_module, monkeypatch):
+    manager = solo_module.TurtleSoupGameManager()
+    monkeypatch.setattr(manager, "active_games", {})
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def start(game):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(solo_module.SoloTurtleSoupGame, "start_game", start)
+    assert manager.start_solo_game(123, 7, "99")
+    game = manager.active_games[123]
+    await started.wait()
+    assert not manager.start_solo_game(123, 8, "99")
+    assert not manager.start_game(123, 8, "群友", 1, 10)
+    release.set()
+    await game.task
+
+
+@pytest.mark.asyncio
+async def test_start_failure_releases_group_reservation(solo_module, monkeypatch):
+    game, sent = game_with_output(solo_module)
+    manager = solo_module.TurtleSoupGameManager()
+    monkeypatch.setattr(manager, "active_games", {123: game})
+    monkeypatch.setattr(solo_module, "load_puzzles", lambda: [])
+    await game.start_game()
+    assert not manager.is_game_active(123)
+    assert not game.game_is_running
+    assert game.puzzle.bottom not in "".join(sent)
+
+
+@pytest.mark.asyncio
+async def test_direct_service_entry_and_legacy_menu_share_manager(solo_module, monkeypatch):
+    from src.services.sp import TurtleSoupService, _TurtleSoupCommandHandler
+
+    calls = []
+    manager = solo_module.TurtleSoupGameManager()
+    monkeypatch.setattr(manager, "start_solo_game", lambda *args: calls.append(args) or True)
+    service = TurtleSoupService.__new__(TurtleSoupService)
+    service._config = {"enabled": True}
+    await service.solo_turtle_soup(event("/海龟汤单人"), SimpleNamespace())
+    handler = _TurtleSoupCommandHandler(SimpleNamespace(), event("/海龟汤 1人模式"), Message("1人模式"))
+    await handler.execute()
+    assert calls == [(123, 7, 99), (123, 7, 99)]
+    assert handler.get_commands()[0][0] == "启动"
+
+
+def test_unified_menu_keeps_existing_entry_without_duplicate_mode_layer(solo_module, monkeypatch):
+    from src.services.sp import TurtleSoupService, _TurtleSoupCommandHandler
+    from src.services.registry import service_manager
+
+    monkeypatch.setattr(service_manager, "service_commands", {})
+    service_manager._collect_service_commands(TurtleSoupService)
+    service = TurtleSoupService.__new__(TurtleSoupService)
+    service._config = {"enabled": True}
+    service.group = SimpleNamespace(db=SimpleNamespace(get_service_state_entry=lambda *_args: None))
+    entries = service._get_visible_service_menu_commands(event=event("/海龟汤"))
+    assert {entry.handler_name for entry in entries} == {"turtle_soup_menu"}
+    handler = _TurtleSoupCommandHandler(SimpleNamespace(), event("/海龟汤"), Message())
+    assert [title for title, _ in handler.get_commands()] == ["启动", "1人模式"]
+
+
+@pytest.mark.asyncio
+async def test_natural_language_tool_can_start_without_command_matcher(solo_module, monkeypatch):
+    from src.services.sp import TurtleSoupService
+    from src.support.core import ServiceBridge, Services, tool_registry
+
+    monkeypatch.setattr(tool_registry, "tools", {})
+    service = TurtleSoupService.__new__(TurtleSoupService)
+    service._config = {"enabled": True}
+    calls = []
+    manager = solo_module.TurtleSoupGameManager()
+    monkeypatch.setattr(manager, "start_solo_game", lambda *args: calls.append(args) or True)
+
+    async def get_service(*_args, **_kwargs):
+        return service
+
+    bridge = ServiceBridge()
+    bridge.set_service_manager(SimpleNamespace(get_service=get_service))
+    bridge._scan_service_class(TurtleSoupService, Services.TurtleSoup)
+    names = [item['function']['name'] for item in tool_registry.get_openai_tools_schema()]
+    assert "start_turtle_soup" in names
+    result = await tool_registry.execute_tool("start_turtle_soup", {}, {
+        "group_id": 123, "user_id": 7, "self_id": 99, "message": "我要玩海龟汤",
+    })
+    assert result['success'], result
+    assert result['pending'] and result['terminal']
+    assert calls == [(123, 7, 99)]
+
+
+@pytest.mark.parametrize("text", ["不玩海龟汤", "我不想玩海龟汤", "海龟汤是什么", "他要玩海龟汤", "如果我说我要玩海龟汤呢"])
+def test_discussion_or_refusal_is_not_a_start_request(text):
+    from src.vendors.nonebot_plugin_sp.intents import is_start_request
+    assert not is_start_request(text)

@@ -27,7 +27,7 @@ class AIControlActionMixin:
             self.rate_limit_per_hour = limit_per_hour
         return limit_per_hour
 
-    @service_action(cmd="语音开关", desc="切换语音回复模式")
+    @service_action(cmd="语音开关", desc="切换语音回复模式", require_admin=True)
     async def toggle_voice(self, event: GroupMessageEvent):
         self.voice_enable = not self.voice_enable
         ai_assistant = self.get_ai_assistant(event)
@@ -37,27 +37,27 @@ class AIControlActionMixin:
             return
         await ai_assistant.send(ai_assistant.character.voice_disable_msg, service_config)
 
-    @service_action(cmd="BGM开关", desc="切换背景音乐")
+    @service_action(cmd="BGM开关", desc="切换背景音乐", require_admin=True)
     async def toggle_bgm(self, event: GroupMessageEvent):
         self.music_enable = not self.music_enable
         await self.group.send_msg(f"✅ BGM已{'开启' if self.music_enable else '关闭'}。")
 
-    @service_action(cmd="聊天模式", desc="切换群聊模式")
+    @service_action(cmd="聊天模式", desc="切换群聊模式", require_admin=True)
     async def toggle_group_mode(self, event: GroupMessageEvent):
-        self.group_mode = not self.group_mode
-        await self.group.send_msg(f"✅ 聊天模式已{'开启' if self.group_mode else '关闭'}。")
+        self.participation_mode = 'quiet' if self.participation_mode == 'natural' else 'natural'
+        await self.group.send_msg('参与方式：' + ('自然' if self.participation_mode == 'natural' else '安静'))
 
-    @service_action(cmd="工具开关", desc="切换自动工具调用功能")
+    @service_action(cmd="工具开关", desc="切换自动工具调用功能", require_admin=True)
     async def toggle_tools(self, event: GroupMessageEvent):
         self.tools_enable = not self.tools_enable
         await self.group.send_msg(f"✅ 工具调用已{'开启' if self.tools_enable else '关闭'}。")
 
-    @service_action(cmd="思考模式", desc="切换深度思考模式")
+    @service_action(cmd="思考模式", desc="切换深度思考模式", require_admin=True)
     async def toggle_thinking(self, event: GroupMessageEvent):
         self.thinking_enable = not self.thinking_enable
         await self.group.send_msg(f"✅ 深度思考模式已{'开启' if self.thinking_enable else '关闭'}。")
 
-    @service_action(cmd="限频开关", desc="切换使用频率限制")
+    @service_action(cmd="限频开关", desc="切换使用频率限制", require_admin=True)
     async def toggle_rate_limit(self, event: GroupMessageEvent):
         self.rate_limit_enable = not self.rate_limit_enable
         limit_per_hour = self._sync_group_rate_limit_state(event)
@@ -74,7 +74,7 @@ class AIControlActionMixin:
             return
         await self.group.send_msg(f"当前聊天限频已关闭；若重新开启，将按每小时 {limit_per_hour} 次生效。")
 
-    @service_action(cmd="设置限频", desc="设置每小时聊天次数", need_arg=True)
+    @service_action(cmd="设置限频", desc="设置每小时聊天次数", need_arg=True, require_admin=True)
     async def set_rate_limit(self, event: GroupMessageEvent, arg: Message = CommandArg()):
         limit_text = arg.extract_plain_text().strip()
         if not limit_text:

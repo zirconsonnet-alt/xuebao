@@ -20,6 +20,10 @@ from src.support.storage_guard import ensure_optional_write_allowed
 
 from .base import BaseService, config_property, service_action, service_notice
 
+
+COMPOSITION_DEFAULT_MUSIC_CARD_CACHE_GROUP_ID = 750932711
+
+
 class CompositionService(BaseService):
     CARD_MAP_TTL_SECONDS = int(timedelta(hours=24).total_seconds())
     HISTORY_LOOKUP_RETRIES = 5
@@ -28,20 +32,24 @@ class CompositionService(BaseService):
     MUSIC_CARD_UPLOAD_RETRIES = 6
     MUSIC_CARD_UPLOAD_WAIT_SECONDS = 0.5
     MUSIC_CARD_TRANSCODE_SUFFIXES = (".m4a", ".flac")
+    MUSIC_CARD_VIDEO_SUFFIXES = (".mp4",)
+    MUSIC_CARD_VIDEO_MAX_BYTES = 100 * 1024 * 1024
+    MUSIC_CARD_VIDEO_MAX_SECONDS = 10 * 60
     LEGACY_SUPPORTED_FORMATS = [".wav", ".mp3"]
+    PREVIOUS_DEFAULT_SUPPORTED_FORMATS = [".wav", ".mp3", ".m4a", ".flac"]
     service_type = Services.Composition
     default_config = {
         "enabled": True,
         "auto_card_enabled": True,
         "auto_essence_enabled": True,
-        "supported_formats": [".wav", ".mp3", ".m4a", ".flac"],
-        "music_card_cache_group_id": 0,
+        "supported_formats": [".wav", ".mp3", ".m4a", ".flac", ".mp4"],
+        "music_card_cache_group_id": COMPOSITION_DEFAULT_MUSIC_CARD_CACHE_GROUP_ID,
     }
     settings_schema = [
         {
             "key": "music_card_cache_group_id",
             "title": "音乐卡片缓存群",
-            "description": "填群号后，m4a/flac 转出的 mp3 将优先上传到该群；填 0 表示直接上传到当前群。",
+            "description": "未设置或填 0 时使用 750932711；m4a/flac/mp4 转出的 mp3 只上传到该群。",
             "type": "int",
             "group": "音乐卡片",
             "min_value": 0,
@@ -63,6 +71,8 @@ class CompositionService(BaseService):
         if not self.enabled:
             return
         uploaded_file_name = str(getattr(event.file, "name", "") or "")
+        if self._is_own_upload(event) or self._is_music_card_cache_file(uploaded_file_name):
+            return
         if uploaded_file_name.startswith('['):
             return
         supported_formats = self._ensure_supported_formats_config()
@@ -89,16 +99,28 @@ class CompositionService(BaseService):
             seen_formats.add(normalized)
         return normalized_formats
 
+    @staticmethod
+    def _is_music_card_cache_file(file_name: str) -> bool:
+        normalized_name = str(file_name or "").strip().lower()
+        return normalized_name.startswith("composition_") and normalized_name.endswith(".mp3")
+
+    @staticmethod
+    def _is_own_upload(event: GroupUploadNoticeEvent) -> bool:
+        user_id = getattr(event, "user_id", None)
+        self_id = getattr(event, "self_id", None)
+        return user_id is not None and self_id is not None and str(user_id) == str(self_id)
+
     def _ensure_supported_formats_config(self) -> list[str]:
         configured_formats = self._normalize_supported_formats(self._config.get("supported_formats"))
         legacy_formats = self._normalize_supported_formats(self.LEGACY_SUPPORTED_FORMATS)
+        previous_default_formats = self._normalize_supported_formats(self.PREVIOUS_DEFAULT_SUPPORTED_FORMATS)
         default_formats = self._normalize_supported_formats(self.default_config.get("supported_formats"))
 
         should_update = False
         if not configured_formats:
             configured_formats = list(default_formats)
             should_update = True
-        elif configured_formats == legacy_formats:
+        elif configured_formats in (legacy_formats, previous_default_formats):
             configured_formats = list(default_formats)
             should_update = True
 
@@ -112,7 +134,7 @@ class CompositionService(BaseService):
 
     async def _send_music_card(self, event: GroupUploadNoticeEvent, matcher: Matcher):
         try:
-            name, audio_url = await self._resolve_music_card_audio(event)
+            name, audio_url = await self._resolve_music_card_audio(event, matcher=matcher)
             if not audio_url:
                 raise RuntimeError(f"未能为作品生成可播放的音乐卡片音频：{getattr(event.file, 'name', '')}")
             img_url = await self.group.get_user_img(event.user_id)
@@ -152,9 +174,15 @@ class CompositionService(BaseService):
         except Exception as e:
             print(f"作品发布处理异常: {e}")
 
-    async def _resolve_music_card_audio(self, event: GroupUploadNoticeEvent) -> tuple[str | None, str | None]:
+    async def _resolve_music_card_audio(
+        self,
+        event: GroupUploadNoticeEvent,
+        matcher: Matcher | None = None,
+    ) -> tuple[str | None, str | None]:
         uploaded_file_name = str(getattr(event.file, "name", "") or "").strip()
         uploaded_suffix = Path(uploaded_file_name).suffix.lower()
+        if uploaded_suffix in self.MUSIC_CARD_VIDEO_SUFFIXES:
+            return await self._resolve_video_music_card_audio(event, matcher=matcher)
         if uploaded_suffix not in self.MUSIC_CARD_TRANSCODE_SUFFIXES:
             return await self.group.get_resent_file_url()
 
@@ -169,6 +197,68 @@ class CompositionService(BaseService):
 
         audio_url = await self._upload_music_card_audio_url(audio_path, cache_key)
         return self._extract_group_file_name(uploaded_file) or uploaded_file_name or audio_path.name, audio_url
+
+    async def _resolve_video_music_card_audio(
+        self,
+        event: GroupUploadNoticeEvent,
+        matcher: Matcher | None = None,
+    ) -> tuple[str | None, str | None]:
+        uploaded_file_name = str(getattr(event.file, "name", "") or "").strip()
+        uploaded_file = await self._find_uploaded_file_entry(event)
+        if not uploaded_file:
+            logger.warning(f"作品发布未找到刚上传的视频文件，无法生成音乐卡片：{uploaded_file_name}")
+            return uploaded_file_name or None, None
+
+        display_name = self._extract_group_file_name(uploaded_file) or uploaded_file_name or None
+        video_size = self._extract_uploaded_file_size_bytes(uploaded_file, event)
+        if video_size is not None and video_size > self.MUSIC_CARD_VIDEO_MAX_BYTES:
+            await self._send_video_music_card_skip_notice(matcher, "视频超过 100MB，未生成音乐卡片。")
+            return display_name, None
+
+        audio_path, cache_key = await self._ensure_transcoded_video_audio_file(
+            uploaded_file,
+            event,
+            matcher=matcher,
+        )
+        if not audio_path or not cache_key:
+            return display_name, None
+
+        audio_url = await self._upload_music_card_audio_url(audio_path, cache_key)
+        return display_name or audio_path.name, audio_url
+
+    @staticmethod
+    async def _send_video_music_card_skip_notice(matcher: Matcher | None, message: str) -> None:
+        if matcher is None:
+            return
+        try:
+            await matcher.send(message)
+        except Exception as exc:
+            logger.warning(f"作品发布发送视频音乐卡片跳过提示失败：{exc}")
+
+    @staticmethod
+    def _extract_uploaded_file_size_bytes(
+        file_entry: dict[str, Any] | None,
+        event: GroupUploadNoticeEvent,
+    ) -> int | None:
+        candidates: list[Any] = []
+        if isinstance(file_entry, dict):
+            candidates.extend((file_entry.get("file_size"), file_entry.get("size")))
+        event_file = getattr(event, "file", None)
+        candidates.extend((
+            getattr(event_file, "file_size", None),
+            getattr(event_file, "size", None),
+        ))
+
+        for candidate in candidates:
+            if candidate is None or str(candidate).strip() == "":
+                continue
+            try:
+                size = int(candidate)
+            except (TypeError, ValueError):
+                continue
+            if size >= 0:
+                return size
+        return None
 
     @staticmethod
     def _extract_group_files(payload: Any) -> list[dict]:
@@ -281,6 +371,101 @@ class CompositionService(BaseService):
         cleanup_group_temp_cache(int(self.group.group_id), protected_paths=[converted_path])
         return converted_path, cache_key
 
+    async def _ensure_transcoded_video_audio_file(
+        self,
+        uploaded_file: dict[str, Any],
+        event: GroupUploadNoticeEvent,
+        matcher: Matcher | None = None,
+    ) -> tuple[Path | None, str | None]:
+        cache_key = self._build_transcoded_cache_key(uploaded_file, event)
+        target_mp3_path = self.group.temp_path / "composition_music_card" / f"{cache_key}.mp3"
+        if target_mp3_path.exists():
+            cleanup_group_temp_cache(int(self.group.group_id), protected_paths=[target_mp3_path])
+            return target_mp3_path, cache_key
+
+        expected_bytes = self._extract_uploaded_file_size_bytes(uploaded_file, event)
+        decision = ensure_optional_write_allowed(
+            "作品发布源视频下载缓存写入",
+            target_mp3_path,
+            expected_bytes=expected_bytes,
+        )
+        if not decision.allowed:
+            logger.warning(decision.message)
+            return None, cache_key
+
+        source_path = await self.group.download_file(uploaded_file)
+        if not source_path:
+            logger.warning(f"作品发布下载源视频失败：{self._extract_group_file_name(uploaded_file)}")
+            return None, cache_key
+
+        source_file = Path(source_path)
+        try:
+            try:
+                source_size = source_file.stat().st_size
+            except OSError:
+                source_size = None
+            if source_size is not None and source_size > self.MUSIC_CARD_VIDEO_MAX_BYTES:
+                await self._send_video_music_card_skip_notice(matcher, "视频超过 100MB，未生成音乐卡片。")
+                return None, cache_key
+
+            duration = await self._probe_media_duration_seconds(source_file)
+            if duration is None:
+                await self._send_video_music_card_skip_notice(matcher, "视频时长读取失败，未生成音乐卡片。")
+                return None, cache_key
+            if duration > self.MUSIC_CARD_VIDEO_MAX_SECONDS:
+                await self._send_video_music_card_skip_notice(matcher, "视频超过 10 分钟，未生成音乐卡片。")
+                return None, cache_key
+
+            converted_path = await self._convert_audio_to_mp3(source_file, target_mp3_path)
+        finally:
+            source_file.unlink(missing_ok=True)
+
+        if not converted_path:
+            target_mp3_path.unlink(missing_ok=True)
+            return None, cache_key
+        cleanup_group_temp_cache(int(self.group.group_id), protected_paths=[converted_path])
+        return converted_path, cache_key
+
+    @staticmethod
+    async def _probe_media_duration_seconds(source_path: Path) -> float | None:
+        if not source_path.exists():
+            return None
+
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(source_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            logger.warning(f"作品发布读取视频时长失败，未找到 ffprobe：{exc}")
+            return None
+
+        stdout, stderr = await process.communicate()
+        if process.returncode != 0:
+            stderr_text = stderr.decode("utf-8", errors="ignore")
+            logger.warning(f"作品发布读取视频时长失败：{stderr_text[-300:]}")
+            return None
+
+        duration_text = stdout.decode("utf-8", errors="ignore").strip()
+        duration_line = duration_text.splitlines()[0].strip() if duration_text else ""
+        if not duration_line or duration_line.upper() == "N/A":
+            logger.warning(f"作品发布读取视频时长为空：{source_path}")
+            return None
+
+        try:
+            return float(duration_line)
+        except ValueError:
+            logger.warning(f"作品发布解析视频时长失败：{duration_line}")
+            return None
+
     @staticmethod
     async def _convert_audio_to_mp3(source_path: Path, target_path: Path) -> Path | None:
         if not source_path.exists():
@@ -327,20 +512,15 @@ class CompositionService(BaseService):
         return target_path if target_path.exists() else None
 
     def _get_music_card_upload_group_ids(self) -> list[int]:
-        upload_group_ids: list[int] = []
         raw_cache_group_id = self.music_card_cache_group_id
         try:
             cache_group_id = int(raw_cache_group_id or 0)
         except (TypeError, ValueError):
-            cache_group_id = 0
+            cache_group_id = COMPOSITION_DEFAULT_MUSIC_CARD_CACHE_GROUP_ID
 
-        for group_id in (cache_group_id, int(self.group.group_id)):
-            if group_id <= 0:
-                continue
-            if group_id in upload_group_ids:
-                continue
-            upload_group_ids.append(group_id)
-        return upload_group_ids
+        if cache_group_id <= 0:
+            cache_group_id = COMPOSITION_DEFAULT_MUSIC_CARD_CACHE_GROUP_ID
+        return [cache_group_id]
 
     async def _find_group_file(self, group_id: int, file_name: str) -> dict[str, Any] | None:
         try:

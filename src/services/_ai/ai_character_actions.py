@@ -11,7 +11,7 @@ from .common import Character, get_default_character_names
 
 
 class AICharacterActionMixin:
-    @service_action(cmd="添加角色", desc="添加自定义AI角色")
+    @service_action(cmd="添加角色", desc="添加自定义AI角色", require_admin=True)
     async def add_character(self, event: GroupMessageEvent):
         ai_assistant = self.get_ai_assistant(event)
         await self.group.send_msg("请输入新角色的名称（2-12个字符）：")
@@ -72,7 +72,7 @@ class AICharacterActionMixin:
             return
         await self.group.send_msg("❌ 添加角色失败，角色名可能已存在。")
 
-    @service_action(cmd="删除角色", desc="删除自定义AI角色")
+    @service_action(cmd="删除角色", desc="删除自定义AI角色", require_admin=True)
     async def delete_character(self, event: GroupMessageEvent):
         ai_assistant = self.get_ai_assistant(event)
         custom_chars = ai_assistant.get_custom_characters()

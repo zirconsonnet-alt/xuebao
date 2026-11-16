@@ -103,7 +103,7 @@ class ClassicStrategy(Strategy):
             Role.SEER: 1
         },
         (9, 9): {
-            Role.VILLAGER: lambda num: num - 5,
+            Role.VILLAGER: lambda num: num - 6,
             Role.WEREWOLF: 2,
             Role.WHITE_WOLF: 1,
             Role.WITCH: 1,
@@ -139,7 +139,7 @@ class HunterStrategy(Strategy):
             Role.SEER: 1
         },
         (9, 9): {
-            Role.VILLAGER: lambda num: num - 5,
+            Role.VILLAGER: lambda num: num - 6,
             Role.WEREWOLF: 2,
             Role.WHITE_WOLF: 1,
             Role.HUNTER: 1,
@@ -159,7 +159,7 @@ class SuperHunterStrategy(Strategy):
     ROLE_CONFIG = {
         (3, 5): {
             Role.WEREWOLF: lambda num: num // 2,
-            Role.HUNTER: lambda num: num // 2 + 1
+            Role.HUNTER: lambda num: num - num // 2
         }
     }
 
@@ -188,7 +188,7 @@ class GuardStrategy(Strategy):
             Role.SEER: 1
         },
         (9, 9): {
-            Role.VILLAGER: lambda num: num - 5,
+            Role.VILLAGER: lambda num: num - 6,
             Role.WEREWOLF: 2,
             Role.WHITE_WOLF: 1,
             Role.GUARD: 1,
@@ -225,7 +225,7 @@ class RiderStrategy(Strategy):
             Role.SEER: 1
         },
         (9, 9): {
-            Role.VILLAGER: lambda num: num - 5,
+            Role.VILLAGER: lambda num: num - 6,
             Role.WEREWOLF: 2,
             Role.WHITE_WOLF: 1,
             Role.RIDER: 1,

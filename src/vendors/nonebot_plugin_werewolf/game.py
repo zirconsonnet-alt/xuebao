@@ -2,13 +2,15 @@ import asyncio
 import nonebot
 from typing import Optional
 from functools import partial
+from contextlib import suppress
 from arclet.alconna import Arparma, Alconna
 from nonebot.internal.matcher import Matcher
 from nonebot.internal.rule import Rule
 from nonebot import logger, on_message
 from nonebot_plugin_alconna import on_alconna
-from nonebot.adapters.onebot.v11 import MessageEvent, PrivateMessageEvent
+from nonebot.adapters.onebot.v11 import MessageEvent, PrivateMessageEvent, GroupMessageEvent
 from transitions.extensions.asyncio import AsyncMachine, AsyncState
+from .ai_players import AIPlayers
 from .game_mode import GameMode
 from .handler import FormalHandler
 from .player_manager import PlayerManager
@@ -61,6 +63,8 @@ class StateMachine:
         self.transmitter = transmitter
         self.winner = None
         self.special_state = False
+        self.active_matchers = set()
+        self.ai_task = None
         self.machine = AsyncMachine(
             model=self,
             states=StateMachine.states,
@@ -151,7 +155,7 @@ class StateMachine:
             phase=Phase.BEFORE_ELECTION
         )
         logger.info("等待玩家竞选")
-        act = on_message(rule=command_checker(self.player_manager), block=True)
+        act = self.action_matcher(block=True)
         act.append_handler(FormalHandler.handler(self.player_manager, Phase.BEFORE_ELECTION))
         await self.wait_and_notify(
             wait_time1=30,
@@ -159,7 +163,7 @@ class StateMachine:
             timeout_callback=partial(self.skip_rest_players, Phase.BEFORE_ELECTION),
             message_type=MessageType.GROUP_MESSAGE
         )
-        act.destroy()
+        self.release_matcher(act)
 
     async def begin_election(self):
         if not [player for player in self.player_manager.player_list if not player.can_act(Phase.ELECTION)]:
@@ -172,7 +176,7 @@ class StateMachine:
             phase=Phase.ELECTION
         )
         logger.info("等待玩家投票")
-        act = on_message(rule=command_checker(self.player_manager), block=True)
+        act = self.action_matcher(block=True)
         act.append_handler(FormalHandler.handler(self.player_manager, Phase.ELECTION))
         await self.wait_and_notify(
             wait_time1=25,
@@ -181,7 +185,7 @@ class StateMachine:
             timeout_callback=partial(self.skip_rest_players, Phase.ELECTION),
             message_type=MessageType.GROUP_MESSAGE
         )
-        act.destroy()
+        self.release_matcher(act)
         await self.player_manager.end_vote_at_election()
 
     async def begin_morning(self):
@@ -191,15 +195,13 @@ class StateMachine:
             f"{self.player_manager.alive_players()}\n"
             f"🎙️ 每位玩家有60秒时间进行发言。"
         )
-        music = await self.transmitter.get_file_by_name('morning.wav')
-        picture = await self.transmitter.get_file_by_name('background.webp')
-        await self.transmitter.send_card(f'第{self.day_account}天', music, picture)
+        await self.transmitter.play_music(f'第{self.day_account}天', 'morning.wav')
         for player in self.player_manager.player_list:
             await self.player_manager.set_players_able_to_act(
                 players=[player],
                 phase=Phase.MORNING
             )
-            act = on_message(rule=command_checker(self.player_manager), block=True)
+            act = self.action_matcher(block=True)
             act.append_handler(FormalHandler.handler(self.player_manager, Phase.MORNING))
             await self.wait_and_notify(
                 wait_time1=90,
@@ -208,7 +210,7 @@ class StateMachine:
                 timeout_callback=partial(self.skip_rest_players, Phase.MORNING),
                 message_type=MessageType.GROUP_MESSAGE
             )
-            act.destroy()
+            self.release_matcher(act)
             white_wolves = self.player_manager.player_dict.get(Role.WHITE_WOLF, [])
             if white_wolves:
                 white_wolf = white_wolves[0]
@@ -236,7 +238,7 @@ class StateMachine:
             phase=Phase.DAY
         )
         logger.info("等待玩家投票")
-        act = on_message(rule=command_checker(self.player_manager), block=True)
+        act = self.action_matcher(block=True)
         act.append_handler(FormalHandler.handler(self.player_manager, Phase.DAY))
         await self.wait_and_notify(
             wait_time1=50,
@@ -245,7 +247,7 @@ class StateMachine:
             timeout_callback=partial(self.skip_rest_players, Phase.DAY),
             message_type=MessageType.GROUP_MESSAGE
         )
-        act.destroy()
+        self.release_matcher(act)
         await self.player_manager.end_vote_at_day()
 
     async def begin_dusk(self):
@@ -265,7 +267,7 @@ class StateMachine:
             if not self.player_manager.players_able_to_act:
                 continue
             logger.info(f"等待{role.value}操作")
-            act = on_message(rule=command_checker(self.player_manager), block=True)
+            act = self.action_matcher(block=True)
             act.append_handler(FormalHandler.handler(self.player_manager, Phase.DUSK))
             await self.wait_and_notify(
                 wait_time1=50,
@@ -273,13 +275,11 @@ class StateMachine:
                 timeout_callback=partial(self.skip_rest_players, Phase.DUSK),
                 message_type=MessageType.GROUP_MESSAGE
             )
-            act.destroy()
+            self.release_matcher(act)
 
     async def begin_night(self):
         await self.transmitter.send("🌙 夜幕降临")
-        music = await self.transmitter.get_file_by_name('mellohi.wav')
-        picture = await self.transmitter.get_file_by_name('background.webp')
-        await self.transmitter.send_card('夜幕降临', music, picture)
+        await self.transmitter.play_music('夜幕降临', 'mellohi.wav')
         for p in self.player_manager.player_list:
             await self.transmitter.ban(p.id, 300)
         roles = []
@@ -290,7 +290,7 @@ class StateMachine:
                 else:
                     roles.append(role)
         for role in roles:
-            players = self.player_manager.player_dict[role]
+            players = self.player_manager.player_dict[role].copy()
             if role == Role.WEREWOLF:
                 players += self.player_manager.player_dict.get(Role.WHITE_WOLF, [])
             await self.player_manager.set_players_able_to_act(
@@ -300,7 +300,7 @@ class StateMachine:
             if not self.player_manager.players_able_to_act:
                 continue
             await self.transmitter.send(f"{role_emojis[role]} 请职业为{role.value}的玩家及时操作！")
-            act = on_message(rule=command_checker(self.player_manager), block=False)
+            act = self.action_matcher(block=False)
             act.append_handler(FormalHandler.handler(self.player_manager, Phase.NIGHT))
             await self.wait_and_notify(
                 wait_time1=100 if role == Role.WEREWOLF else 50,
@@ -308,7 +308,9 @@ class StateMachine:
                 message="❗ 时间仅剩10秒，请尽快完成操作！",
                 timeout_callback=partial(self.skip_rest_players, Phase.NIGHT)
             )
-            act.destroy()
+            self.release_matcher(act)
+        if self.player_manager.ai_players:
+            await self.player_manager.ai_players.report_failures(self.transmitter)
 
     async def begin_dawn(self):
         if victims := [p for p in self.player_manager.player_list if p.dead]:
@@ -321,7 +323,7 @@ class StateMachine:
                         players=[player],
                         phase=Phase.DAWN
                     )
-                    act = on_message(rule=command_checker(self.player_manager), block=True)
+                    act = self.action_matcher(block=True)
                     act.append_handler(FormalHandler.handler(self.player_manager, Phase.DAWN))
                     await self.wait_and_notify(
                         wait_time1=25,
@@ -330,6 +332,7 @@ class StateMachine:
                         timeout_callback=partial(self.skip_rest_players, Phase.DAWN),
                         message_type=MessageType.GROUP_MESSAGE
                     )
+                    self.release_matcher(act)
         else:
             await self.transmitter.send(f"🙏🏻 昨晚是一个平安夜！")
 
@@ -343,15 +346,11 @@ class StateMachine:
         if self.winner == Kind.WEREWOLF:
             await self.transmitter.send(f'🥷 {self.winner.value}取得了胜利😈')
             await self.game_result(werewolves, villagers + cupids)
-            music = await self.transmitter.get_file_by_name('mw3.wav')
-            picture = await self.transmitter.get_file_by_name('background.webp')
-            await self.transmitter.send_card(f'{Role.WEREWOLF.value}胜利', music, picture)
+            await self.transmitter.play_music(f'{Role.WEREWOLF.value}胜利', 'mw3.wav')
         elif self.winner == Kind.VILLAGER:
             await self.transmitter.send(f'🐆 {self.winner.value}取得了胜利😸')
             await self.game_result(villagers, werewolves + cupids)
-            music = await self.transmitter.get_file_by_name('promise.wav')
-            picture = await self.transmitter.get_file_by_name('background.webp')
-            await self.transmitter.send_card(f'{Role.VILLAGER.value}胜利', music, picture)
+            await self.transmitter.play_music(f'{Role.VILLAGER.value}胜利', 'promise.wav')
         elif self.winner == Kind.CUPID:
             await self.transmitter.send(f'{'，'.join(player.name for player in villagers)}取得了胜利😸')
             await self.game_result(cupids, werewolves + villagers)
@@ -370,8 +369,12 @@ class StateMachine:
         loser_message += '\n'.join(f"{player.name}（{player.role.value}）" for player in losers)
         await self.transmitter.send(winner_message + loser_message)
         for player in winners:
+            if player.is_ai:
+                continue
             player_db.update_player_stats(player.id, wins=1, losses=0)
         for player in losers:
+            if player.is_ai:
+                continue
             player_db.update_player_stats(player.id, wins=0, losses=1)
         player_db.finalize_game()
 
@@ -404,19 +407,49 @@ class StateMachine:
             timeout_callback=None,
             message_type=MessageType.PRIVATE_MESSAGE
     ):
-        print('开始等待')
-        is_timeout = await self.wait_for_player_action(wait_time1)
-        if is_timeout:
-            print('第一次等待超时')
-            if message_type == MessageType.PRIVATE_MESSAGE:
-                for player in self.player_manager.players_able_to_act:
-                    await player.send(message)
-            elif message_type == MessageType.GROUP_MESSAGE:
-                await self.transmitter.send(message)
-            is_timeout = await self.wait_for_player_action(wait_time2)
-            if is_timeout and timeout_callback:
-                print('第二次等待超时')
-                await timeout_callback()
+        ai_players = self.player_manager.ai_players
+        phase = self.player_manager.phase
+        if ai_players:
+            self.ai_task = asyncio.create_task(ai_players.act_pending(self.player_manager, phase))
+        try:
+            is_timeout = await self.wait_for_player_action(wait_time1)
+            if is_timeout:
+                if message:
+                    if message_type == MessageType.PRIVATE_MESSAGE:
+                        for player in self.player_manager.players_able_to_act:
+                            await player.send(message)
+                    elif message_type == MessageType.GROUP_MESSAGE:
+                        await self.transmitter.send(message)
+                is_timeout = await self.wait_for_player_action(wait_time2)
+                if is_timeout and timeout_callback:
+                    await self.stop_ai_turn()
+                    await timeout_callback()
+        finally:
+            await self.stop_ai_turn()
+        if ai_players and phase != Phase.NIGHT:
+            await ai_players.report_failures(self.transmitter)
+
+    async def stop_ai_turn(self):
+        if self.ai_task:
+            self.ai_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.ai_task
+            self.ai_task = None
+
+    def action_matcher(self, *, block):
+        matcher = on_message(rule=command_checker(self.player_manager), block=block)
+        self.active_matchers.add(matcher)
+        return matcher
+
+    def release_matcher(self, matcher):
+        self.active_matchers.discard(matcher)
+        matcher.destroy()
+
+    def clean_up(self):
+        if self.ai_task:
+            self.ai_task.cancel()
+        for matcher in list(self.active_matchers):
+            self.release_matcher(matcher)
 
     async def skip_rest_players(self, phase):
         for player in list(self.player_manager.players_able_to_act):
@@ -431,7 +464,7 @@ class StateMachine:
 # 游戏整体类
 class Game:
     """游戏主体"""
-    def __init__(self, transmitter: Transmitter):
+    def __init__(self, transmitter: Transmitter, ai_complete=None):
         self.game_mode: Optional[GameMode] = None
         self.state_machine: Optional[StateMachine] = None
         self.game_interrupt_matcher = None
@@ -439,6 +472,8 @@ class Game:
         self.player_manager: Optional[PlayerManager] = None
         self.player_registry: Optional[PlayerRegistry] = PlayerRegistry()
         self.player_help_matcher: Optional[Matcher] = None
+        self.matchers = set()
+        self.ai_players = AIPlayers(ai_complete) if ai_complete is not None else None
 
     # 玩家开始参与游戏
     async def join_game(self, game_mode, group_id):
@@ -447,12 +482,14 @@ class Game:
         player_info_list = {}
         is_joining = {'is_joining': True}
         join, join_close = await self.setup_join_handlers(group_id, player_info_list, is_joining, game_mode)
-        game_help_matcher = on_alconna('help')
+        game_help_matcher = self.track_matcher(on_alconna('help', rule=group_checker(group_id)))
         game_help_matcher.append_handler(self.game_help_handler())
-        await self.wait_and_notify(player_info_list, is_joining)
-        join.destroy()
-        join_close.destroy()
-        game_help_matcher.destroy()
+        try:
+            await self.wait_and_notify(player_info_list, is_joining)
+        finally:
+            self.release_matcher(join)
+            self.release_matcher(join_close)
+            self.release_matcher(game_help_matcher)
         await self.initialize_game(game_mode, group_id, player_info_list)
         await self.broadcast_player_roles()
         await self.transmitter.set_name(nonebot.get_bot().self_id, '🙀雪豹杀🙀')
@@ -460,9 +497,9 @@ class Game:
         await self.transmitter.send(self.player_manager.alive_players())
 
     async def setup_join_handlers(self, group_id, player_info_list, is_joining, game_mode):
-        join = on_alconna(Alconna(r're:我要参加\s*(?:[\u3001、，;:]*\s*我是\s*(?P<name>[^\s]+))?'))
+        join = self.track_matcher(on_alconna(Alconna(r're:我要参加\s*(?:[\u3001、，;:]*\s*我是\s*(?P<name>[^\s]+))?'), rule=group_checker(group_id)))
         join.append_handler(self.join_handler(player_info_list, group_id, is_joining, game_mode))
-        join_close = on_alconna(Alconna(r're:参与结束'))
+        join_close = self.track_matcher(on_alconna(Alconna(r're:参与结束'), rule=group_checker(group_id)))
         join_close.append_handler(lambda: is_joining.update({'is_joining': False}))
         return join, join_close
 
@@ -473,26 +510,45 @@ class Game:
             await Game.wait_for_player_action(player_info_list, is_joining, 10)
 
     async def initialize_game(self, game_mode, group_id, player_info_list):
-        await PlayerDatabase(data_dir).update_db(player_info_list, group_id)
-        self.game_mode = GameMode(
-            game_mode=game_mode,
-            num_players=len(player_info_list)
-        )
+        player_info_list = player_info_list.copy()
+        strategy = GameMode.STRATEGIES[game_mode]
+        minimum = min(low for low, high in strategy.ROLE_CONFIG)
+        if self.ai_players:
+            index = 1
+            while len(player_info_list) < minimum:
+                name = f'AI候补{index}'
+                if name not in player_info_list:
+                    player_info_list[name] = -index
+                index += 1
+        self.game_mode = GameMode(game_mode=game_mode, num_players=len(player_info_list))
+        roles = self.game_mode.generate_role_list()
+        humans = {name: pid for name, pid in player_info_list.items() if pid > 0}
+        if any(self.player_registry.is_player_in_game(pid) for pid in humans.values()):
+            raise ValueError('有玩家已在其他群的游戏中，请结束该局后再参加。')
+        await PlayerDatabase(data_dir).update_db(humans, group_id)
+        # 更新昵称会等待平台接口，期间另一群可能已经完成了同一玩家的开局。
+        if any(self.player_registry.is_player_in_game(pid) for pid in humans.values()):
+            raise ValueError('有玩家已在其他群的游戏中，请结束该局后再参加。')
         self.player_manager = PlayerManager(
             group_id=group_id,
             player_registry=self.player_registry,
-            transmitter=self.transmitter
+            transmitter=self.transmitter,
+            ai_players=self.ai_players,
         )
         self.state_machine = StateMachine(
             self.game_mode,
             self.transmitter,
             self.player_manager
         )
-        self.player_manager.set_player_list(player_info_list, self.game_mode.generate_role_list().copy())
+        self.player_manager.set_player_list(player_info_list, roles.copy())
+        if self.ai_players:
+            self.transmitter.public_observer = self.ai_players.observe_public
+            observer = self.track_matcher(on_message(rule=group_checker(group_id), priority=0, block=False))
+            observer.append_handler(self.public_message_handler())
         logger.info(f"玩家信息如下：{self.player_manager.alive_players()}")
-        self.game_interrupt_matcher = on_alconna('游戏结束', priority=0)
+        self.game_interrupt_matcher = self.track_matcher(on_alconna('游戏结束', rule=group_checker(group_id), priority=0))
         self.game_interrupt_matcher.append_handler(self.game_interrupt_handler())
-        self.player_help_matcher = on_alconna('help', aliases={'帮助'}, priority=0, block=True)
+        self.player_help_matcher = self.track_matcher(on_alconna('help', aliases={'帮助'}, rule=private_player_checker(self.player_manager), priority=0, block=True))
         self.player_help_matcher.append_handler(self.player_help_handler())
 
     async def broadcast_player_roles(self):
@@ -531,6 +587,11 @@ class Game:
 
     def join_handler(self, player_info_list, group_id, is_joining, game_mode):
         async def _(event: MessageEvent, result: Arparma):
+            if getattr(event, 'group_id', None) != group_id or not is_joining['is_joining']:
+                return
+            if self.player_registry.is_player_in_game(event.user_id):
+                await self.transmitter.send('❌ 您已在其他游戏中，请结束后再参加。')
+                return
             if event.user_id in [2017823739]:
                 await self.transmitter.send(f"❌ 您已被永久禁赛！")
                 return
@@ -581,9 +642,9 @@ class Game:
         return _
 
     def game_interrupt_handler(self):
-        async def _():
+        async def _(event: GroupMessageEvent):
             await self.transmitter.send('您确定要终止游戏的运行吗？回复1确定，回复其他内容取消。')
-            resp = await wait_for(10)
+            resp = await wait_for(10, group_id=self.transmitter.group_id, user_id=event.user_id)
             if resp == '1':
                 self.state_machine.is_running = False
         return _
@@ -606,13 +667,30 @@ class Game:
             await self.transmitter.send_forward_msg(werewolf_guide)
         return _
 
+    def public_message_handler(self):
+        async def _(event: GroupMessageEvent):
+            if event.group_id != self.transmitter.group_id:
+                return
+            name = next((p.name for p in self.player_manager.all_players if p.id == event.user_id), str(event.user_id))
+            self.ai_players.observe_public(f'{name}：{event.get_message().extract_plain_text()}')
+        return _
+
+    def track_matcher(self, matcher):
+        self.matchers.add(matcher)
+        return matcher
+
+    def release_matcher(self, matcher):
+        self.matchers.discard(matcher)
+        matcher.destroy()
+
     def clean_up(self):
-        if self.game_interrupt_matcher:
-            self.game_interrupt_matcher.destroy()
-            self.game_interrupt_matcher = None
-        if self.player_help_matcher:
-            self.player_help_matcher.destroy()
-            self.player_help_matcher = None
+        if self.state_machine:
+            self.state_machine.clean_up()
+        for matcher in list(self.matchers):
+            self.release_matcher(matcher)
+        self.game_interrupt_matcher = None
+        self.player_help_matcher = None
+        self.transmitter.public_observer = None
 
 
 class GameInterrupted(Exception):
@@ -622,6 +700,11 @@ class GameInterrupted(Exception):
 
 def command_checker(player_manager: PlayerManager):
     async def _checker(event: MessageEvent) -> bool:
+        group_id = getattr(event, 'group_id', None)
+        if group_id is not None and group_id != player_manager.group_id:
+            return False
+        if group_id is None and not isinstance(event, PrivateMessageEvent):
+            return False
         player_id = event.user_id
         if player_id in [player.id for player in player_manager.players_able_to_act]:
             return True
@@ -636,4 +719,16 @@ def to_player(pid: int):
         print(f'正在判断是否是{pid}发送')
         print(pid == event.user_id)
         return pid == event.user_id
+    return Rule(_checker)
+
+
+def group_checker(group_id):
+    async def _checker(event: MessageEvent) -> bool:
+        return getattr(event, 'group_id', None) == group_id
+    return Rule(_checker)
+
+
+def private_player_checker(player_manager):
+    async def _checker(event: MessageEvent) -> bool:
+        return isinstance(event, PrivateMessageEvent) and any(p.id == event.user_id for p in player_manager.player_list)
     return Rule(_checker)

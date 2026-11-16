@@ -91,6 +91,7 @@ class EmojimixService(BaseService):
         code1: str,
         code2: str,
         silent: bool,
+        notify_errors: bool = True,
     ) -> None:
         require("nonebot_plugin_alconna")
         from nonebot_plugin_alconna import UniMessage
@@ -98,19 +99,27 @@ class EmojimixService(BaseService):
         try:
             result = await emoji_mix_service.mix_emoji(code1, code2)
         except UnsupportedEmojiError as exc:
-            if not silent:
+            if not silent and notify_errors:
                 await UniMessage.text(f"不支持的emoji：{exc.emoji}").send(reply=True)
-            return
+            return False
         except ComboNotFoundError:
-            if not silent:
+            if not silent and notify_errors:
                 await UniMessage.text("不支持该emoji组合").send(reply=True)
-            return
+            return False
         except DownloadError:
-            if not silent:
+            if not silent and notify_errors:
                 await UniMessage.text("下载表情出错").send(reply=True)
-            return
+            return False
 
-        await UniMessage.image(raw=result).send(reply=not silent)
+        from src.support.tool_delivery import quote_unimessage, record_delivery
+        from src.services._ai.model_requests import current_model_run
+        message = UniMessage.image(raw=result)
+        if getattr(current_model_run(), 'quote_message_id', None):
+            receipt = await quote_unimessage(message).send()
+        else:
+            receipt = await message.send(reply=not silent)
+        record_delivery(receipt, kind='image')
+        return True
 
     @ai_tool(
         name="emojimix",
@@ -140,8 +149,10 @@ class EmojimixService(BaseService):
             return {"success": False, "message": "Emoji合成服务未开启"}
 
         try:
-            await self._send_mix_result(code1=emoji1, code2=emoji2, silent=silent)
-            return {"success": True, "message": "已发送合成结果"}
+            sent = await self._send_mix_result(code1=emoji1, code2=emoji2, silent=silent, notify_errors=False)
+            if not sent:
+                return {'success': False, 'message': '不支持这个表情组合，或者表情图片下载失败。'}
+            return {"success": True, "message": "已发送合成结果", "delivered": True}
         except Exception as exc:
             return {"success": False, "message": f"合成失败: {exc}"}
 

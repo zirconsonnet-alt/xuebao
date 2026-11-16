@@ -1,0 +1,16 @@
+{
+  "hashes": {
+    "src/services/_ai/message_references.py": "441e39c7de645877eb7cf37fdd5f8611b942b0daae9a898942264c5ff10df86d",
+    "src/services/_ai/group_reply.py": "45642dcc5b5af82288a6e840f7cc434c3394f786cffb379b7d9be1801efc6507",
+    "src/services/_ai/conversation_runtime.py": "0545be07fbb11390e33275cde0e405948d75ccd90319aa932e0afea7808d1422",
+    "src/services/_ai/conversation_state.py": "d7485c04e0f8a45bec53f343e3700d73a1d81da49718539b6700b1f1ffd3dbd2",
+    "src/services/_ai/dialog_runtime.py": "d44744b4a8ab3e930246346f0188c6bd304b910794f9b044abc246842fb30cd0"
+  },
+  "originals": {
+    "src/services/_ai/message_references.py": null,
+    "src/services/_ai/group_reply.py": "bb3302171fb5738597987d26c18e39fd7c138b78cf95fc99ab6224009406b33f",
+    "src/services/_ai/conversation_runtime.py": "5a484136c4f2669a0d5674d9bb2998fd01152734f2d87a8ef241d6ac174f00f4",
+    "src/services/_ai/conversation_state.py": "33a34c211b26d296d8a1cc560b26a23b5be3d4f032162c9a0e92b3f34900abb0",
+    "src/services/_ai/dialog_runtime.py": "a9a31533370e2ad307da728262f0600c752e9c9c0db1c56c438742b749f41a76"
+  }
+}

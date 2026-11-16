@@ -5,11 +5,12 @@ from cookit.loguru import warning_suppress
 from cookit.nonebot.alconna import RecallContext
 from nonebot import logger, on_command
 from nonebot.adapters import Message as BaseMessage
-from nonebot.matcher import Matcher, current_matcher
+from nonebot.matcher import Matcher, current_matcher, current_bot, current_event
 from nonebot.params import ArgPlainText, CommandArg, EventMessage
 from nonebot.typing import T_State
 from nonebot_plugin_alconna.uniseg import OriginalUniMsg, Reply, UniMessage
 from nonebot_plugin_waiter import prompt
+from src.support.interaction_cleanup import InteractionCleanup
 
 from ...config import config
 from ...data_source import (
@@ -47,6 +48,15 @@ async def handle_song_or_list(
         matcher = current_matcher.get()
 
     recall = RecallContext(delay=config.delete_msg_delay)
+    origin = current_event.get()
+    cleanup = InteractionCleanup(None, origin, bot=current_bot.get()) if getattr(origin, "group_id", None) else None
+
+    async def send_step(message):
+        if cleanup is None:
+            return await recall.send(message)
+        receipt = await UniMessage(message).send()
+        cleanup.track(receipt)
+        return receipt
 
     async def handle(result: GeneralSongOrList) -> GeneralSongList:
         if isinstance(result, BaseSong):
@@ -59,7 +69,7 @@ async def handle_song_or_list(
         result: GeneralSongListPage,
     ) -> GeneralSongList:
         try:
-            await recall.send(UniMessage.image(raw=await render_list_resp(result)))
+            await send_step(UniMessage.image(raw=await render_list_resp(result)))
         except Exception:
             logger.exception(f"Failed to render page image for {result}")
             await matcher.finish("图片渲染失败，请检查后台输出")
@@ -73,10 +83,14 @@ async def handle_song_or_list(
                 illegal_counter >= config.illegal_cmd_limit
             ):
                 await matcher.finish("非法指令次数过多，已自动退出选择")
-            await recall.send(message)
+            await send_step(message)
 
         while True:
-            msg = await prompt("")
+            if cleanup is not None:
+                selected_event = await cleanup.wait_event()
+                msg = selected_event.get_message() if selected_event is not None else None
+            else:
+                msg = await prompt("")
             if msg is None:
                 await matcher.finish("等待超时，已退出选择")
             msg = msg.extract_plain_text().strip().lower()
@@ -144,7 +158,7 @@ async def handle_song_or_list(
         with warning_suppress(f"Failed to construct info for {song_list}"):
             msg = await construct_info_msg(song_list, tip_command=False)
             with warning_suppress(f"Failed to send info for {song_list}"):
-                await recall.send(msg)
+                await send_step(msg)
 
     async def main():
         song_list = await handle_page(None, result)
@@ -164,9 +178,13 @@ async def handle_song_or_list(
                 await send_info(song_list)
 
     try:
+        if cleanup is not None:
+            await cleanup.consume(origin)
         await main()
     finally:
-        if config.delete_msg:
+        if cleanup is not None:
+            await cleanup.clear()
+        elif config.delete_msg:
             asyncio.create_task(recall.recall())
 
 
@@ -187,7 +205,24 @@ async def search_handler_0(
     if arg_ok:
         matcher.set_arg(KEY_KEYWORD, arg)
     else:
-        await matcher.pause("请发送你要搜索的内容，或发送 0 退出搜索")
+        origin = current_event.get()
+        if not getattr(origin, "group_id", None):
+            await matcher.pause("请发送你要搜索的内容，或发送 0 退出搜索")
+        cleanup = InteractionCleanup(None, origin, bot=current_bot.get())
+        try:
+            await cleanup.consume(origin)
+            cleanup.track(await matcher.send("请发送你要搜索的内容，或发送 0 退出搜索"))
+            selected = await cleanup.wait_event()
+            if selected is None:
+                await matcher.finish("等待超时，已退出搜索")
+            text = selected.get_message().extract_plain_text().strip()
+            if text.lower() in EXIT_COMMAND:
+                await matcher.finish("已退出搜索")
+            if not text:
+                await matcher.finish("输入无效，退出搜索")
+            matcher.set_arg(KEY_KEYWORD, selected.get_message())
+        finally:
+            await cleanup.clear()
 
 
 async def search_handler_1(matcher: Matcher, message: BaseMessage = EventMessage()):

@@ -22,7 +22,8 @@ class HtmlCardMaker:
         self.data_dir = "data/nonebot_plugin_cardmaker"
         self.legacy_data_dir = "data/nonebot_plugin_html_card"
         self.font_path = self._resolve_data_path("CFDS.ttf")
-        self.background = self._resolve_data_path(self.image_path) if self.image_path else ""
+        from .resources import resolve_card_resource
+        self.background = resolve_card_resource(self.image_path) if self.image_path else ""
         self.badges = self._coerce_list(self._pick("badges", "标签", default=[]))
         self.stats = self._coerce_list(self._pick("stats", "统计", default=[]))
         self.sections = self._coerce_list(self._pick("sections", "分组", default=[]))
