@@ -14,7 +14,6 @@ try:
         load_fortune_descriptions,
         load_spread_data,
         load_tarot_data,
-        random_tarot_card,
         send_image_as_base64,
         send_image_as_bytes,
     )
@@ -78,11 +77,26 @@ class TarotService(BaseService):
             return message_result
         return await bot.send_private_msg(user_id=user_id, message=message)
 
-    @ai_tool(name="draw_tarot_card", desc="抽一张塔罗牌，显示牌面名称、正位含义、逆位含义和图片。当用户想抽塔罗牌、看塔罗牌、算命、占卜运势时使用。", category="tarot", triggers=["抽塔罗牌", "塔罗牌", "算命", "占卜"], input_model=EmptyInput)
-    async def draw_tarot_core(self, user_id: int, group_id: int, **kwargs) -> Dict[str, Any]:
+    @ai_tool(
+        name="draw_tarot_card",
+        desc="抽一张塔罗牌，显示牌面名称、正位含义、逆位含义和图片。用户指定牌名时必须传入 card_name，未指定时随机抽取。",
+        parameters={"type": "object", "properties": {"card_name": {"type": "string", "description": "用户指定的牌名，如「正义」「女祭司」；未指定则留空随机抽取"}}, "required": []},
+        category="tarot", triggers=["抽塔罗牌", "塔罗牌", "算命", "占卜"], input_model=TarotReadingInput,
+    )
+    async def draw_tarot_core(self, user_id: int, group_id: int, card_name: str = "", **kwargs) -> Dict[str, Any]:
         try:
             cards_dict, tarot_urls = load_tarot_data()
-            card_name, card_meaning_up, card_meaning_down, card_url = random_tarot_card(cards_dict, tarot_urls)
+            requested_name = (card_name or "").strip()
+            if requested_name:
+                card_key = next((key for key, card in cards_dict.items() if card["name_cn"] == requested_name), None)
+                if card_key is None:
+                    return {"success": False, "message": f"未找到名为「{requested_name}」的塔罗牌"}
+            else:
+                card_key = random.choice(list(cards_dict.keys()))
+            card = cards_dict[card_key]
+            card_name = card["name_cn"]
+            card_meaning_up, card_meaning_down = card["meaning"]["up"], card["meaning"]["down"]
+            card_url = tarot_urls.get(f"tarot_{card_key}")
             reply_text = f"🔮 塔罗牌: {card_name}\n✨ 正位含义: {card_meaning_up}\n🌙 逆位含义: {card_meaning_down}"
             image_bytes = None
             image_base64 = None
@@ -170,13 +184,17 @@ class TarotService(BaseService):
 
     @service_action(
         cmd="塔罗牌",
+        need_arg=True,
         desc="抽一张塔罗牌",
         record_ai_context=True,
         ai_context_label="抽一张塔罗牌",
     )
     @check_enabled
-    async def draw_tarot(self, event: GroupMessageEvent):
-        await self.draw_tarot_core(user_id=event.user_id, group_id=event.group_id)
+    async def draw_tarot(self, event: GroupMessageEvent, arg: Message = None):
+        result = await self.draw_tarot_core(user_id=event.user_id, group_id=event.group_id,
+                                           card_name=arg.extract_plain_text().strip() if arg else "")
+        if not result.get('success'):
+            await self.group.send_msg(result['message'])
 
     @service_action(
         cmd="今日运势",

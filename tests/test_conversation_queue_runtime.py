@@ -227,6 +227,8 @@ def test_game_chat_drawing_and_natural_reveal_share_authoritative_state(system, 
     manager = solo.TurtleSoupGameManager()
     monkeypatch.setattr(manager, 'active_games', {})
     game = solo.SoloTurtleSoupGame(123, 7, '99')
+    game._started = True
+    game.max_questions = game.remaining_questions = 20
     game.puzzle = Puzzle(id='cup', title='多出来的杯子', surface='两个人住，却多了一个用过的杯子。',
                          bottom='朋友有钥匙，半夜进来倒水喝。', hints=('想想谁有钥匙。',), sources=('测试题库',))
     manager.active_games[123] = game
@@ -255,7 +257,7 @@ def test_game_chat_drawing_and_natural_reveal_share_authoritative_state(system, 
             await runtime.handle_group_message(system.service, incoming)
     async def run():
         await dispatch(1, '雪豹你好')
-        await dispatch(2, '多出来的杯子是朋友用的', user=8)  # 无问号，所有群友可提问
+        await dispatch(2, '多出来的杯子是朋友用的？', user=8)
         assert game.records[-1]['answer'] == '是'
         await dispatch(3, '？')
         assert len(game.records) == 1  # 单独问号不能生成“不重要”
@@ -287,6 +289,25 @@ def test_window_decision_can_stay_silent_without_executing_tools(system, monkeyp
         await runtime.handle_group_message(system.service, event(2, '你们先聊'))
     asyncio.run(run())
     assert len(system.configs) == 1 and not system.quotes
+
+
+def test_free_interjection_knows_chat_is_not_the_turtle_soup_host(system, monkeypatch):
+    captured = []
+    system.state.turtle_soup = {'status': 'running', 'mode': 'companion', 'source': 'turtle_soup_host',
+                               'records': [{'source': 'turtle_soup_host', 'question': '门铃故障了？', 'answer': '是'}]}
+    system.state.tasks.append({'message_id': 1, 'reply': '不是故障，是有人按门铃。'})
+    record = system.state.observe(event(2, '那还猜个啥'))
+    async def model(*args, **kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"target_id":2,"reply":""}'))])
+    monkeypatch.setattr(runtime, 'create_completion', model)
+    asyncio.run(runtime._judge_and_reply(system.assistant, system.state, record, 'interject'))
+    instruction = captured[0]['messages'][0]['content']
+    payload = json.loads(captured[0]['messages'][1]['content'])
+    assert '本局你是陪玩玩家雪豹' in instruction
+    assert '推翻' in instruction
+    assert payload['recent_answers'][0]['reply_source'] == 'assistant_chat'
+    assert payload['game']['records'][0]['source'] == 'turtle_soup_host'
 
 
 @pytest.mark.parametrize('change', ['expired', 'new_summon', 'free_interrupted'])

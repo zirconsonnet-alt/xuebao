@@ -9,6 +9,8 @@ from src.support.core import Services
 from src.vendorlibs.command_handler import CommandHandler
 from src.vendors.nonebot_plugin_werewolf.enum import Mode, data_dir
 from src.vendors.nonebot_plugin_werewolf.game import Game
+from src.vendors.nonebot_plugin_werewolf.game_mode import GameMode
+from src.vendors.nonebot_plugin_werewolf.strategy import MEDIUM_ROLES, WEAK_ROLES
 from src.vendors.nonebot_plugin_werewolf.menu_creator import WerewolfMenuCreator
 from src.vendors.nonebot_plugin_werewolf.player import PlayerDatabase
 from src.vendors.nonebot_plugin_werewolf.player_registry import PlayerRegistry
@@ -29,7 +31,8 @@ def _ai_completion(group_id):
         with detached_model_run():
             response = await create_completion(
                 client, model=assistant.model, temperature=assistant.temperature,
-                messages=messages, response_format={'type': 'json_object'}, max_tokens=600,
+                messages=messages, response_format={'type': 'json_object'},
+                max_tokens=250 if '"wolf_turn":' in messages[-1]['content'] else 600,
                 extra_body={'thinking': {'type': 'disabled'}},
             )
         return response.choices[0].message.content
@@ -67,34 +70,55 @@ class _WerewolfCommandHandler(CommandHandler):
         self.player_registry.add_group(self.event.group_id)
         transmitter = Transmitter(self.event.group_id)
         game = None
+        transformed = False
         try:
             await transmitter.send(
                 "请选择游戏模式：\n"
-                f"1.{Mode.CLASSIC.value}（3-9人）\n"
-                f"2.{Mode.HUNTER.value}（3-9人）\n"
-                f"3.{Mode.RIDER.value}（3-9人）\n"
-                f"4.{Mode.GUARD.value}（3-9人）\n"
-                f"5.{Mode.SUPER_HUNTER.value}（3-5人）\n"
-                "如10秒内未选择，将自动使用经典模式"
+                f"1.{Mode.STANDARD.value}（5-9人）\n"
+                f"2.{Mode.SUPER_RIDER.value}（6-9人）\n"
+                f"3.{Mode.SUPER_HUNTER.value}（5-9人）\n"
+                "10秒未选择则使用标准模式。"
             )
             scope = {'group_id': self.event.group_id, 'user_id': self.event.user_id}
-            choice = await wait_for(10, choices={'1', '2', '3', '4', '5'}, **scope)
-            mode_mapping = {
-                "1": Mode.CLASSIC, "2": Mode.HUNTER, "3": Mode.RIDER,
-                "4": Mode.GUARD, "5": Mode.SUPER_HUNTER,
-            }
-            game_mode = mode_mapping.get(choice, Mode.CLASSIC)
-            await transmitter.send('是否启用 AI 候补？\n1.启用（报名结束后补至最低开局人数）\n2.关闭\n10秒未选择则关闭。')
+            choice = await wait_for(10, choices={'1', '2', '3'}, **scope)
+            game_mode = {'1': Mode.STANDARD, '2': Mode.SUPER_RIDER, '3': Mode.SUPER_HUNTER}.get(choice, Mode.STANDARD)
+            counts = GameMode.supported_counts(game_mode)
+            await transmitter.send(f"请选择本局人数：{'、'.join(map(str, counts))}。\n30秒未选择则取消开局。")
+            count = await wait_for(30, choices={str(n) for n in counts}, **scope)
+            if not count:
+                await transmitter.send('未选择人数，本次开局已取消。')
+                return
+            configuration = GameMode(game_mode, int(count))
+            for quantity, pool, attr, label in (
+                (configuration.template.medium_count, MEDIUM_ROLES, 'medium_role', '中神'),
+                (configuration.template.weak_count, WEAK_ROLES, 'weak_role', '弱神'),
+            ):
+                if not quantity:
+                    continue
+                options = {str(i): role for i, role in enumerate(pool, 1)}
+                await transmitter.send(f"请选择本局{label}：\n" + '\n'.join(f'{key}.{role.value}' for key, role in options.items()))
+                selected = await wait_for(30, choices=set(options), **scope)
+                if not selected:
+                    await transmitter.send(f'未选择{label}，本次开局已取消。')
+                    return
+                setattr(configuration, attr, options[selected])
+            configuration.generate_role_list()
+            await transmitter.send(f'本局配置（{configuration.num_players}人）：\n{configuration.display_role_list()}\n胜负规则：屠城；双方全部出局为平局。')
+            await transmitter.send(f'是否启用 AI 候补？\n1.启用（报名结束后补至{configuration.num_players}人）\n2.关闭\n10秒未选择则关闭。')
             ai_enabled = await wait_for(10, choices={'1', '2'}, **scope) == '1'
             await transmitter.send(
                 f"{game_mode.value}已准备就绪！AI候补：{'开启' if ai_enabled else '关闭'}\n"
                 "✅发送【我要参加】可加入游戏，等待时间为120秒，发送【参与结束】可提前开始，"
                 "如果您不清楚游戏规则，请发送“help”进行查看！"
             )
-            game = Game(transmitter, ai_complete=_ai_completion(self.event.group_id) if ai_enabled else None)
+            game = Game(transmitter, ai_complete=_ai_completion(self.event.group_id) if ai_enabled else None,
+                        configuration=configuration)
             await transmitter.transform_in()
+            transformed = True
             await game.join_game(game_mode, self.event.group_id)
             await game.state_machine.start_game()
+        except ValueError as exc:
+            await transmitter.send(f'无法开局：{exc}')
         except Exception as exc:
             logger.error(f"游戏运行出错: {str(exc)}")
             traceback.print_exc()
@@ -105,7 +129,8 @@ class _WerewolfCommandHandler(CommandHandler):
                     game.clean_up()
             finally:
                 self.player_registry.clear_game(self.event.group_id)
-                await transmitter.transform_out()
+                if transformed:
+                    await transmitter.transform_out()
 
     async def _show_leaderboard(self) -> None:
         player_db = PlayerDatabase(data_dir)

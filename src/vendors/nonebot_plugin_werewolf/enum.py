@@ -38,10 +38,8 @@ class Phase(Enum):
 
 
 class Mode(Enum):
-    CLASSIC = "经典（女巫）模式"
-    HUNTER = "牢大（猎人）模式"
-    GUARD = "丁真（守卫）模式"
-    RIDER = "黑豹（骑士）模式"
+    STANDARD = "标准模式"
+    SUPER_RIDER = '超级骑士模式'
     SUPER_HUNTER = '超级牢大模式'
 
 

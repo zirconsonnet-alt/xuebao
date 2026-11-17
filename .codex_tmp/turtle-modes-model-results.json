@@ -1,0 +1,48 @@
+[
+  {
+    "label": "companion_question",
+    "model": "deepseek-flash",
+    "text": "",
+    "tools": [
+      {
+        "name": "ask_turtle_soup_host",
+        "arguments": {
+          "question": "门铃是被人按响的吗？"
+        }
+      }
+    ]
+  },
+  {
+    "label": "choose_host",
+    "model": "deepseek-flash",
+    "text": "",
+    "tools": [
+      {
+        "name": "start_turtle_soup",
+        "arguments": {}
+      }
+    ]
+  },
+  {
+    "label": "choose_companion",
+    "model": "deepseek-flash",
+    "text": "",
+    "tools": [
+      {
+        "name": "start_turtle_soup",
+        "arguments": {}
+      }
+    ]
+  },
+  {
+    "label": "choose_unspecified",
+    "model": "deepseek-flash",
+    "text": "",
+    "tools": [
+      {
+        "name": "start_turtle_soup",
+        "arguments": {}
+      }
+    ]
+  }
+]

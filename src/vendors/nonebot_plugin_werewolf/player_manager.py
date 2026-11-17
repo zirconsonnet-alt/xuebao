@@ -28,6 +28,8 @@ class PlayerManager:
         self.last_words = {}
         self.ai_players = ai_players
         self.phase = None
+        self.active_players = []
+        self.night_number = 0
 
     @property
     def players_able_to_act(self):
@@ -35,7 +37,10 @@ class PlayerManager:
 
     @property
     def chat_room(self):
-        return [player for player in self.player_list if not player.handled]
+        if self.phase != Phase.NIGHT:
+            return []
+        return [player for player in self.active_players
+                if player.role in (Role.WEREWOLF, Role.WHITE_WOLF) and not player.dead and not player.handled]
 
     def set_player_list(self, player_info_list: Dict[str, int], role_list: List[Role]):
         """
@@ -75,6 +80,8 @@ class PlayerManager:
         )
         if player_id < 0:
             self.ai_players.register(player)
+        if self.ai_players:
+            player.wolf_chat_observer = self.ai_players.observe_wolf_chat
         self.player_list.append(player)
 
     def _get_player_by_name(self, name: str) -> Optional[Player]:
@@ -204,9 +211,15 @@ class PlayerManager:
         print(f'{','.join([p.name for p in players])}')
         print(f'{','.join([str(p.handled) for p in players])}')
         players_able_to_act = [player for player in players if player.can_act(phase)]
-        for player in set(players_able_to_act):
+        self.active_players = players_able_to_act
+        for player in self.player_list:
+            player.set_in_room(False)
+        # 先激活整个行动组，再发送通知，避免首位玩家操作时其他队友尚未进入房间。
+        for player in players_able_to_act:
             player.set_in_room(True)
             player.set_handled(False)
+            player.night_number = self.night_number
+        for player in set(players_able_to_act):
             await player.notice(info={
                 'phase': phase,
                 'alive_players': self.alive_players,

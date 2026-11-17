@@ -1120,7 +1120,7 @@ class ServiceBridge:
                         continue
                     call_kwargs[key] = value
 
-            if tool_name == 'generate_image':
+            if tool_name in {'generate_image', 'start_turtle_soup', 'play_turtle_soup'}:
                 call_kwargs['_tool_context'] = context
 
             result = await method(**call_kwargs)

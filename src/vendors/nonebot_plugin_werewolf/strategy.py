@@ -1,241 +1,75 @@
 import random
-from abc import ABC, abstractmethod
-from .enum import Role, Kind
-from .player_manager import PlayerManager
+from dataclasses import dataclass
+
+from .enum import Role
 
 
-class Strategy(ABC):
-    ROLE_CONFIG = None
-    NON_KILLING_ROLES = [
-        Role.VILLAGER,
-        Role.SEER,
-        Role.GUARD,
-        Role.EXPLORER,
-        Role.NERD
-    ]
+MEDIUM_ROLES = (Role.GUARD, Role.RIDER, Role.HUNTER)
+WEAK_ROLES = (Role.NERD, Role.EXPLORER)
 
-    @abstractmethod
-    def check_victory(self, player_manager: PlayerManager):
-        pass
 
-    def generate_role_list(self, num_players: int) -> list[Role]:
-        config = None
-        for (min_p, max_p) in self.ROLE_CONFIG:
-            if min_p <= num_players <= max_p:
-                config = self.ROLE_CONFIG[(min_p, max_p)]
-                break
-        if not config:
-            raise ValueError("玩家数量不符合该模式的配置。")
-        roles = []
-        for role, count_spec in config.items():
-            count = count_spec(num_players) if callable(count_spec) else count_spec
-            roles.extend([role] * count)
+@dataclass(frozen=True)
+class RoleTemplate:
+    fixed_roles: dict[Role, int]
+    medium_count: int = 0
+    weak_count: int = 0
+
+
+class Strategy:
+    TEMPLATES: dict[int, RoleTemplate] = {}
+
+    def generate_role_list(self, num_players, medium_role=None, weak_role=None):
+        if num_players not in self.TEMPLATES:
+            raise ValueError('玩家数量不符合该模式的配置。')
+        template = self.TEMPLATES[num_players]
+        roles = [role for role, count in template.fixed_roles.items() for _ in range(count)]
+        for count, selected, pool, label in (
+            (template.medium_count, medium_role, MEDIUM_ROLES, '中神'),
+            (template.weak_count, weak_role, WEAK_ROLES, '弱神'),
+        ):
+            if count:
+                if selected not in pool:
+                    raise ValueError(f'请选择本局的{label}。')
+                roles.extend([selected] * count)
+            elif selected is not None:
+                raise ValueError(f'本局没有{label}席位。')
+        if len(roles) != num_players:
+            raise ValueError('角色配置与目标人数不一致。')
         random.shuffle(roles)
-        print(type(roles[0]))
         return roles
 
     @staticmethod
-    def check_victory_1(player_manager):
-        if all(p.dead for p in player_manager.player_list):
+    def check_victory(player_manager):
+        alive = [player for player in player_manager.player_list if not player.dead]
+        if not alive:
             return True, 'None'
-        players_alive = [player for player in player_manager.player_list if not player.dead]
-        villagers_alive = [
-            player for player in players_alive if player.kind == Kind.VILLAGER]
-        werewolves_alive = [
-            player for player in players_alive if player.kind == Kind.WEREWOLF]
-        cupids_alive = [
-            player for player in players_alive if player.kind == Kind.CUPID]
-        if cupids_alive:
-            if not werewolves_alive and not villagers_alive:
-                return True, Kind.CUPID
-            return False, None
-        if werewolves_alive and villagers_alive:
-            if (not [p for p in villagers_alive if p.role == Role.VILLAGER] or
-                    all(p.role == Role.VILLAGER for p in villagers_alive)):
-                return True, Kind.WEREWOLF
-            return False, None
-        elif werewolves_alive:
-            return True, Kind.WEREWOLF
-        elif villagers_alive:
-            return True, Kind.VILLAGER
-
-    @staticmethod
-    def check_victory_2(player_manager):
-        if all(p.dead for p in player_manager.player_list):
-            return True, 'None'
-        players_alive = [player for player in player_manager.player_list if not player.dead]
-        villagers_alive = [
-            player for player in players_alive if player.kind == Kind.VILLAGER]
-        werewolves_alive = [
-            player for player in players_alive if player.kind == Kind.WEREWOLF]
-        cupids_alive = [
-            player for player in players_alive if player.kind == Kind.CUPID]
-        if cupids_alive:
-            if not werewolves_alive and not villagers_alive:
-                return True, Kind.CUPID
-            return False, None
-        if werewolves_alive and villagers_alive:
-            return False, None
-        elif werewolves_alive:
-            return True, Kind.WEREWOLF
-        elif villagers_alive:
-            return True, Kind.VILLAGER
+        kinds = {player.kind for player in alive}
+        if len(kinds) == 1:
+            return True, next(iter(kinds))
+        return False, None
 
 
-class ClassicStrategy(Strategy):
-    ROLE_CONFIG = {
-        (3, 3): {
-            Role.VILLAGER: lambda num: num - 2,
-            Role.WEREWOLF: 1,
-            Role.WITCH: 1
-        },
-        (4, 5): {
-            Role.VILLAGER: lambda num: num - 3,
-            Role.WEREWOLF: 1,
-            Role.HUNTER: 1,
-            Role.WITCH: 1
-        },
-        (6, 8): {
-            Role.VILLAGER: lambda num: num - 4,
-            Role.WEREWOLF: 1,
-            Role.WHITE_WOLF: 1,
-            Role.WITCH: 1,
-            Role.SEER: 1
-        },
-        (9, 9): {
-            Role.VILLAGER: lambda num: num - 6,
-            Role.WEREWOLF: 2,
-            Role.WHITE_WOLF: 1,
-            Role.WITCH: 1,
-            Role.SEER: 1,
-            random.choice((Role.HUNTER, Role.GUARD, Role.NERD, Role.EXPLORER, Role.RIDER)): 1
-        }
+class StandardStrategy(Strategy):
+    TEMPLATES = {
+        5: RoleTemplate({Role.WEREWOLF: 1, Role.VILLAGER: 3, Role.SEER: 1}),
+        6: RoleTemplate({Role.WEREWOLF: 2, Role.VILLAGER: 2, Role.SEER: 1, Role.WITCH: 1}),
+        7: RoleTemplate({Role.WEREWOLF: 2, Role.VILLAGER: 2, Role.SEER: 1, Role.WITCH: 1}, 1),
+        8: RoleTemplate({Role.WEREWOLF: 2, Role.VILLAGER: 2, Role.SEER: 1, Role.WITCH: 1}, 1, 1),
+        9: RoleTemplate({Role.WEREWOLF: 3, Role.VILLAGER: 2, Role.SEER: 1, Role.WITCH: 1}, 1, 1),
     }
-
-    def check_victory(self, player_manager: PlayerManager):
-        if len(player_manager.all_players) >= 6:
-            return self.check_victory_1(player_manager)
-        else:
-            return self.check_victory_2(player_manager)
-
-
-class HunterStrategy(Strategy):
-    ROLE_CONFIG = {
-        (3, 3): {
-            Role.VILLAGER: lambda num: num - 2,
-            Role.WEREWOLF: 1,
-            Role.HUNTER: 1
-        },
-        (4, 5): {
-            Role.VILLAGER: lambda num: num - 3,
-            Role.WEREWOLF: 1,
-            Role.HUNTER: 2
-        },
-        (6, 8): {
-            Role.VILLAGER: lambda num: num - 4,
-            Role.WEREWOLF: 1,
-            Role.WHITE_WOLF: 1,
-            Role.HUNTER: 1,
-            Role.SEER: 1
-        },
-        (9, 9): {
-            Role.VILLAGER: lambda num: num - 6,
-            Role.WEREWOLF: 2,
-            Role.WHITE_WOLF: 1,
-            Role.HUNTER: 1,
-            Role.SEER: 1,
-            random.choice((Role.WITCH, Role.GUARD, Role.NERD, Role.EXPLORER, Role.RIDER)): 1
-        }
-    }
-
-    def check_victory(self, player_manager: PlayerManager):
-        if len(player_manager.all_players) >= 6:
-            return self.check_victory_1(player_manager)
-        else:
-            return self.check_victory_2(player_manager)
 
 
 class SuperHunterStrategy(Strategy):
-    ROLE_CONFIG = {
-        (3, 5): {
-            Role.WEREWOLF: lambda num: num // 2,
-            Role.HUNTER: lambda num: num - num // 2
-        }
+    TEMPLATES = {
+        count: RoleTemplate({Role.WEREWOLF: wolves, Role.HUNTER: count - wolves})
+        for count, wolves in ((5, 2), (6, 2), (7, 3), (8, 3), (9, 4))
     }
 
-    def check_victory(self, player_manager):
-        return self.check_victory_2(player_manager)
 
-
-class GuardStrategy(Strategy):
-    ROLE_CONFIG = {
-        (3, 3): {
-            Role.VILLAGER: lambda num: num - 2,
-            Role.WEREWOLF: 1,
-            Role.GUARD: 1
-        },
-        (4, 5): {
-            Role.VILLAGER: lambda num: num - 3,
-            Role.WEREWOLF: 1,
-            Role.HUNTER: 1,
-            Role.GUARD: 1
-        },
-        (6, 8): {
-            Role.VILLAGER: lambda num: num - 4,
-            Role.WEREWOLF: 1,
-            Role.WHITE_WOLF: 1,
-            Role.GUARD: 1,
-            Role.SEER: 1
-        },
-        (9, 9): {
-            Role.VILLAGER: lambda num: num - 6,
-            Role.WEREWOLF: 2,
-            Role.WHITE_WOLF: 1,
-            Role.GUARD: 1,
-            Role.SEER: 1,
-            random.choice((Role.HUNTER, Role.RIDER, Role.NERD, Role.EXPLORER, Role.WITCH)): 1
-        }
+class SuperRiderStrategy(Strategy):
+    # 成功决斗消耗技能并立即入夜，狼队可优先刀尚未用技能的骑士。
+    # 五人单狼可被连续试错决斗穷尽，双狼又能控票，故仅开放六至九人。
+    TEMPLATES = {
+        count: RoleTemplate({Role.WEREWOLF: wolves, Role.RIDER: count - wolves})
+        for count, wolves in ((6, 2), (7, 2), (8, 3), (9, 3))
     }
-
-    def check_victory(self, player_manager: PlayerManager):
-        if len(player_manager.all_players) >= 6:
-            return self.check_victory_1(player_manager)
-        else:
-            return self.check_victory_2(player_manager)
-
-
-class RiderStrategy(Strategy):
-    ROLE_CONFIG = {
-        (3, 3): {
-            Role.VILLAGER: lambda num: num - 2,
-            Role.WEREWOLF: 1,
-            Role.RIDER: 1
-        },
-        (4, 5): {
-            Role.VILLAGER: lambda num: num - 3,
-            Role.WEREWOLF: 1,
-            Role.HUNTER: 1,
-            Role.RIDER: 1
-        },
-        (6, 8): {
-            Role.VILLAGER: lambda num: num - 4,
-            Role.WEREWOLF: 1,
-            Role.WHITE_WOLF: 1,
-            Role.RIDER: 1,
-            Role.SEER: 1
-        },
-        (9, 9): {
-            Role.VILLAGER: lambda num: num - 6,
-            Role.WEREWOLF: 2,
-            Role.WHITE_WOLF: 1,
-            Role.RIDER: 1,
-            Role.SEER: 1,
-            random.choice((Role.HUNTER, Role.GUARD, Role.NERD, Role.EXPLORER, Role.WITCH)): 1
-        }
-    }
-
-    def check_victory(self, player_manager: PlayerManager):
-        if len(player_manager.all_players) >= 6:
-            return self.check_victory_1(player_manager)
-        else:
-            return self.check_victory_2(player_manager)

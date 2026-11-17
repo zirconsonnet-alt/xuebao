@@ -40,6 +40,9 @@ def isolate_game_storage(tmp_path, monkeypatch):
             return 'end'
         return solo.SoloTurtleSoupGame.intent(text)
     monkeypatch.setattr(ai_host, 'classify_message', classify)
+    async def assess(_puzzle):
+        return 20
+    monkeypatch.setattr(ai_host, 'assess_question_limit', assess)
 
 
 def puzzle(**overrides):
@@ -59,10 +62,13 @@ def event(text, user=7, group=123, self_id=99):
 def game_with_output(solo):
     game = solo.SoloTurtleSoupGame(123, 7, "99")
     game.puzzle = puzzle()
+    game._started = True
+    game.max_questions = game.remaining_questions = 200
     sent = []
 
     async def send(message):
         sent.append(str(message))
+        return {'message_id': 100 + len(sent)}
 
     game.send = send
     return game, sent
@@ -199,7 +205,7 @@ async def test_everyone_can_ask_and_only_four_answers_are_sent(solo_module, monk
     await game.handle_message(event("是他吗？", user=8))
     assert len(game.records) == 1 and game.records[0]["answer"] == answer
     assert game.puzzle.bottom not in "".join(sent)
-    assert sent[-1].endswith(answer)
+    assert answer in sent[-1] and '剩余199次' in sent[-1]
 
 
 @pytest.mark.asyncio
@@ -373,7 +379,7 @@ async def test_solved_closes_and_reveals(solo_module, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('text', ['低语声是风声吗？', '这还没恭喜吗'])
+@pytest.mark.parametrize('text', ['低语声是风声吗？', '这还没恭喜吗？'])
 async def test_cumulative_confirmed_clues_and_guess_check_reach_same_auto_finish(solo_module, monkeypatch, text):
     game, sent = game_with_output(solo_module)
     game.puzzle = puzzle(surface='墙角有低语却没人说话', bottom='外面的风通过墙缝形成低语声')
@@ -493,13 +499,20 @@ async def test_direct_service_entry_and_legacy_menu_share_manager(solo_module, m
 
     calls = []
     manager = solo_module.TurtleSoupGameManager()
-    monkeypatch.setattr(manager, "start_solo_game", lambda *args: calls.append(args) or True)
+    monkeypatch.setattr(manager, "start_solo_game", lambda *args, **kwargs: calls.append((args, kwargs)) or True)
     service = TurtleSoupService.__new__(TurtleSoupService)
     service._config = {"enabled": True}
-    await service.solo_turtle_soup(event("/海龟汤单人"), SimpleNamespace())
-    handler = _TurtleSoupCommandHandler(SimpleNamespace(), event("/海龟汤 1人模式"), Message("1人模式"))
+    service.group = SimpleNamespace(db=SimpleNamespace(get_balance=lambda **kwargs: 10))
+    from src.services.registry import service_manager
+    async def get_service(*args, **kwargs):
+        return service
+    monkeypatch.setattr(service_manager, 'get_service', get_service)
+    monkeypatch.setattr(manager, 'active_games', {})
+    await service.solo_turtle_soup(event("/海龟汤单人 你来主持"), SimpleNamespace())
+    handler = _TurtleSoupCommandHandler(SimpleNamespace(), event("/海龟汤 1人模式 你来主持"), Message("1人模式"))
     await handler.execute()
-    assert calls == [(123, 7, 99), (123, 7, 99)]
+    assert [args for args, kwargs in calls] == [(123, 7, 99), (123, 7, 99)]
+    assert all(kwargs['mode'] == 'host' for args, kwargs in calls)
     assert handler.get_commands()[0][0] == "启动"
 
 
@@ -511,6 +524,7 @@ def test_unified_menu_keeps_existing_entry_without_duplicate_mode_layer(solo_mod
     service_manager._collect_service_commands(TurtleSoupService)
     service = TurtleSoupService.__new__(TurtleSoupService)
     service._config = {"enabled": True}
+    service.group = SimpleNamespace(db=SimpleNamespace(get_balance=lambda **kwargs: 10))
     service.group = SimpleNamespace(db=SimpleNamespace(get_service_state_entry=lambda *_args: None))
     entries = service._get_visible_service_menu_commands(event=event("/海龟汤"))
     assert {entry.handler_name for entry in entries} == {"turtle_soup_menu"}
@@ -526,9 +540,11 @@ async def test_natural_language_tool_can_start_without_command_matcher(solo_modu
     monkeypatch.setattr(tool_registry, "tools", {})
     service = TurtleSoupService.__new__(TurtleSoupService)
     service._config = {"enabled": True}
+    service.group = SimpleNamespace(db=SimpleNamespace(get_balance=lambda **kwargs: 10))
     calls = []
     manager = solo_module.TurtleSoupGameManager()
-    monkeypatch.setattr(manager, "start_solo_game", lambda *args: calls.append(args) or True)
+    monkeypatch.setattr(manager, 'active_games', {})
+    monkeypatch.setattr(manager, "start_solo_game", lambda *args, **kwargs: calls.append((args, kwargs)) or True)
 
     async def get_service(*_args, **_kwargs):
         return service
@@ -536,15 +552,16 @@ async def test_natural_language_tool_can_start_without_command_matcher(solo_modu
     bridge = ServiceBridge()
     bridge.set_service_manager(SimpleNamespace(get_service=get_service))
     bridge._scan_service_class(TurtleSoupService, Services.TurtleSoup)
+    bridge._scan_ai_tool_methods(TurtleSoupService, Services.TurtleSoup)
     names = [item['function']['name'] for item in tool_registry.get_openai_tools_schema()]
     assert "start_turtle_soup" in names
     assert "play_turtle_soup" in names
     result = await tool_registry.execute_tool("start_turtle_soup", {}, {
-        "group_id": 123, "user_id": 7, "self_id": 99, "message": "我要玩海龟汤",
+        "group_id": 123, "user_id": 7, "self_id": 99, "message_id": 1, "message": "雪豹你来主持海龟汤",
     })
     assert result['success'], result
     assert result['pending'] and result['terminal']
-    assert calls == [(123, 7, 99)]
+    assert calls[0][0] == (123, 7, 99) and calls[0][1]['mode'] == 'host'
     game, sent = game_with_output(solo_module)
     monkeypatch.setattr(manager, 'active_games', {123: game})
     result = await tool_registry.execute_tool('play_turtle_soup', {'action': 'end'}, {

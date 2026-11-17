@@ -1,37 +1,45 @@
-from pprint import pprint
-
 from .enum import Mode, Role
 from .player_manager import PlayerManager
-from .strategy import ClassicStrategy, HunterStrategy, GuardStrategy, RiderStrategy, SuperHunterStrategy
+from .strategy import StandardStrategy, SuperRiderStrategy, SuperHunterStrategy
 
 
 class GameMode:
     STRATEGIES = {
-        Mode.CLASSIC: ClassicStrategy,
-        Mode.HUNTER: HunterStrategy,
-        Mode.RIDER: RiderStrategy,
-        Mode.GUARD: GuardStrategy,
+        Mode.STANDARD: StandardStrategy,
+        Mode.SUPER_RIDER: SuperRiderStrategy,
         Mode.SUPER_HUNTER: SuperHunterStrategy,
     }
 
-    def __init__(self, game_mode: Mode, num_players: int):
+    def __init__(self, game_mode: Mode, num_players: int, medium_role=None, weak_role=None):
+        if num_players not in self.supported_counts(game_mode):
+            raise ValueError('玩家数量不符合该模式的配置。')
         self.game_mode = game_mode
         self.num_players = num_players
+        self.medium_role = medium_role
+        self.weak_role = weak_role
         self.role_list = []
         self.strategy = self.STRATEGIES[game_mode]()
+
+    @classmethod
+    def supported_counts(cls, game_mode):
+        return tuple(cls.STRATEGIES[game_mode].TEMPLATES)
+
+    @property
+    def template(self):
+        return self.strategy.TEMPLATES[self.num_players]
+
+    @property
+    def has_sheriff(self):
+        return self.game_mode == Mode.STANDARD and self.num_players >= 8
 
     def check_victory(self, player_manager: PlayerManager):
         return self.strategy.check_victory(player_manager)
 
     def generate_role_list(self) -> list[Role]:
-        self.role_list = self.strategy.generate_role_list(self.num_players)
-        print('1')
-        pprint(self.role_list)
+        self.role_list = self.strategy.generate_role_list(self.num_players, self.medium_role, self.weak_role)
         return self.role_list
 
     def display_role_list(self) -> str:
-        print('2')
-        pprint(self.role_list)
         if not self.role_list:
             return "角色列表为空"
         role_count = {}

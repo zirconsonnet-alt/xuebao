@@ -338,8 +338,97 @@ def test_authoritative_game_context_reaches_actual_group_reply_prompt(status):
     asyncio.run(assistant.reply(event(70, '雪豹，刚刚的题是怎么回事'),
                                {'_conversation_records': [], '_turtle_soup': game}))
     instruction = next(item['content'] for item in assistant.msg_list if '海龟汤权威状态' in item['content'])
-    assert 'play_turtle_soup' in instruction and '未提供汤底不代表没有保存答案' in instruction
+    if status == 'running':
+        assert 'play_turtle_soup' in instruction and '未提供汤底不代表没有保存答案' in instruction
+    else:
+        assert '本局已经结束' in instruction and 'published_bottom' in instruction
     assert json.loads(instruction.split('\n', 1)[1]) == game
+
+
+def test_command_recommendation_catalog_reaches_chat_request_without_executing_commands(monkeypatch):
+    from src.services._ai import command_context
+    from src.services._ai.api_runtime import AIAssistantApiRuntimeMixin
+    catalog = [{'command': '/查看牌义', 'description': '查看指定牌的含义', 'accepts_arguments': True}]
+    async def available(*args):
+        return catalog
+    monkeypatch.setattr(command_context, 'available_commands', available)
+    class RequestAssistant(Assistant, AIAssistantApiRuntimeMixin):
+        async def _get_response(self, context):
+            self.request_messages = self._build_request_messages()
+            return '可以使用 /查看牌义。'
+    assistant = RequestAssistant(Bot())
+    asyncio.run(assistant.reply(event(71, '雪豹，能不能看牌义'), {'_conversation_records': []}))
+    instruction = next(item['content'] for item in assistant.request_messages if item['content'].startswith('[本群可用指令]'))
+    assert json.loads(instruction.split('\n', 1)[1]) == catalog
+    assert '没有可用工具' in instruction and '不要声称已经执行' in instruction
+
+
+@pytest.mark.parametrize('ended', [False, True])
+@pytest.mark.parametrize('mode', ['host', 'companion'])
+def test_host_facts_and_chat_replies_keep_distinct_sources_in_model_request(tmp_path, monkeypatch, ended, mode):
+    import nonebot
+    try:
+        nonebot.get_driver()
+    except ValueError:
+        nonebot.init()
+    from src.vendors.nonebot_plugin_sp import solo
+    from src.vendors.nonebot_plugin_sp.question_bank import Puzzle
+    from src.services._ai.api_runtime import AIAssistantApiRuntimeMixin
+
+    monkeypatch.setattr(solo, 'STATE_DIR', tmp_path / 'games')
+    manager = solo.TurtleSoupGameManager()
+    monkeypatch.setattr(manager, 'active_games', {})
+    game = solo.SoloTurtleSoupGame(123, 7, '99', mode=mode)
+    game._started = True
+    game.puzzle = Puzzle(id='doorbell', title='幽灵的门铃', surface='每晚门铃响，门外没人。',
+                         bottom='门铃按钮内部短路，夜间冷凝触发门铃。')
+    game.records = [{'user_id': 7, 'question': '门铃故障了？', 'answer': '是'}, {'hint': '留意门铃本身。'}]
+    original_records = [dict(item) for item in game.records]
+    manager.active_games[123] = game
+    async def send(_message):
+        pass
+    monkeypatch.setattr(game, 'send', send)
+    if ended:
+        asyncio.run(game.finish_game('游戏结束。'))
+        manager.end_game(123)
+    else:
+        game.save_state()
+
+    class RequestAssistant(Assistant, AIAssistantApiRuntimeMixin):
+        async def _get_response(self, context):
+            self.request_messages = self._build_request_messages()
+            return '测试回复'
+
+    assistant = RequestAssistant(Bot())
+    prior_task = {'message_id': 60, 'response_id': 61, 'user_id': 7,
+                  'reply': '不是故障，是有人在按门铃。', 'tools': []}
+    public = solo.chat_game_state(123, 99)
+    asyncio.run(assistant.reply(event(70, '雪豹，你刚刚不是说是故障了吗', user=8),
+                               {'_conversation_records': [], '_conversation_tasks': [prior_task],
+                                '_turtle_soup': public}))
+    instruction = next(item['content'] for item in assistant.request_messages if '海龟汤权威状态' in item['content'])
+    state = json.loads(instruction.split('\n', 1)[1])
+    if ended:
+        assert '本局已经结束' in instruction
+    else:
+        assert ('本局你是陪玩玩家雪豹' if mode == 'companion' else '本局你就是主持人雪豹') in instruction
+    assert '推翻' in instruction and '自由聊天' in instruction
+    assert state['source'] == 'turtle_soup_host'
+    assert all(item['source'] == 'turtle_soup_host' for item in state['records'])
+    assert state['records'][0]['answer'] == '是'
+    background = next(item['content'] for item in assistant.request_messages if '[有来源的群聊背景' in item['content'])
+    task = json.loads(background.split('\n', 1)[1])['related_tasks'][0]
+    assert task['reply_source'] == 'assistant_chat'
+    assert prior_task.get('reply_source') is None
+    assert game.records == original_records
+    if ended:
+        assert state['status'] == 'ended' and state['published_bottom'] == game.puzzle.bottom
+    else:
+        assert state['status'] == 'running'
+        if mode == 'companion':
+            assert game.puzzle.bottom not in json.dumps(assistant.request_messages, ensure_ascii=False)
+        else:
+            assert state['host_bottom'] == game.puzzle.bottom
 
 
 def test_queued_request_keeps_its_image_source_after_later_messages_evict_it(monkeypatch):

@@ -120,7 +120,7 @@ class StateMachine:
         )
 
     async def start_game(self):
-        if len(self.player_manager.all_players) >= 6:
+        if self.game_mode.has_sheriff:
             await self.to_before_election()
             await self.to_election()
         while self.is_running:
@@ -196,7 +196,9 @@ class StateMachine:
             f"🎙️ 每位玩家有60秒时间进行发言。"
         )
         await self.transmitter.play_music(f'第{self.day_account}天', 'morning.wav')
-        for player in self.player_manager.player_list:
+        for player in list(self.player_manager.player_list):
+            if player.dead:
+                continue
             await self.player_manager.set_players_able_to_act(
                 players=[player],
                 phase=Phase.MORNING
@@ -219,8 +221,7 @@ class StateMachine:
                     return
             riders = self.player_manager.player_dict.get(Role.RIDER, [])
             if riders:
-                rider = riders[0]
-                if isinstance(rider, Rider) and rider.have_found_wolf:
+                if any(isinstance(rider, Rider) and rider.have_found_wolf for rider in riders):
                     self.special_state = True
                     return
 
@@ -254,11 +255,10 @@ class StateMachine:
         await self.transmitter.send("🌅 黄昏时刻")
         roles = []
         for role in StateMachine.ROLE_IN_ORDER_AT_DUSK:
+            if role == Role.HUNTER:
+                continue
             if role in self.player_manager.player_dict.keys():
-                if role == Role.HUNTER:
-                    roles += [Role.HUNTER] * len(self.player_manager.player_dict[Role.HUNTER])
-                else:
-                    roles.append(role)
+                roles.append(role)
         for role in roles:
             await self.player_manager.set_players_able_to_act(
                 players=self.player_manager.player_dict[role],
@@ -277,18 +277,36 @@ class StateMachine:
             )
             self.release_matcher(act)
 
+        await self.resolve_hunter_shots(Phase.DUSK)
+
+    async def resolve_hunter_shots(self, phase):
+        # 逐枪结算；新中枪的猎人加入后续行动，整条链结束前不检查胜负。
+        while self.is_running:
+            hunter = next((p for p in self.player_manager.player_dict.get(Role.HUNTER, [])
+                           if p.can_act(phase)), None)
+            if hunter is None:
+                return
+            await self.player_manager.set_players_able_to_act([hunter], phase)
+            act = self.action_matcher(block=phase != Phase.NIGHT)
+            act.append_handler(FormalHandler.handler(self.player_manager, phase))
+            try:
+                await self.wait_and_notify(50, 10, timeout_callback=partial(self.skip_rest_players, phase),
+                                           message_type=MessageType.PRIVATE_MESSAGE if phase == Phase.NIGHT else MessageType.GROUP_MESSAGE)
+            finally:
+                self.release_matcher(act)
+
     async def begin_night(self):
+        self.player_manager.night_number += 1
         await self.transmitter.send("🌙 夜幕降临")
         await self.transmitter.play_music('夜幕降临', 'mellohi.wav')
         for p in self.player_manager.player_list:
             await self.transmitter.ban(p.id, 300)
         roles = []
         for role in StateMachine.ROLE_IN_ORDER_AT_NIGHT:
+            if role == Role.HUNTER:
+                continue
             if role in self.player_manager.player_dict.keys():
-                if role == Role.HUNTER:
-                    roles += [Role.HUNTER] * len(self.player_manager.player_dict[Role.HUNTER])
-                else:
-                    roles.append(role)
+                roles.append(role)
         for role in roles:
             players = self.player_manager.player_dict[role].copy()
             if role == Role.WEREWOLF:
@@ -309,6 +327,7 @@ class StateMachine:
                 timeout_callback=partial(self.skip_rest_players, Phase.NIGHT)
             )
             self.release_matcher(act)
+        await self.resolve_hunter_shots(Phase.NIGHT)
         if self.player_manager.ai_players:
             await self.player_manager.ai_players.report_failures(self.transmitter)
 
@@ -339,7 +358,6 @@ class StateMachine:
     async def begin_end(self):
         if self.winner == "None":
             await self.transmitter.send('😿 无人取得胜利...')
-            return
         werewolves = [player for player in self.player_manager.all_players if player.kind == Kind.WEREWOLF]
         villagers = [player for player in self.player_manager.all_players if player.kind == Kind.VILLAGER]
         cupids = [player for player in self.player_manager.all_players if player.kind == Kind.CUPID]
@@ -423,6 +441,8 @@ class StateMachine:
                 is_timeout = await self.wait_for_player_action(wait_time2)
                 if is_timeout and timeout_callback:
                     await self.stop_ai_turn()
+                    if ai_players and phase == Phase.NIGHT:
+                        await ai_players.finish_wolf_turn(self.player_manager)
                     await timeout_callback()
         finally:
             await self.stop_ai_turn()
@@ -464,8 +484,8 @@ class StateMachine:
 # 游戏整体类
 class Game:
     """游戏主体"""
-    def __init__(self, transmitter: Transmitter, ai_complete=None):
-        self.game_mode: Optional[GameMode] = None
+    def __init__(self, transmitter: Transmitter, ai_complete=None, configuration=None):
+        self.game_mode: Optional[GameMode] = configuration
         self.state_machine: Optional[StateMachine] = None
         self.game_interrupt_matcher = None
         self.transmitter: Optional[Transmitter] = transmitter
@@ -511,16 +531,24 @@ class Game:
 
     async def initialize_game(self, game_mode, group_id, player_info_list):
         player_info_list = player_info_list.copy()
-        strategy = GameMode.STRATEGIES[game_mode]
-        minimum = min(low for low, high in strategy.ROLE_CONFIG)
+        target = self.game_mode.num_players if self.game_mode else min(GameMode.supported_counts(game_mode))
+        if len(player_info_list) > target:
+            raise ValueError(f'报名人数超过本局目标人数（{target}人）。')
+        if not player_info_list:
+            raise ValueError('至少需要一名玩家报名。')
         if self.ai_players:
             index = 1
-            while len(player_info_list) < minimum:
+            while len(player_info_list) < target:
                 name = f'AI候补{index}'
                 if name not in player_info_list:
                     player_info_list[name] = -index
                 index += 1
-        self.game_mode = GameMode(game_mode=game_mode, num_players=len(player_info_list))
+        if len(player_info_list) != target:
+            raise ValueError(f'报名人数不足：本局需要{target}人，实际{len(player_info_list)}人。')
+        if self.game_mode is None:
+            self.game_mode = GameMode(game_mode=game_mode, num_players=target)
+        elif self.game_mode.game_mode != game_mode:
+            raise ValueError('游戏模式与已选配置不一致。')
         roles = self.game_mode.generate_role_list()
         humans = {name: pid for name, pid in player_info_list.items() if pid > 0}
         if any(self.player_registry.is_player_in_game(pid) for pid in humans.values()):
@@ -579,7 +607,7 @@ class Game:
     @staticmethod
     async def wait_for_player_action(player_info_list, is_joining, wait_time):
         return await wait_for_condition(
-            wait_condition=lambda: len(player_info_list) <= 9 and is_joining['is_joining'],
+            wait_condition=lambda: is_joining['is_joining'],
             wait_time=wait_time,
             game_is_running=lambda: True,
             interruption_exception=GameInterrupted
@@ -588,6 +616,10 @@ class Game:
     def join_handler(self, player_info_list, group_id, is_joining, game_mode):
         async def _(event: MessageEvent, result: Arparma):
             if getattr(event, 'group_id', None) != group_id or not is_joining['is_joining']:
+                return
+            target = self.game_mode.num_players if self.game_mode else min(GameMode.supported_counts(game_mode))
+            if len(player_info_list) >= target:
+                await self.transmitter.send(f'本局报名已满（{target}人）。')
                 return
             if self.player_registry.is_player_in_game(event.user_id):
                 await self.transmitter.send('❌ 您已在其他游戏中，请结束后再参加。')
@@ -614,6 +646,13 @@ class Game:
                 else:
                     name = player_info["nickname"]
             name = name.strip()
+            # 平台查询期间可能有其他报名完成，写入前再次核对席位和账号。
+            if len(player_info_list) >= target or not is_joining['is_joining']:
+                await self.transmitter.send(f'本局报名已结束（目标{target}人）。')
+                return
+            if event.user_id in player_info_list.values():
+                await self.transmitter.send('您已在游戏中。')
+                return
             if name in player_info_list:
                 await self.transmitter.send(f'❌ {name} 该名称已有玩家采用。')
             else:
@@ -621,11 +660,7 @@ class Game:
                     player_id = event.user_id
                     player_info_list[name] = player_id
                     await self.transmitter.send(f'✅ {name} 您已进入游戏。')
-                    strategy = GameMode.STRATEGIES[game_mode]
-                    max_players = max(
-                        max_players
-                        for (min_players, max_players) in strategy.ROLE_CONFIG.keys()
-                    )
+                    max_players = target
                     if len(player_info_list) >= max_players:
                         await self.transmitter.set_name(
                             nonebot.get_bot().self_id,

@@ -349,8 +349,11 @@ class TurtleSoupGame:
             await asyncio.sleep(wait_time)
         try:
             bot = nonebot.get_bot(self.self_id) if hasattr(self, "self_id") else nonebot.get_bot()
-            await bot.send_group_msg(group_id=self.group_id, message=message)
+            receipt = await bot.send_group_msg(group_id=self.group_id, message=message)
             self.last_message_time = time.time()
+            from src.support.tool_delivery import record_delivery
+            record_delivery(receipt)
+            return receipt
         except ActionFailed:
             pass
 
@@ -376,11 +379,11 @@ class TurtleSoupGameManager:
         if group_id in self.active_games:
             del self.active_games[group_id]
 
-    def start_solo_game(self, group_id: int, player_id: int, self_id: str) -> bool:
+    def start_solo_game(self, group_id: int, player_id: int, self_id: str, *, mode='host', points_db=None, request_id=0) -> bool:
         if group_id in self.active_games:
             return False
         from .solo import SoloTurtleSoupGame
-        game = SoloTurtleSoupGame(group_id, player_id, self_id)
+        game = SoloTurtleSoupGame(group_id, player_id, self_id, mode=mode, points_db=points_db, request_id=request_id)
         self.active_games[group_id] = game
         game.task = asyncio.create_task(game.start_game())
         return True

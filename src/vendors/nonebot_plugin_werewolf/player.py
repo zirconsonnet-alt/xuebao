@@ -163,6 +163,9 @@ class Player(ABC):
         self.transmitter = transmitter          # 广播器
         self.is_ai = False
         self.private_receiver = None
+        self.wolf_chat_observer = None
+        self.night_number = 0
+        self.death_cause = None
         self.last_message_time = 0              # 上一次给该玩家发消息的时间
         self._is_police = False                 # 是否上警
         self._is_chief = False                  # 是否为警长
@@ -331,8 +334,9 @@ class Player(ABC):
     def command_dict(self):
         return self._command_dict
 
-    def set_dead(self, value: bool):
+    def set_dead(self, value: bool, cause=None):
         self._dead = value
+        self.death_cause = cause if value else None
 
     def set_handled(self, value: bool):
         self._handled = value
@@ -575,36 +579,50 @@ class Werewolf(Player):
             return self.dead
 
     async def skip_at_night(self, chat_room):
+        if self.handled or self.dead:
+            return False
+        # 先结束整个狼队行动，再发送回执，避免真人定刀与AI回包并发提交。
+        for member in chat_room:
+            member.set_in_room(False)
+            member.set_handled(True)
+        self.set_handled(True)
         for member in chat_room:
             if member != self:
                 await member.send(f"⏭️ 您的队友{self.name}跳过了本回合。")
-                member.set_in_room(False)
-                member.set_handled(True)
         await self.send(f"⏭️ 您选择了跳过本次操作。")
-        self.set_handled(True)
 
     async def kill(self, chat_room, target_player: Player):
+        if self.handled or self.dead:
+            return False
         if not target_player.dead:
+            self.set_handled(True)
+            target_player.set_dead(True, 'wolf')
+            if isinstance(target_player, Explorer):
+                target_player.set_killed_by_wolf(True)
+            for member in chat_room:
+                member.set_in_room(False)
+                member.set_handled(True)
             for member in chat_room:
                 if member != self:
                     await member.send(f"🔪 您的队友{self.name}采取了对{target_player.name}的行动！狼人回合结束。")
-                    member.set_in_room(False)
-                    member.set_handled(True)
             await self.send(f"🔪 您杀害了 {target_player.name}。")
-            target_player.set_dead(True)
-            if isinstance(target_player, Explorer):
-                target_player.set_killed_by_wolf(True)
             return True
         await self.send(f"⭕ {target_player.name}早已死亡😿😿😿。")
         return False
 
     async def chat(self, chat_room, raw_message):
-        if not chat_room:
+        if self.handled or self.dead:
+            return False
+        if len(chat_room) <= 1:
             await self.send("⭕ 今晚只有您一个狼人，无法聊天")
             return False
         for member in chat_room:
+            if self.handled:
+                return False
             if member.id != self.id:
                 await member.send(f'{self.name}：{raw_message}')
+        if self.wolf_chat_observer and not self.is_ai:
+            self.wolf_chat_observer(self, raw_message)
         return False
 
     async def _notice(self, info):
@@ -833,13 +851,14 @@ class Witch(Player):
         ]
         self._have_saved = False
         self._have_poisoned = False
+        self.used_tonight = False
 
     @property
     def kind(self):
         return Kind.VILLAGER
 
     def _reset_states(self):
-        pass
+        self.used_tonight = False
 
     def _can_act(self, phase: Phase) -> bool:
         if phase == Phase.DAY:
@@ -870,23 +889,34 @@ class Witch(Player):
         self.set_handled(True)
 
     async def poison(self, target_player: Player):
+        if self.used_tonight:
+            await self.send('每晚只能使用一种药。')
+            return False
         if not self.have_poisoned:
             if not target_player.dead:
                 await self.send(f"🧪 您毒害了 {target_player.name}。")
             else:
                 await self.send(f"⭕ 您毒害了 {target_player.name}，但是他早已死亡😿😿😿。")
-            target_player.set_dead(True)
+            target_player.set_dead(True, 'poison')
             self.set_have_poisoned(True)
+            self.used_tonight = True
             return True
         else:
             await self.send("⭕ 您已使用过毒药。")
             return False
 
     async def save(self, target_player: Player):
+        if self.used_tonight:
+            await self.send('每晚只能使用一种药。')
+            return False
+        if target_player is self and self.night_number > 1:
+            await self.send('只有首夜可以自救。')
+            return False
         if not self.have_saved:
-            if target_player.dead:
+            if target_player.dead and target_player.death_cause == 'wolf':
                 target_player.set_dead(False)
                 self.set_have_saved(True)
+                self.used_tonight = True
                 await self.send(f"🔯 您治疗了 {target_player.name}。")
                 return True
             else:
@@ -959,9 +989,9 @@ class Hunter(Player):
         if phase == Phase.DAY:
             return True
         elif phase == Phase.DUSK:
-            return self.dead and not self.have_shot
+            return self.dead and not self.have_shot and self.death_cause != 'poison'
         elif phase == Phase.NIGHT:
-            return self.dead and not self.have_shot
+            return self.dead and not self.have_shot and self.death_cause != 'poison'
         elif phase == Phase.DAWN:
             return self.dead
 
@@ -976,17 +1006,21 @@ class Hunter(Player):
         self.set_shot(True)
 
     async def shoot_at_night(self, target_player: Player):
-        if not target_player.dead:
-            await self.send(f"💪 您肘击了{target_player.name}。")
-        else:
-            await self.send(f"⭕ 您肘击了{target_player.name}，但是他早已死亡😿😿😿。")
-        target_player.set_dead(True)
+        if not self.dead or self.have_shot or self.death_cause == 'poison' or target_player.dead or target_player is self:
+            await self.send('只能在出局后向一名存活的其他玩家开枪，每人一次；中毒不能开枪。')
+            return False
+        await self.send(f"💪 您肘击了{target_player.name}。")
+        target_player.set_dead(True, 'shot')
+        await self.transmitter.send(f'💪 {self.name}肘击了{target_player.name}！')
         self.set_shot(True)
         return True
 
     async def shoot_at_day(self, target_player: Player):
+        if not self.dead or self.have_shot or self.death_cause == 'poison' or target_player.dead or target_player is self:
+            await self.send('只能向一名存活的其他玩家开枪，每人一次；中毒不能开枪。')
+            return False
         await self.transmitter.send(f"💪 {self.name}肘击了{target_player.name}！")
-        target_player.set_dead(True)
+        target_player.set_dead(True, 'shot')
         self.set_shot(True)
         return True
 
@@ -1057,7 +1091,8 @@ class Guard(Player):
             return False
         if target_player != self:
             self._last_protected = target_player
-            target_player.set_dead(False)
+            if target_player.dead and target_player.death_cause == 'wolf':
+                target_player.set_dead(False)
             await self.send(f"🛡️ 您守护了 {target_player.name}。")
             return True
         else:
@@ -1095,6 +1130,7 @@ class Rider(Player):
             }
         ]
         self._have_found_wolf = False
+        self.have_dueled = False
 
     @property
     def kind(self):
@@ -1125,6 +1161,10 @@ class Rider(Player):
             return self.dead
 
     async def battle(self, target_player: Player):
+        if self.have_dueled or self.dead or target_player.dead or target_player is self:
+            await self.send('每局只能决斗一次，目标须为存活的其他玩家。')
+            return False
+        self.have_dueled = True
         if target_player.kind == Kind.WEREWOLF:
             self.set_found_wolf(True)
             await self.transmitter.send(f"😻 {self.name}是真正的骑士！")
@@ -1138,11 +1178,10 @@ class Rider(Player):
         phase = info.get('phase')
         alive_players: str = info.get('alive_players')()
         if phase == Phase.MORNING:
-            content = "您可以选择一名玩家决斗"
-            commands = [
+            content = "您可以选择一名玩家决斗（整局一次）" if not self.have_dueled else '本局决斗机会已使用，请发言。'
+            commands = ([
                 ("决斗 玩家序号", "按上方名单填写，例如：决斗1"),
-                ("完毕", "正常结束发言")
-            ]
+            ] if not self.have_dueled else []) + [("完毕", "正常结束发言")]
             await self.send(alive_players)
             await self.send_prompt(content, commands)
             await self.transmitter.send('🎙️' + self.mention + f' 轮到您发言了。\n（发送“完毕”可结束发言）')

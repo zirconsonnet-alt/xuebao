@@ -16,6 +16,9 @@ class FormalHandler:
             if matcher is not None and any(raw_message.startswith(trigger)
                     for command in this_player.command_dict.get(phase, []) for trigger in command['triggers']):
                 matcher.stop_propagation()
+            if phase == Phase.NIGHT and raw_message.startswith('chat') and isinstance(event, GroupMessageEvent):
+                await this_player.send('狼队交流请私聊机器人，发送 chat 加内容。')
+                return
             funcs = {
                 'get_target_player': player_manager.get_target_player,
                 'get_target_players': player_manager.get_target_players,
