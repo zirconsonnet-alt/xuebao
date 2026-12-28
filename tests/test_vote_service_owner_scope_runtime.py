@@ -16,12 +16,16 @@ from nonebot.adapters.onebot.v11 import Message  # noqa: E402
 class _FakeDb:
     def __init__(self):
         self.topics: list[dict] = []
+        self.topic_snapshots: list[dict] = []
 
     def upsert_service_config(self, service_type: str, config: dict) -> None:
         return None
 
     def get_all_topics(self) -> list[dict]:
         return list(self.topics)
+
+    def list_topic_action_snapshots(self, *, limit: int = 20) -> list[dict]:
+        return list(self.topic_snapshots[:limit])
 
 
 class _FakeGroup:
@@ -89,7 +93,7 @@ def test_vote_service_rejects_use_outside_authorized_group(monkeypatch) -> None:
     ]
 
 
-def test_vote_service_allows_enable_when_bot_is_not_group_owner(monkeypatch) -> None:
+def test_vote_service_requires_bot_to_be_group_owner(monkeypatch) -> None:
     service = _make_vote_service(group_id=1034063784, bot_role="admin", enabled=False)
     monkeypatch.setattr(registry, "service_manager", _FakeServiceManager(service))
 
@@ -102,12 +106,15 @@ def test_vote_service_allows_enable_when_bot_is_not_group_owner(monkeypatch) -> 
         )
     )
 
-    assert result is None
-    assert service.enabled is True
-    assert service.group.sent == ["✅ 本群投票服务开启成功！"]
+    assert result["error"] == "service_unavailable"
+    assert service.enabled is False
+    assert service.group.sent == [
+        "⛔ 群议题、管理员换届、争议表决和声望功能"
+        "仅在雪豹为群主的群生效。"
+    ]
 
 
-def test_vote_service_allows_disable_outside_authorized_group(monkeypatch) -> None:
+def test_vote_service_cannot_disable_governance(monkeypatch) -> None:
     service = _make_vote_service(group_id=9527, enabled=True)
     monkeypatch.setattr(registry, "service_manager", _FakeServiceManager(service))
 
@@ -121,8 +128,8 @@ def test_vote_service_allows_disable_outside_authorized_group(monkeypatch) -> No
     )
 
     assert result is None
-    assert service.enabled is False
-    assert service.group.sent == ["✅ 本群投票服务关闭成功！"]
+    assert service.enabled is True
+    assert service.group.sent == ["治理功能属于核心功能，不能关闭。"]
 
 
 def test_vote_service_command_usage_accepts_full_command_query() -> None:
@@ -131,18 +138,18 @@ def test_vote_service_command_usage_accepts_full_command_query() -> None:
     asyncio.run(
         service.show_command_usage(
             _make_event(group_id=1034063784),
-            Message("/设置荣誉群主 测试参数"),
+            Message("/管理员放逐 12345678 测试参数"),
         )
     )
 
     output = service.group.sent[-1]
-    assert "【设置荣誉群主】" in output
+    assert "【管理员放逐】" in output
     assert "示例聊天记录" in output
-    assert "群友：/设置荣誉群主 @成员" in output
-    assert "机器人：开始处理【设置唯一荣誉群主并同步平台管理员】" in output
+    assert "群友：/管理员放逐 12345678 连续刷屏" in output
+    assert "机器人：开始处理【管理员放逐成员并进入 1 小时争议期】" in output
 
 
-def test_vote_service_lists_approved_topics() -> None:
+def test_vote_service_lists_topic_records_with_legacy_fallback() -> None:
     service = _make_vote_service(group_id=1034063784, enabled=True)
     service.group.db.topics = [
         {
@@ -162,6 +169,23 @@ def test_vote_service_lists_approved_topics() -> None:
     asyncio.run(service.list_topics(_make_event(group_id=1034063784)))
 
     output = service.group.sent[-1]
-    assert output.startswith("本群已通过议题：")
-    assert "#2 保留旧议题" in output
-    assert "#1 建立资料索引" in output
+    assert output.startswith("本群议题记录：")
+    assert "#2 [旧记录] 保留旧议题" in output
+    assert "#1 [旧记录] 建立资料索引" in output
+
+
+def test_vote_service_lists_executable_topic_snapshots() -> None:
+    service = _make_vote_service(group_id=1034063784, enabled=True)
+    service.group.db.topic_snapshots = [
+        {
+            "topic_id": 9,
+            "action_label": "发布群公告",
+            "summary": "发布群公告：周六停赛",
+            "status": "executed",
+        }
+    ]
+
+    asyncio.run(service.list_topics(_make_event(group_id=1034063784)))
+
+    output = service.group.sent[-1]
+    assert "#9 [已执行] 发布群公告：周六停赛" in output

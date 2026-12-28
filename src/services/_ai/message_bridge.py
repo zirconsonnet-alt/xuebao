@@ -7,14 +7,14 @@ from src.support.core import make_dict
 from .message_utils import build_message_record
 
 
-def _resolve_group_assistant(group_id: int, assistant: Any = None):
+def _resolve_group_assistant(group_id: int, assistant: Any = None, self_id: Any = None):
     if assistant is not None:
         return assistant
 
     try:
         from .assistant import get_ai_assistant_manager
 
-        return get_ai_assistant_manager().get_group_server(group_id)
+        return get_ai_assistant_manager().get_group_server(group_id, self_id=self_id)
     except Exception:
         return None
 
@@ -60,8 +60,9 @@ def record_group_output(
     message_result: Any = None,
     assistant: Any = None,
     remember_only: bool = False,
+    self_id: Any = None,
 ) -> bool:
-    ai_assistant = _resolve_group_assistant(group_id, assistant)
+    ai_assistant = _resolve_group_assistant(group_id, assistant, self_id=self_id)
     if ai_assistant is None:
         return False
     normalized_message_id = _extract_message_id(message_id if message_id is not None else message_result)
@@ -87,12 +88,13 @@ def record_group_user_command(
     content: str,
     *,
     assistant: Any = None,
+    self_id: Any = None,
 ) -> bool:
     normalized_content = str(content or "").strip()
     if not normalized_content:
         return False
 
-    ai_assistant = _resolve_group_assistant(group_id, assistant)
+    ai_assistant = _resolve_group_assistant(group_id, assistant, self_id=self_id)
     if ai_assistant is None:
         return False
 
@@ -113,8 +115,9 @@ def record_group_media_output(
     message_result: Any = None,
     assistant: Any = None,
     remember_only: bool = False,
+    self_id: Any = None,
 ) -> bool:
-    ai_assistant = _resolve_group_assistant(group_id, assistant)
+    ai_assistant = _resolve_group_assistant(group_id, assistant, self_id=self_id)
     if ai_assistant is None:
         return False
 
@@ -209,10 +212,10 @@ async def sync_recent_group_bot_outputs(group_id: int, self_id: int, *, limit: i
     from src.support.group import GroupManager
     from .assistant import get_ai_assistant_manager
 
-    assistant = get_ai_assistant_manager().get_group_server(group_id)
+    assistant = get_ai_assistant_manager().get_group_server(group_id, self_id=normalized_self_id)
 
     try:
-        group = GroupManager.get_group(group_id)
+        group = GroupManager.get_group(group_id, self_id=normalized_self_id)
         history_payload = await group.get_message_history(count=limit)
     except Exception:
         return 0
@@ -231,6 +234,7 @@ async def sync_recent_group_bot_outputs(group_id: int, self_id: int, *, limit: i
             message_payload,
             message_id=item.get("message_id") or item.get("id"),
             assistant=assistant,
+            self_id=normalized_self_id,
         ):
             recorded_count += 1
 

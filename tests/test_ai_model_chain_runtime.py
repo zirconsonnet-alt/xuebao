@@ -110,8 +110,10 @@ class _DummyPreRouteAssistant(AIAssistantApiRuntimeMixin):
         raise AssertionError("前置意图路由命中后不应直接请求普通模型")
 
 
-def test_call_model_once_uses_pre_route_before_normal_model_call():
-    assistant = _DummyPreRouteAssistant()
+def test_call_model_once_does_not_use_legacy_pre_route_force():
+    assistant = _DummyApiAssistant()
+    assistant.model = "good-model"
+    assistant.tools_enable = True
 
     reply = asyncio.run(
         assistant._call_model_once(
@@ -125,9 +127,8 @@ def test_call_model_once_uses_pre_route_before_normal_model_call():
         )
     )
 
-    assert reply == "已强制调用工具"
-    assert assistant.forced_call["tool_name"] == "query_law_docs"
-    assert assistant.forced_call["context"]["tool_gate_enforced"] is True
+    assert reply == "好的"
+    assert assistant.create_calls["good-model"] == 1
 
 
 def test_invalid_model_id_is_marked_and_skipped_on_next_call(monkeypatch) -> None:

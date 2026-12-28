@@ -1,6 +1,7 @@
 """视觉工具方法。"""
 
 import asyncio
+import time
 from typing import Any, Awaitable, Callable, Dict
 
 import aiohttp
@@ -17,21 +18,36 @@ from src.support.group import Group
 from src.support.points import IMAGE_GENERATION_POINTS_COST
 
 from .api import VisionApiMixin
+from .runtime_stats import estimate_call
 
 
 class VisionToolMixin(VisionApiMixin):
+    @staticmethod
+    def _media_request_context(
+        *,
+        group_id: int,
+        user_id: int,
+        kwargs: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        context = kwargs.get("_tool_context") or {}
+        event = context.get("event")
+        return {
+            "self_id": kwargs.get("self_id") or context.get("self_id") or getattr(event, "self_id", 0),
+            "group_id": group_id or context.get("group_id") or getattr(event, "group_id", 0),
+            "user_id": user_id or context.get("user_id") or getattr(event, "user_id", 0),
+            "message_id": kwargs.get("message_id") or context.get("message_id") or getattr(event, "message_id", 0),
+            "message": kwargs.get("message") or context.get("message") or "",
+            "service_config": context.get("service_config") or {},
+            "_task_id": context.get("_task_id") or "",
+            "event": event,
+        }
+
     async def _send_media_analysis_feedback(self, ai_assistant: Any, media_type: str):
         if not ai_assistant or not hasattr(ai_assistant, "send_text"):
             return
 
-        media_label = "图片" if media_type == "image" else "视频"
-        if media_type == "video":
-            feedback = f"正在分析{media_label}内容，可能需要一点时间，请稍等。"
-        else:
-            feedback = f"正在分析{media_label}内容，请稍等。"
-
         try:
-            await ai_assistant.send_text(feedback)
+            await ai_assistant.send_text("这段视频还需要一点时间，我会看完再回复。")
         except Exception:
             pass
 
@@ -44,6 +60,7 @@ class VisionToolMixin(VisionApiMixin):
         media_url: str,
         prompt: str,
         describe_func: Callable[[str, str | None], Awaitable[str]],
+        request_context: Dict[str, Any] | None = None,
     ) -> str:
         required_methods = (
             "build_media_description_key",
@@ -54,8 +71,15 @@ class VisionToolMixin(VisionApiMixin):
         normalized_prompt = (prompt or "").strip()
         prompt_value = normalized_prompt or None
 
+        async def _describe():
+            result = await describe_func(media_url, prompt_value)
+            if not result or str(result).startswith(("❌", "识别失败", "分析失败", "视频分析失败", "图片分析失败",
+                                                     "视频识别失败", "图片识别失败", "未找到可在线", "无法识别")):
+                raise ValueError("本次媒体识别未取得可核实的内容。")
+            return result
+
         if not ai_assistant or not all(hasattr(ai_assistant, method) for method in required_methods):
-            return await describe_func(media_url, prompt_value)
+            return await _describe()
 
         task_key = ai_assistant.build_media_description_key(media_type, media_url, normalized_prompt)
         if hasattr(ai_assistant, "get_completed_media_description"):
@@ -67,29 +91,71 @@ class VisionToolMixin(VisionApiMixin):
         if pending_task:
             return await pending_task
 
+        if (
+            hasattr(ai_assistant, "media_description_submission_blocked")
+            and ai_assistant.media_description_submission_blocked(
+                task_key,
+                request_context=request_context,
+            )
+        ):
+            raise RuntimeError("上次媒体识别已中断，尚未取得结果；不会重复提交同一请求。")
+
         async def _runner():
-            return await describe_func(media_url, prompt_value)
+            try:
+                result = await _describe()
+            except Exception as exc:
+                marker = getattr(ai_assistant, "mark_media_description_failed", None)
+                if callable(marker):
+                    marker(task_key, exc)
+                raise
+            if hasattr(ai_assistant, "set_completed_media_description"):
+                try:
+                    ai_assistant.set_completed_media_description(
+                        task_key,
+                        result,
+                        media_type=media_type,
+                        media_id=media_id,
+                        prompt=normalized_prompt,
+                        request_context=request_context,
+                    )
+                except TypeError as exc:
+                    if "request_context" not in str(exc):
+                        raise
+                    ai_assistant.set_completed_media_description(
+                        task_key,
+                        result,
+                        media_type=media_type,
+                        media_id=media_id,
+                        prompt=normalized_prompt,
+                    )
+            return result
 
         task = asyncio.create_task(_runner(), name=f"vision_{media_type}_{media_id or 'media'}")
-        ai_assistant.set_pending_media_description_task(
-            task_key,
-            task,
-            media_type=media_type,
-            media_id=media_id,
-            prompt=normalized_prompt,
-        )
         try:
-            await self._send_media_analysis_feedback(ai_assistant, media_type)
-            result = await task
-            if hasattr(ai_assistant, "set_completed_media_description"):
-                ai_assistant.set_completed_media_description(
-                    task_key,
-                    result,
-                    media_type=media_type,
-                    media_id=media_id,
-                    prompt=normalized_prompt,
-                )
-            return result
+            ai_assistant.set_pending_media_description_task(
+                task_key,
+                task,
+                media_type=media_type,
+                media_id=media_id,
+                prompt=normalized_prompt,
+                request_context=request_context,
+            )
+        except TypeError as exc:
+            if "request_context" not in str(exc):
+                raise
+            ai_assistant.set_pending_media_description_task(
+                task_key,
+                task,
+                media_type=media_type,
+                media_id=media_id,
+                prompt=normalized_prompt,
+            )
+        try:
+            if media_type == "video":
+                done, _ = await asyncio.wait({task}, timeout=15)
+                if not done:
+                    await self._send_media_analysis_feedback(ai_assistant, media_type)
+            return await task
         finally:
             ai_assistant.clear_pending_media_description_task(task_key)
 
@@ -121,17 +187,25 @@ class VisionToolMixin(VisionApiMixin):
         prompt: str = "",
         **kwargs,
     ) -> Dict[str, Any]:
+        user_id = kwargs.get("target_user_id") or user_id
         avatar_url = await Group.get_user_img(user_id)
         if not prompt:
             prompt = "请描述这个QQ头像的内容，包括主要元素、风格、颜色等，不超过100字。"
         description = await self._describe_image_api(avatar_url, prompt)
+        desc_text = str(description or "").strip()
+        if not desc_text or desc_text.startswith(("图片识别失败", "未找到", "❌")):
+            return {
+                "success": False,
+                "message": desc_text or "头像识别失败。",
+                "data": {"user_id": user_id, "avatar_url": avatar_url},
+            }
         return {
             "success": True,
-            "message": description,
+            "message": desc_text,
             "data": {
                 "user_id": user_id,
                 "avatar_url": avatar_url,
-                "description": description,
+                "description": desc_text,
             },
         }
 
@@ -182,13 +256,21 @@ class VisionToolMixin(VisionApiMixin):
             media_url=image_url,
             prompt=prompt,
             describe_func=self._describe_image_api,
+            request_context=self._media_request_context(
+                group_id=group_id,
+                user_id=user_id,
+                kwargs=kwargs,
+            ),
         )
+        desc_text = str(description or "").strip()
+        if not desc_text or desc_text.startswith(("图片识别失败", "未找到", "❌")):
+            return {"success": False, "message": desc_text or "图片识别失败。"}
         return {
             "success": True,
-            "message": description,
+            "message": desc_text,
             "data": {
                 "image_id": image_id,
-                "description": description,
+                "description": desc_text,
             },
         }
 
@@ -239,33 +321,36 @@ class VisionToolMixin(VisionApiMixin):
             media_url=video_url,
             prompt=prompt,
             describe_func=self._describe_video_api,
+            request_context=self._media_request_context(
+                group_id=group_id,
+                user_id=user_id,
+                kwargs=kwargs,
+            ),
         )
+        desc_text = str(description or "").strip()
+        if not desc_text or desc_text.startswith(("视频识别失败", "未找到", "❌")):
+            return {"success": False, "message": desc_text or "视频识别失败。"}
         return {
             "success": True,
-            "message": description,
+            "message": desc_text,
             "data": {
                 "video_id": video_id,
-                "description": description,
+                "description": desc_text,
             },
         }
 
     @ai_tool(
         name="generate_image",
-        desc="根据文字描述生成图片。当用户请求画图、生成图片、创作图像时使用此工具。不可以用文字代替画图糊弄用户！",
+        desc="只有本轮明确要求画图或重画才调用。评价、抱怨、询问原因、讨论改法不代表要求重新生成。忠实保留构图、风格和语气，不擅自强化。",
         parameters={
             "type": "object",
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "图片描述提示词，用英文描述效果更好。例如：'A cute cat sitting on a sofa' 或 'A beautiful sunset over the ocean'",
+                    "description": "忠实表达用户的画面要求。按上下文理解比喻和网络用语，不擅自增加恐怖元素、死亡情节、人物动作或场景。",
                 }
             },
             "required": ["prompt"],
-        },
-        gate={
-            "user_keywords": ["画图", "生成图片", "生成一张", "画一张", "画一个", "画一幅", "画个", "帮我画", "绘制", "作图", "出图"],
-            "assistant_keywords": ["画图", "图片", "生成图片", "出图", "帮你画", "我来画", "画好"],
-            "system_prompt": "检测到用户请求画图，但助手回复中仍在谈论“画图/图片/生成”等关键词却没有实际出图。必须调用 generate_image 工具并返回真实结果，禁止用文字敷衍。",
         },
         category="vision",
         triggers=["画图", "生成图片", "画一张", "创作图像", "帮我画"],
@@ -290,8 +375,75 @@ class VisionToolMixin(VisionApiMixin):
         return await submit_image_job(
             self.group, user_id=user_id, self_id=kwargs.get('self_id') or self.group.self_id,
             message_id=kwargs.get('message_id', 0), prompt=prompt, charge_key=charge[1],
+            request_text=(context.get('service_config') or {}).get('_conversation_user_text') or context.get('message'),
             generate=self._generate_image_api, submission=context.setdefault('_image_submission', {}),
         )
+
+    @ai_tool(
+        name="get_image_generation_progress",
+        desc="查询本次画图任务的真实状态和大致剩余时间。用户询问“还要多久”或确认进度时调用；不得重新生成或编造百分比。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "message_id": {"type": "integer", "description": "最初画图请求的消息ID，可选；不填则查询当前用户最近的画图任务"},
+            },
+            "required": [],
+        },
+        category="vision",
+        triggers=["还要多久", "画好了吗", "进度", "画到哪"],
+    )
+    async def get_image_generation_progress_core(
+        self,
+        user_id: int,
+        group_id: int,
+        message_id: int = 0,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        from .image_jobs import get_image_job_progress
+
+        context = kwargs.get("_tool_context") or {}
+        target_message_id = int(message_id or 0)
+        self_id = int(kwargs.get("self_id") or context.get("self_id") or self.group.self_id)
+        job = get_image_job_progress(
+            self_id=self_id,
+            group_id=int(group_id),
+            user_id=int(user_id),
+            message_id=target_message_id,
+        )
+        if not job:
+            return {
+                "success": False,
+                "message": "当前没有找到与这条请求对应的画图任务。",
+            }
+        provider_model = str(job.get("provider_model") or "")
+        elapsed = max(0.0, time.time() - float(job.get("started_at") or time.time()))
+        estimate = estimate_call(
+            provider_model or "unknown",
+            "image_generation",
+            cold_start=600,
+            maximum=1800,
+        )
+        remaining = None
+        if estimate.get("known"):
+            remaining = {
+                "low": max(0.0, float(estimate["low"]) - elapsed),
+                "high": max(0.0, float(estimate["high"]) - elapsed),
+            }
+        return {
+            "success": True,
+            "message": "已读取同一画图任务的真实状态，不会重新生成。",
+            "data": {
+                "job_id": job.get("job_id"),
+                "status": job.get("status"),
+                "provider_status": job.get("provider_status"),
+                "provider_model": provider_model,
+                "elapsed_seconds": round(elapsed, 1),
+                "remaining_estimate": remaining,
+                "samples": estimate.get("samples", 0),
+                "estimate_known": bool(estimate.get("known")),
+                "deadline": job.get("deadline"),
+            },
+        }
 
 
 __all__ = ["VisionToolMixin"]

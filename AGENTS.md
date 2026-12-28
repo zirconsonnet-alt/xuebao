@@ -260,3 +260,7 @@
 Current Spec Kit feature: `004-governance-bot-closure`.
 For implementation context, read `specs/004-governance-bot-closure/plan.md`.
 <!-- SPECKIT END -->
+
+## 游戏与普通聊天改进决策
+
+继续本批游戏与普通聊天改进前，先读 `docs/planning-artifacts/game-chat-decisions-20261117.md`。该文档合并本次最初 14 项反馈、历轮冻结决定、排查证据和待确认事项。当前仍在讨论阶段；冻结不等于已经实现，不得用“继续”替代待确认选择，也不得把普通聊天窗口或分段机制套用到游戏、指令和功能操作响应。

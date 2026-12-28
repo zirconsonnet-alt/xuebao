@@ -95,7 +95,7 @@ def test_group_user_message_uses_sender_inline_identity_without_member_lookup(mo
 
     assert bot.calls == 0
     assert "[群消息]" in message_text
-    assert "发送者：训豹师" in message_text
+    assert "发送者：◇ 训豹师" in message_text
     assert "昵称：寻宝士" in message_text
     assert "QQ：654321" in message_text
     assert "群角色：群主" in message_text
@@ -142,11 +142,11 @@ def test_group_user_message_falls_back_to_cached_member_lookup(monkeypatch) -> N
     second_message = asyncio.run(assistant._build_user_message(second_event, {"group_mode": True}))
 
     assert bot.calls == 1
-    assert "发送者：训豹师" in first_message
+    assert "发送者：◇ 训豹师" in first_message
     assert "群角色：管理员" in first_message
     assert "回复内容：上一条塔罗牌" in first_message
     assert "内容：第一条消息" in first_message
-    assert "发送者：训豹师" in second_message
+    assert "发送者：◇ 训豹师" in second_message
     assert "内容：第二条消息" in second_message
 
 

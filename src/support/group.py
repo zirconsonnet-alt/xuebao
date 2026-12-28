@@ -15,14 +15,71 @@ from nonebot.adapters.onebot.v11 import GroupRequestEvent, Message, MessageEvent
 
 from .cache_cleanup import cleanup_group_temp_cache
 from .db import GroupDatabase, SqliteMemberStatsRepository, SqliteTopicRepository
+from .reputation import format_reputation_name, reputation_title
 
 _GROUP_MEMBER_INFO_CACHE_TTL_SECONDS = 60.0
 _GROUP_MEMBER_INFO_CACHE: Dict[tuple[int, int], tuple[float, Dict[str, Any]]] = {}
+_GROUP_REPUTATION_CACHE_TTL_SECONDS = 60.0
+_GROUP_REPUTATION_CACHE: Dict[tuple[int, int], tuple[float, int]] = {}
 _GROUP_ROLE_NAME_MAP = {
     "owner": "群主",
     "admin": "管理员",
     "member": "成员",
 }
+
+
+def _get_group_reputation(group_id: int, user_id: int) -> int:
+    key = (int(group_id), int(user_id))
+    now = time.monotonic()
+    cached = _GROUP_REPUTATION_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    db = None
+    try:
+        db = GroupDatabase(int(group_id))
+        score = db.get_balance(
+            user_id=int(user_id),
+            currency="honor",
+        )
+    except Exception:
+        score = cached[1] if cached else 0
+    finally:
+        if db is not None:
+            try:
+                db.conn.close()
+            except Exception:
+                pass
+    _GROUP_REPUTATION_CACHE[key] = (
+        now + _GROUP_REPUTATION_CACHE_TTL_SECONDS,
+        int(score),
+    )
+    return int(score)
+
+async def upload_group_attachment(bot, group_id, path, name, *, folder=None):
+    """本地 cache 不与 NapCat 共享。上传前仅暂存到该群已共享的 data 临时目录。"""
+    import asyncio
+    import shutil
+    import tempfile
+
+    params = {"group_id": group_id, "name": name}
+    if folder is not None:
+        params["folder"] = folder
+    source = Path(path)
+    cache = Path("cache").resolve()
+    if not source.is_absolute() or not source.is_relative_to(cache):
+        # NapCat 返回的远端文件名、共享路径或 URL 由原连接端处理。
+        return await bot.upload_group_file(file=str(path), **params)
+    resolved = source.resolve(strict=True)
+    if not resolved.is_relative_to(cache) or not resolved.is_file():
+        raise ValueError("没有可上传的本地缓存文件")
+    directory = GroupStorage().ensure_group_dirs(group_id)["temp_path"].resolve()
+    if not directory.is_relative_to(Path("data/group_management").resolve() / str(group_id)):
+        raise ValueError("上传临时目录不属于当前群")
+    with tempfile.TemporaryDirectory(dir=directory, prefix="upload-") as stage:
+        target = Path(stage) / ("attachment" + resolved.suffix)
+        await asyncio.to_thread(shutil.copyfile, resolved, target)
+        return await bot.upload_group_file(file=str(target), **params)
+
 
 class GroupStorage:
     def __init__(self, base_dir: Path | str = "data/group_management"):
@@ -65,6 +122,31 @@ async def wait_for(time, block: bool = True):
     @waiter(waits=["message"], keep_session=True, block=block)
     async def _(event: MessageEvent):
         return event.get_message().extract_plain_text().strip()
+
+    return await _.wait(timeout=time, default=False)
+
+
+async def wait_for_scoped(
+    time,
+    *,
+    group_id,
+    user_id,
+    self_id=None,
+    choices=None,
+):
+    from nonebot_plugin_waiter import waiter
+    @waiter(waits=["message"], keep_session=True, block=False)
+    async def _(event: MessageEvent):
+        if self_id is not None and str(getattr(event, 'self_id', '')) != str(self_id):
+            return
+        if int(getattr(event, 'group_id', 0) or 0) != int(group_id):
+            return
+        if int(getattr(event, 'user_id', 0) or 0) != int(user_id):
+            return
+        text = event.get_message().extract_plain_text().strip()
+        if choices is not None and text not in choices:
+            return
+        return text
 
     return await _.wait(timeout=time, default=False)
 
@@ -232,10 +314,18 @@ async def get_group_member_identity(*args: Any) -> Dict[str, Any]:
     normalized_user_id = int(member_info.get("user_id") or user_id or 0)
     display_name = str(member_info.get("card") or member_info.get("nickname") or f"QQ:{normalized_user_id}")
     nickname = str(member_info.get("nickname") or display_name)
+    reputation_score = _get_group_reputation(group_id, normalized_user_id)
+    displayed_reputation_title = reputation_title(reputation_score)
+    display_name = format_reputation_name(
+        display_name,
+        reputation_score,
+    )
     role_code = str(member_info.get("role") or "member").strip().lower() or "member"
     return {
         "user_id": normalized_user_id,
         "display_name": display_name,
+        "reputation_score": reputation_score,
+        "reputation_title": displayed_reputation_title,
         "nickname": nickname,
         "card": str(member_info.get("card") or ""),
         "role_code": role_code,
@@ -258,7 +348,11 @@ async def get_name_by_id(group_id: int, user_id: int):
         group_id=group_id,
         user_id=user_id,
     )
-    return user_info.get("card") or user_info.get("nickname", "Unknown User")
+    name = user_info.get("card") or user_info.get("nickname", "Unknown User")
+    return format_reputation_name(
+        name,
+        _get_group_reputation(group_id, user_id),
+    )
 
 
 def _get_card_field(card_data: Dict[str, Any], *keys: str, default: Any = "") -> Any:
@@ -391,10 +485,19 @@ async def run_flow(group: Any, flow: dict, _cleanup=None) -> None:
 
         timeout = flow.get("timeout", 60)
         if cleanup is not None:
-            selected = await cleanup.wait_event(timeout=timeout)
+            from src.services.menu_navigation import menu_choice
+            def accepted(ev):
+                value = ev.get_message().extract_plain_text().strip()
+                return value in routes or menu_choice(value) in {*routes, "退出"}
+            selected = await cleanup.wait_event(timeout=timeout, accept=accepted)
             response = selected.get_message().extract_plain_text().strip() if selected is not None else None
         else:
             response = await wait_for(timeout)
+        if cleanup and response and selected is not None:
+            if response.strip() not in routes:
+                response = menu_choice(response)
+            if response in routes or response == "退出":
+                await cleanup.consume(selected, purpose="choice")
         if not response or response.strip().lower() == "退出":
             await group.send_msg("❌ 已取消")
             return
@@ -451,7 +554,9 @@ class NoneBotGroupGateway:
             return None
 
     @classmethod
-    def _bridge_ai_output(cls, group_id: int, message: Any, message_result: Any = None) -> None:
+    def _bridge_ai_output(
+        cls, group_id: int, message: Any, message_result: Any = None, *, self_id: Any = None
+    ) -> None:
         try:
             from src.services._ai.message_bridge import record_group_output
 
@@ -459,6 +564,7 @@ class NoneBotGroupGateway:
                 group_id,
                 message,
                 message_id=cls._extract_message_id(message_result),
+                self_id=self_id,
             )
         except Exception:
             return
@@ -479,10 +585,11 @@ class NoneBotGroupGateway:
         rendered_message = build_group_message(msg, at_user_id=at_user_id)
         from .tool_delivery import quoted_message
         rendered_message = quoted_message(rendered_message)
-        message_result = await self._bot().send_group_msg(group_id=group_id, message=rendered_message)
-        self._bridge_ai_output(group_id, rendered_message, message_result)
+        bot = self._bot()
+        message_result = await bot.send_group_msg(group_id=group_id, message=rendered_message)
+        self._bridge_ai_output(group_id, rendered_message, message_result, self_id=bot.self_id)
         from .tool_delivery import record_delivery
-        record_delivery(message_result)
+        record_delivery(message_result, message=rendered_message)
         return message_result
 
     async def delete_msg(self, message_id: int) -> None:
@@ -504,12 +611,13 @@ class NoneBotGroupGateway:
         return await self._bot().get_group_member_list(group_id=group_id)
 
     async def send_forward_msg(self, group_id: int, nodes: Any) -> None:
-        message_result = await self._bot().send_forward_msg(
+        bot = self._bot()
+        message_result = await bot.send_forward_msg(
             message_type="group",
             group_id=group_id,
             messages=nodes,
         )
-        self._bridge_ai_output(group_id, nodes, message_result)
+        self._bridge_ai_output(group_id, nodes, message_result, self_id=bot.self_id)
 
     async def set_group_add(
         self,
@@ -541,7 +649,7 @@ class NoneBotGroupGateway:
         await self._bot().delete_group_file(group_id=group_id, file_id=file_id, busid=busid)
 
     async def upload_file(self, group_id: int, path: str, name: str, folder_id: str) -> None:
-        await self._bot().upload_group_file(group_id=group_id, file=path, name=name, folder=folder_id)
+        await upload_group_attachment(self._bot(), group_id, path, name, folder=folder_id)
 
     async def move_file(
         self,
@@ -593,16 +701,18 @@ class NoneBotGroupGateway:
         count: int,
         message_seq: Optional[int] = None,
     ) -> Dict[str, Any]:
-        payloads = []
         if message_seq is not None:
-            payloads.append({"group_id": group_id, "message_seq": message_seq, "count": count})
-        payloads.extend(
-            [
-                {"group_id": group_id, "count": count},
-                {"group_id": group_id, "message_seq": 0, "count": count},
-                {"group_id": group_id, "message_seq": -1, "count": count},
-            ]
-        )
+            return await self._bot().call_api(
+                "get_group_msg_history",
+                group_id=group_id,
+                message_seq=message_seq,
+                count=count,
+            )
+        payloads = [
+            {"group_id": group_id, "count": count},
+            {"group_id": group_id, "message_seq": 0, "count": count},
+            {"group_id": group_id, "message_seq": -1, "count": count},
+        ]
         last_error = None
         for payload in payloads:
             try:
@@ -949,19 +1059,19 @@ class GroupContextFactory:
         from threading import Lock
 
         self._lock = Lock()
-        self._contexts: Dict[int, GroupContext] = {}
+        self._contexts: Dict[tuple[int, str | None], GroupContext] = {}
 
     def get_group(self, group_id: int, self_id: Any | None = None) -> GroupContext:
+        bot_key = str(self_id) if self_id not in (None, "") else None
+        key = (int(group_id), bot_key)
         with self._lock:
-            if group_id not in self._contexts:
-                self._contexts[group_id] = GroupContext(
+            context = self._contexts.get(key)
+            if context is None:
+                context = GroupContext(
                     group_id,
-                    gateway=NoneBotGroupGateway(preferred_self_id=self_id),
+                    gateway=NoneBotGroupGateway(preferred_self_id=bot_key),
                 )
-            context = self._contexts[group_id]
-            gateway = getattr(context, "gateway", None)
-            if self_id not in (None, "") and hasattr(gateway, "set_preferred_self_id"):
-                gateway.set_preferred_self_id(self_id)
+                self._contexts[key] = context
             return context
 
     def all_groups(self) -> Iterable[GroupContext]:

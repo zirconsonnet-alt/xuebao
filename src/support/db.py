@@ -9,10 +9,13 @@ from pprint import pprint
 import secrets
 import sqlite3
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
+from .affinity import AFFINITY_INITIAL, normalize_affinity
 from .core import Activities, MemberStatsRepository, TopicRepository
+from .reputation import REPUTATION_MAX
 
 
 _SQLITE_NOW_EXPR = "datetime('now', 'localtime')"
@@ -510,6 +513,26 @@ class AIAssistantStateDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_assistant_configs_scope
                     ON assistant_configs (scope_type, scope_id);
+
+                CREATE TABLE IF NOT EXISTS authorization_pending (
+                    directory_key TEXT PRIMARY KEY,
+                    scope_key TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_authorization_pending_scope
+                    ON authorization_pending (scope_key);
+
+                CREATE TABLE IF NOT EXISTS authorization_consumed (
+                    authorization_key TEXT PRIMARY KEY,
+                    consumed_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS requirement_states (
+                    task_id TEXT PRIMARY KEY,
+                    state_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
             """
             )
 
@@ -541,6 +564,125 @@ class AIAssistantStateDatabase:
                     config_json = excluded.config_json,
                     updated_at = CURRENT_TIMESTAMP""",
                 (scope_type, int(scope_id), payload),
+            )
+
+    def save_authorization_pending(
+        self,
+        directory_key: str,
+        scope_key: str,
+        payload: Dict[str, Any],
+        updated_at: float,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO authorization_pending (
+                    directory_key, scope_key, payload_json, updated_at
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(directory_key) DO UPDATE SET
+                    scope_key = excluded.scope_key,
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at""",
+                (
+                    str(directory_key),
+                    str(scope_key),
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    float(updated_at),
+                ),
+            )
+
+    def list_authorization_pending(self, scope_key: Optional[str] = None) -> List[Dict[str, Any]]:
+        query = "SELECT directory_key, payload_json FROM authorization_pending"
+        params: tuple[Any, ...] = ()
+        if scope_key is not None:
+            query += " WHERE scope_key = ?"
+            params = (str(scope_key),)
+        query += " ORDER BY updated_at DESC"
+        with self.conn:
+            rows = self.conn.execute(query, params).fetchall()
+        result = []
+        for row in rows:
+            try:
+                value = json.loads(row["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                value = {}
+            result.append({"entry_key": row["directory_key"], "value": value})
+        return result
+
+    def delete_authorization_pending(self, directory_key: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM authorization_pending WHERE directory_key = ?",
+                (str(directory_key),),
+            )
+
+    def reserve_authorization_consumed(self, authorization_key: str, consumed_at: float) -> bool:
+        with self.conn:
+            cursor = self.conn.execute(
+                "INSERT OR IGNORE INTO authorization_consumed "
+                "(authorization_key, consumed_at) VALUES (?, ?)",
+                (str(authorization_key), float(consumed_at)),
+            )
+            return cursor.rowcount == 1
+
+    def is_authorization_consumed(self, authorization_key: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM authorization_consumed WHERE authorization_key = ?",
+            (str(authorization_key),),
+        ).fetchone()
+        return row is not None
+
+    def get_requirement_state(self, task_id: str) -> Dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT state_json FROM requirement_states WHERE task_id = ?",
+            (str(task_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            value = json.loads(row["state_json"] or "{}")
+        except json.JSONDecodeError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    def list_requirement_states(self, limit: int = 100) -> List[Dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT task_id, state_json, updated_at FROM requirement_states "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        result = []
+        for row in rows:
+            try:
+                value = json.loads(row["state_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(value, dict):
+                continue
+            result.append({
+                "task_id": str(row["task_id"]),
+                "state": value,
+                "updated_at": float(row["updated_at"] or 0),
+            })
+        return result
+
+    def upsert_requirement_state(
+        self,
+        task_id: str,
+        state: Dict[str, Any],
+        updated_at: float,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO requirement_states (task_id, state_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    state_json = excluded.state_json,
+                    updated_at = excluded.updated_at""",
+                (
+                    str(task_id),
+                    json.dumps(state or {}, ensure_ascii=False),
+                    float(updated_at),
+                ),
             )
 
     def close(self) -> None:
@@ -614,6 +756,31 @@ class _EmbeddedGroupDatabase:
                     proposer_id INTEGER NOT NULL REFERENCES members(member_id),
                     created_time DATETIME DEFAULT CURRENT_TIMESTAMP
                 );
+                CREATE TABLE IF NOT EXISTS topic_action_snapshots (
+                    topic_id INTEGER PRIMARY KEY
+                        REFERENCES topics(topic_id),
+                    action_type TEXT NOT NULL,
+                    action_label TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    target_id INTEGER NOT NULL DEFAULT 0,
+                    content TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    duration_seconds INTEGER NOT NULL DEFAULT 0,
+                    parameters_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'voting'
+                        CHECK (
+                            status IN (
+                                'voting', 'executed', 'failed',
+                                'rejected', 'cancelled', 'stale'
+                            )
+                        ),
+                    execution_message TEXT NOT NULL DEFAULT '',
+                    executed_at DATETIME,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS idx_topic_action_snapshots_status
+                    ON topic_action_snapshots (status, created_at);
                 CREATE TABLE IF NOT EXISTS service_configs (
                     service_name TEXT PRIMARY KEY,
                     config_json TEXT NOT NULL,
@@ -700,12 +867,172 @@ class _EmbeddedGroupDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_points_ledger_user_currency_created
                     ON points_ledger (user_id, currency, created_at);
+                CREATE TABLE IF NOT EXISTS member_legacies (
+                    legacy_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    group_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    event_key TEXT NOT NULL UNIQUE,
+                    points INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'claimed')),
+                    claimed_by INTEGER,
+                    claimed_at DATETIME,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS idx_member_legacies_pending
+                    ON member_legacies (status, created_at, legacy_id);
+                CREATE TABLE IF NOT EXISTS reputation_invite_rewards (
+                    reward_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    inviter_id INTEGER NOT NULL,
+                    invitee_id INTEGER NOT NULL UNIQUE,
+                    due_at REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (
+                            status IN (
+                                'pending', 'rewarded', 'capped',
+                                'invalid', 'failed'
+                            )
+                        ),
+                    failure_reason TEXT NOT NULL DEFAULT '',
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    awarded_at DATETIME
+                );
+                CREATE INDEX IF NOT EXISTS idx_reputation_invite_due
+                    ON reputation_invite_rewards (status, due_at);
+                CREATE TABLE IF NOT EXISTS community_terms (
+                    term_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    status TEXT NOT NULL DEFAULT 'active'
+                        CHECK (
+                            status IN (
+                                'active', 'review', 'election', 'ended'
+                            )
+                        ),
+                    started_at REAL NOT NULL,
+                    ends_at REAL NOT NULL,
+                    review_ends_at REAL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS community_admins (
+                    term_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    seat INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active'
+                        CHECK (
+                            status IN (
+                                'active', 'frozen', 'temporary_revoked',
+                                'removed'
+                            )
+                        ),
+                    dispute_ends_at REAL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (term_id, user_id)
+                );
+                CREATE TABLE IF NOT EXISTS community_term_supporters (
+                    term_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (term_id, user_id)
+                );
+                CREATE TABLE IF NOT EXISTS community_nominations (
+                    term_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (term_id, user_id)
+                );
+                CREATE TABLE IF NOT EXISTS community_elections (
+                    election_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    term_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'voting'
+                        CHECK (status IN ('voting', 'finished', 'cancelled')),
+                    starts_at REAL NOT NULL,
+                    ends_at REAL NOT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    finished_at DATETIME
+                );
+                CREATE TABLE IF NOT EXISTS community_election_candidates (
+                    election_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    position INTEGER NOT NULL,
+                    PRIMARY KEY (election_id, user_id)
+                );
+                CREATE TABLE IF NOT EXISTS community_election_ballots (
+                    election_id INTEGER NOT NULL,
+                    voter_id INTEGER NOT NULL,
+                    candidate_id INTEGER NOT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (election_id, voter_id)
+                );
+                CREATE TABLE IF NOT EXISTS community_disputes (
+                    dispute_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    term_id INTEGER NOT NULL,
+                    admin_id INTEGER NOT NULL,
+                    action_type TEXT NOT NULL,
+                    target_id INTEGER NOT NULL,
+                    duration_seconds INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active'
+                        CHECK (
+                            status IN (
+                                'active', 'resolved', 'confirmed',
+                                'revoked'
+                            )
+                        ),
+                    ends_at REAL NOT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    resolved_at DATETIME
+                );
+                CREATE TABLE IF NOT EXISTS community_dispute_supporters (
+                    dispute_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (dispute_id, user_id)
+                );
+                CREATE TABLE IF NOT EXISTS join_review_requests (
+                    request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    requester_id INTEGER NOT NULL,
+                    request_flag TEXT NOT NULL UNIQUE,
+                    sub_type TEXT NOT NULL DEFAULT 'add',
+                    display_name TEXT NOT NULL DEFAULT '',
+                    comment TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (
+                            status IN (
+                                'pending', 'voting', 'approved',
+                                'rejected', 'expired'
+                            )
+                        ),
+                    notification_message_id INTEGER,
+                    notification_expires_at REAL NOT NULL,
+                    vote_ends_at REAL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS idx_join_review_notification
+                    ON join_review_requests (notification_message_id, status);
                 CREATE TABLE IF NOT EXISTS sign_in_records (
                     group_id INTEGER NOT NULL,
                     user_id INTEGER NOT NULL,
                     sign_date TEXT NOT NULL,
                     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (group_id, user_id, sign_date)
+                );
+                CREATE TABLE IF NOT EXISTS member_affinity (
+                    group_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    score INTEGER NOT NULL DEFAULT 50
+                        CHECK (score >= 0 AND score <= 100),
+                    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (group_id, user_id)
+                );
+                CREATE TABLE IF NOT EXISTS affinity_events (
+                    group_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    event_date TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    delta INTEGER NOT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (group_id, user_id, event_date, event_type)
                 );
                 CREATE TABLE IF NOT EXISTS topic_create_requests (
                     group_id INTEGER NOT NULL,
@@ -1516,6 +1843,120 @@ class _EmbeddedGroupDatabase:
                 topics.append(topic)
             return topics
 
+    def create_topic_action_snapshot(
+        self,
+        *,
+        topic_id: int,
+        proposal,
+    ) -> bool:
+        with self.conn:
+            cursor = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO topic_action_snapshots (
+                    topic_id, action_type, action_label, summary,
+                    target_id, content, reason, duration_seconds,
+                    parameters_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(topic_id),
+                    str(proposal.action_type),
+                    str(proposal.label),
+                    str(proposal.summary),
+                    int(proposal.target_id),
+                    str(proposal.content),
+                    str(proposal.reason),
+                    int(proposal.duration_seconds),
+                    proposal.parameters_json(),
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def get_topic_action_snapshot(
+        self,
+        topic_id: int,
+    ) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute(
+            """
+            SELECT topic_id, action_type, action_label, summary,
+                   target_id, content, reason, duration_seconds,
+                   parameters_json, status, execution_message,
+                   executed_at, created_at, updated_at
+            FROM topic_action_snapshots
+            WHERE topic_id=?
+            """,
+            (int(topic_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        keys = (
+            "topic_id", "action_type", "action_label", "summary",
+            "target_id", "content", "reason", "duration_seconds",
+            "parameters_json", "status", "execution_message",
+            "executed_at", "created_at", "updated_at",
+        )
+        return dict(zip(keys, row))
+
+    def set_topic_action_status(
+        self,
+        *,
+        topic_id: int,
+        status: str,
+        message: str = "",
+    ) -> bool:
+        if status not in {
+            "voting", "executed", "failed",
+            "rejected", "cancelled", "stale",
+        }:
+            raise ValueError("invalid topic action status")
+        executed_at = (
+            _SQLITE_NOW_EXPR if status in {"executed", "failed"} else "NULL"
+        )
+        with self.conn:
+            cursor = self.conn.execute(
+                f"""
+                UPDATE topic_action_snapshots
+                SET status=?, execution_message=?,
+                    executed_at={executed_at},
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE topic_id=?
+                """,
+                (str(status), str(message or ""), int(topic_id)),
+            )
+            return cursor.rowcount == 1
+
+    def list_topic_action_snapshots(
+        self,
+        *,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        cursor = self.conn.execute(
+            """
+            SELECT s.topic_id, s.action_type, s.action_label, s.summary,
+                   s.target_id, s.content, s.reason, s.duration_seconds,
+                   s.status, s.execution_message, s.executed_at,
+                   s.created_at, t.proposer_id
+            FROM topic_action_snapshots s
+            JOIN topics t ON t.topic_id = s.topic_id
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM engagement_events e
+                WHERE e.group_id = ?
+                  AND e.domain_type = 'topic'
+                  AND e.subject_id = CAST(s.topic_id AS TEXT)
+                  AND e.action = 'repealed'
+            )
+            ORDER BY s.topic_id DESC
+            LIMIT ?
+            """,
+            (self.group_id, max(1, int(limit))),
+        )
+        columns = [column[0] for column in cursor.description]
+        return [
+            dict(zip(columns, row))
+            for row in cursor.fetchall()
+        ]
+
     def get_participants_by_activity_id(self, activity_id: int) -> List[int]:
         with self.conn:
             cursor = self.conn.execute(
@@ -1641,6 +2082,22 @@ class _EmbeddedGroupDatabase:
         except sqlite3.IntegrityError:
             return False
 
+    def get_ledger_entry(self, *, idempotency_key: str) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute(
+            """SELECT ledger_id, group_id, user_id, currency, delta, reason,
+                      ref_type, ref_id, idempotency_key, created_at
+            FROM points_ledger
+            WHERE idempotency_key = ?""",
+            (idempotency_key,),
+        ).fetchone()
+        if not row:
+            return None
+        keys = (
+            "ledger_id", "group_id", "user_id", "currency", "delta",
+            "reason", "ref_type", "ref_id", "idempotency_key", "created_at",
+        )
+        return dict(zip(keys, row))
+
     def get_balance(self, *, user_id: int, currency: str) -> int:
         with self.conn:
             cursor = self.conn.execute(
@@ -1651,6 +2108,470 @@ class _EmbeddedGroupDatabase:
             )
             row = cursor.fetchone()
             return int(row[0] or 0)
+
+    def grant_reputation(
+        self,
+        *,
+        user_id: int,
+        amount: int,
+        reason: str,
+        ref_type: Optional[str] = None,
+        ref_id: Optional[str] = None,
+        idempotency_key: str,
+    ) -> Tuple[bool, int]:
+        normalized_amount = max(0, int(amount or 0))
+        with self.conn:
+            existing = self.conn.execute(
+                """
+                SELECT 1 FROM points_ledger
+                WHERE idempotency_key=?
+                """,
+                (str(idempotency_key),),
+            ).fetchone()
+            current = self.get_balance(
+                user_id=int(user_id),
+                currency="honor",
+            )
+            if existing or normalized_amount <= 0:
+                return bool(existing), current
+            if current >= REPUTATION_MAX:
+                return False, current
+            applied = min(
+                normalized_amount,
+                REPUTATION_MAX - current,
+            )
+            self.conn.execute(
+                """
+                INSERT INTO points_ledger (
+                    group_id, user_id, currency, delta, reason,
+                    ref_type, ref_id, idempotency_key
+                ) VALUES (?, ?, 'honor', ?, ?, ?, ?, ?)
+                """,
+                (
+                    self.group_id,
+                    int(user_id),
+                    int(applied),
+                    str(reason),
+                    ref_type,
+                    ref_id,
+                    str(idempotency_key),
+                ),
+            )
+            return True, current + applied
+
+    def create_reputation_invite_reward(
+        self,
+        *,
+        inviter_id: int,
+        invitee_id: int,
+        due_at: float,
+    ) -> bool:
+        with self.conn:
+            cursor = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO reputation_invite_rewards (
+                    inviter_id, invitee_id, due_at
+                ) VALUES (?, ?, ?)
+                """,
+                (
+                    int(inviter_id),
+                    int(invitee_id),
+                    float(due_at),
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def list_due_reputation_invite_rewards(
+        self,
+        *,
+        now: float,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        cursor = self.conn.execute(
+            """
+            SELECT reward_id, inviter_id, invitee_id, due_at, status
+            FROM reputation_invite_rewards
+            WHERE status='pending' AND due_at <= ?
+            ORDER BY due_at, reward_id
+            LIMIT ?
+            """,
+            (float(now), max(1, int(limit))),
+        )
+        columns = [column[0] for column in cursor.description]
+        return [
+            dict(zip(columns, row))
+            for row in cursor.fetchall()
+        ]
+
+    def count_daily_reputation_invite_rewards(
+        self,
+        *,
+        inviter_id: int,
+        local_date: str,
+    ) -> int:
+        row = self.conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM reputation_invite_rewards
+            WHERE inviter_id=?
+              AND status='rewarded'
+              AND date(awarded_at)=?
+            """,
+            (int(inviter_id), str(local_date)),
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def finish_reputation_invite_reward(
+        self,
+        *,
+        reward_id: int,
+        status: str,
+        reason: str = "",
+    ) -> bool:
+        if status not in {"rewarded", "capped", "invalid", "failed"}:
+            raise ValueError("invalid reputation invite reward status")
+        awarded_at = (
+            _SQLITE_NOW_EXPR if status == "rewarded" else "NULL"
+        )
+        with self.conn:
+            cursor = self.conn.execute(
+                f"""
+                UPDATE reputation_invite_rewards
+                SET status=?, failure_reason=?, awarded_at={awarded_at}
+                WHERE reward_id=? AND status='pending'
+                """,
+                (str(status), str(reason or ""), int(reward_id)),
+            )
+            return cursor.rowcount == 1
+
+    def get_member_profile_name(self, user_id: int) -> str:
+        row = self.conn.execute(
+            """
+            SELECT card, nickname
+            FROM member_profiles
+            WHERE user_id=?
+            """,
+            (int(user_id),),
+        ).fetchone()
+        if not row:
+            return ""
+        return str(row[0] or row[1] or "").strip()
+
+    def create_member_legacy(
+        self,
+        *,
+        user_id: int,
+        display_name: str,
+        event_key: str,
+    ) -> Optional[Dict[str, Any]]:
+        with self.conn:
+            existing = self.conn.execute(
+                "SELECT legacy_id FROM member_legacies WHERE event_key=?",
+                (str(event_key),),
+            ).fetchone()
+            if existing is not None:
+                return None
+            balance = self.conn.execute(
+                """
+                SELECT COALESCE(SUM(delta), 0)
+                FROM points_ledger
+                WHERE group_id=? AND user_id=? AND currency='points'
+                """,
+                (self.group_id, int(user_id)),
+            ).fetchone()
+            points = max(0, int(balance[0] or 0))
+            self.conn.execute(
+                "INSERT OR IGNORE INTO members (member_id) VALUES (?)",
+                (int(user_id),),
+            )
+            cursor = self.conn.execute(
+                """
+                INSERT INTO member_legacies (
+                    group_id, user_id, display_name, event_key, points
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    self.group_id,
+                    int(user_id),
+                    str(display_name or f"QQ {user_id}"),
+                    str(event_key),
+                    points,
+                ),
+            )
+            legacy_id = int(cursor.lastrowid)
+            if points:
+                self.conn.execute(
+                    """
+                    INSERT INTO points_ledger (
+                        group_id, user_id, currency, delta, reason,
+                        ref_type, ref_id, idempotency_key
+                    ) VALUES (?, ?, 'points', ?, 'member_legacy_escrow',
+                              'member_legacy', ?, ?)
+                    """,
+                    (
+                        self.group_id,
+                        int(user_id),
+                        -points,
+                        str(legacy_id),
+                        f"member_legacy_escrow:{self.group_id}:{event_key}",
+                    ),
+                )
+            return {
+                "legacy_id": legacy_id,
+                "user_id": int(user_id),
+                "display_name": str(display_name or f"QQ {user_id}"),
+                "points": points,
+            }
+
+    def has_pending_member_legacy(self) -> bool:
+        row = self.conn.execute(
+            """
+            SELECT 1 FROM member_legacies
+            WHERE status='pending'
+            LIMIT 1
+            """
+        ).fetchone()
+        return row is not None
+
+    def claim_member_legacy(
+        self,
+        *,
+        claimant_id: int,
+    ) -> Optional[Dict[str, Any]]:
+        with self.conn:
+            row = self.conn.execute(
+                """
+                SELECT legacy_id, user_id, display_name, points
+                FROM member_legacies
+                WHERE status='pending'
+                ORDER BY created_at, legacy_id
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                return None
+            legacy_id, former_user_id, display_name, points = row
+            cursor = self.conn.execute(
+                """
+                UPDATE member_legacies
+                SET status='claimed', claimed_by=?, claimed_at=CURRENT_TIMESTAMP
+                WHERE legacy_id=? AND status='pending'
+                """,
+                (int(claimant_id), int(legacy_id)),
+            )
+            if cursor.rowcount != 1:
+                return None
+            points = max(0, int(points or 0))
+            if points:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO members (member_id) VALUES (?)",
+                    (int(claimant_id),),
+                )
+                self.conn.execute(
+                    """
+                    INSERT INTO points_ledger (
+                        group_id, user_id, currency, delta, reason,
+                        ref_type, ref_id, idempotency_key
+                    ) VALUES (?, ?, 'points', ?, 'member_legacy_claim',
+                              'member_legacy', ?, ?)
+                    """,
+                    (
+                        self.group_id,
+                        int(claimant_id),
+                        points,
+                        str(legacy_id),
+                        f"member_legacy_claim:{self.group_id}:{legacy_id}",
+                    ),
+                )
+            return {
+                "legacy_id": int(legacy_id),
+                "former_user_id": int(former_user_id),
+                "display_name": str(display_name),
+                "points": points,
+                "claimant_id": int(claimant_id),
+                "claimant_balance": self.get_balance(
+                    user_id=claimant_id,
+                    currency="points",
+                ),
+            }
+
+    @staticmethod
+    def _join_review_dict(row) -> Optional[Dict[str, Any]]:
+        if row is None:
+            return None
+        keys = (
+            "request_id",
+            "requester_id",
+            "request_flag",
+            "sub_type",
+            "display_name",
+            "comment",
+            "status",
+            "notification_message_id",
+            "notification_expires_at",
+            "vote_ends_at",
+            "created_at",
+            "updated_at",
+        )
+        return dict(zip(keys, row))
+
+    def create_join_review_request(
+        self,
+        *,
+        requester_id: int,
+        request_flag: str,
+        sub_type: str,
+        display_name: str,
+        comment: str,
+        ttl_seconds: int = 24 * 60 * 60,
+        now: float | None = None,
+    ) -> Optional[Dict[str, Any]]:
+        current = time.time() if now is None else float(now)
+        with self.conn:
+            existing = self.conn.execute(
+                """
+                SELECT request_id, requester_id, request_flag, sub_type,
+                       display_name, comment, status,
+                       notification_message_id, notification_expires_at,
+                       vote_ends_at, created_at, updated_at
+                FROM join_review_requests
+                WHERE request_flag=?
+                """,
+                (str(request_flag),),
+            ).fetchone()
+            if existing is not None:
+                return self._join_review_dict(existing)
+            cursor = self.conn.execute(
+                """
+                INSERT INTO join_review_requests (
+                    requester_id, request_flag, sub_type, display_name,
+                    comment, notification_expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(requester_id),
+                    str(request_flag),
+                    str(sub_type or "add"),
+                    str(display_name or f"QQ {requester_id}"),
+                    str(comment or "")[:1000],
+                    current + max(1, int(ttl_seconds)),
+                ),
+            )
+            request_id = int(cursor.lastrowid)
+            row = self.conn.execute(
+                """
+                SELECT request_id, requester_id, request_flag, sub_type,
+                       display_name, comment, status,
+                       notification_message_id, notification_expires_at,
+                       vote_ends_at, created_at, updated_at
+                FROM join_review_requests
+                WHERE request_id=?
+                """,
+                (request_id,),
+            ).fetchone()
+            return self._join_review_dict(row)
+
+    def attach_join_review_notification(
+        self,
+        request_id: int,
+        notification_message_id: int,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE join_review_requests
+                SET notification_message_id=?, updated_at=CURRENT_TIMESTAMP
+                WHERE request_id=?
+                """,
+                (int(notification_message_id), int(request_id)),
+            )
+
+    def get_join_review_by_notification(
+        self,
+        notification_message_id: int,
+    ) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute(
+            """
+            SELECT request_id, requester_id, request_flag, sub_type,
+                   display_name, comment, status,
+                   notification_message_id, notification_expires_at,
+                   vote_ends_at, created_at, updated_at
+            FROM join_review_requests
+            WHERE notification_message_id=?
+            ORDER BY request_id DESC
+            LIMIT 1
+            """,
+            (int(notification_message_id),),
+        ).fetchone()
+        return self._join_review_dict(row)
+
+    def claim_join_review_for_vote(
+        self,
+        *,
+        notification_message_id: int,
+        vote_duration_seconds: int,
+        now: float | None = None,
+    ) -> Optional[Dict[str, Any]]:
+        current = time.time() if now is None else float(now)
+        with self.conn:
+            row = self.conn.execute(
+                """
+                SELECT request_id, requester_id, request_flag, sub_type,
+                       display_name, comment, status,
+                       notification_message_id, notification_expires_at,
+                       vote_ends_at, created_at, updated_at
+                FROM join_review_requests
+                WHERE notification_message_id=?
+                ORDER BY request_id DESC
+                LIMIT 1
+                """,
+                (int(notification_message_id),),
+            ).fetchone()
+            review = self._join_review_dict(row)
+            if review is None:
+                return None
+            if review["status"] != "pending":
+                return None
+            if current >= float(review["notification_expires_at"]):
+                self.conn.execute(
+                    """
+                    UPDATE join_review_requests
+                    SET status='expired', updated_at=CURRENT_TIMESTAMP
+                    WHERE request_id=? AND status='pending'
+                    """,
+                    (review["request_id"],),
+                )
+                review["status"] = "expired"
+                return review
+            vote_ends_at = current + max(1, int(vote_duration_seconds))
+            cursor = self.conn.execute(
+                """
+                UPDATE join_review_requests
+                SET status='voting', vote_ends_at=?, updated_at=CURRENT_TIMESTAMP
+                WHERE request_id=? AND status='pending'
+                """,
+                (vote_ends_at, review["request_id"]),
+            )
+            if cursor.rowcount != 1:
+                return self.get_join_review_by_notification(
+                    notification_message_id
+                )
+            review["status"] = "voting"
+            review["vote_ends_at"] = vote_ends_at
+            return review
+
+    def finish_join_review_request(self, request_id: int, status: str) -> None:
+        if status not in {"approved", "rejected", "expired"}:
+            raise ValueError("invalid join review status")
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE join_review_requests
+                SET status=?, updated_at=CURRENT_TIMESTAMP
+                WHERE request_id=?
+                """,
+                (str(status), int(request_id)),
+            )
 
     def apply_points_cost(
         self,
@@ -1738,6 +2659,73 @@ class _EmbeddedGroupDatabase:
             )
         return self.get_points_refund(user_id=user_id, idempotency_key=idempotency_key)
 
+    def get_affinity_score(self, *, user_id: int) -> int:
+        row = self.conn.execute(
+            """SELECT score
+            FROM member_affinity
+            WHERE group_id = ? AND user_id = ?""",
+            (self.group_id, int(user_id)),
+        ).fetchone()
+        return normalize_affinity(row[0] if row else AFFINITY_INITIAL)
+
+    def set_affinity_score(self, *, user_id: int, score: int) -> int:
+        normalized = normalize_affinity(score)
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO member_affinity (
+                    group_id, user_id, score, updated_at
+                ) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(group_id, user_id) DO UPDATE SET
+                    score = excluded.score,
+                    updated_at = CURRENT_TIMESTAMP""",
+                (self.group_id, int(user_id), normalized),
+            )
+        return normalized
+
+    def grant_daily_interaction_affinity(
+        self,
+        *,
+        user_id: int,
+        event_date: str,
+        amount: int = 1,
+    ) -> Tuple[int, bool]:
+        normalized_amount = max(0, int(amount or 0))
+        event_type = "daily_interaction"
+        with self.conn:
+            existing_event = self.conn.execute(
+                """SELECT 1
+                FROM affinity_events
+                WHERE group_id = ? AND user_id = ?
+                  AND event_date = ? AND event_type = ?""",
+                (self.group_id, int(user_id), str(event_date), event_type),
+            ).fetchone()
+            current = self.get_affinity_score(user_id=user_id)
+            if existing_event or normalized_amount <= 0:
+                return current, False
+            updated = normalize_affinity(current + normalized_amount)
+            self.conn.execute(
+                """INSERT INTO affinity_events (
+                    group_id, user_id, event_date, event_type, delta
+                ) VALUES (?, ?, ?, ?, ?)""",
+                (
+                    self.group_id,
+                    int(user_id),
+                    str(event_date),
+                    event_type,
+                    updated - current,
+                ),
+            )
+            self.conn.execute(
+                """INSERT INTO member_affinity (
+                    group_id, user_id, score, updated_at
+                ) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(group_id, user_id) DO UPDATE SET
+                    score = excluded.score,
+                    updated_at = CURRENT_TIMESTAMP""",
+                (self.group_id, int(user_id), updated),
+            )
+        return updated, True
+
     def reserve_sign_in(self, *, user_id: int, sign_date: str) -> bool:
         try:
             with self.conn:
@@ -1750,6 +2738,15 @@ class _EmbeddedGroupDatabase:
             return True
         except sqlite3.IntegrityError:
             return False
+
+    def has_sign_in(self, *, user_id: int, sign_date: str) -> bool:
+        row = self.conn.execute(
+            """SELECT 1
+            FROM sign_in_records
+            WHERE group_id = ? AND user_id = ? AND sign_date = ?""",
+            (self.group_id, int(user_id), str(sign_date)),
+        ).fetchone()
+        return row is not None
 
     def create_topic_and_charge(
         self,
@@ -1970,13 +2967,28 @@ class _EmbeddedGroupDatabase:
             return [row[0] for row in cursor.fetchall()]
 
     def get_all_activities(self) -> List[int]:
+        from src.support.timezone import BOT_TIMEZONE
+
+        now = datetime.now(BOT_TIMEZONE)
         with self.conn:
-            cursor = self.conn.execute(
-                "SELECT activity_id FROM activities "
-                "WHERE status = 'active' "
-                "AND strftime('%Y-%m-%dT%H:%M:%f', datetime('now', 'localtime')) BETWEEN start_time AND end_time"
-            )
-            return [row[0] for row in cursor.fetchall()]
+            rows = self.conn.execute(
+                "SELECT activity_id, start_time, end_time FROM activities "
+                "WHERE status = 'active'"
+            ).fetchall()
+        active = []
+        for activity_id, raw_start, raw_end in rows:
+            try:
+                start = datetime.fromisoformat(str(raw_start))
+                end = datetime.fromisoformat(str(raw_end))
+            except (TypeError, ValueError):
+                continue
+            if start.tzinfo is None:
+                start = start.replace(tzinfo=BOT_TIMEZONE)
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=BOT_TIMEZONE)
+            if start <= now <= end:
+                active.append(int(activity_id))
+        return active
 
     def update_application_field(self, application_id: int, field: str, value):
         if field not in _APPLICATION_MUTABLE_FIELDS:

@@ -39,6 +39,10 @@ SERVICE_CLASS_IMPORTS: dict[Services, tuple[str, str]] = {
     Services.Resolver: ("src.services.resolver", "ResolverService"),
     Services.Audio2Midi: ("src.services.audio2midi", "Audio2MidiService"),
     Services.Suno: ("src.services.suno", "SunoService"),
+    Services.Farm: ("src.services.farm", "FarmService"),
+    Services.WhoIsSpy: ("src.services.who_is_spy", "WhoIsSpyService"),
+    Services.LogicBingo: ("src.services.logic_bingo", "LogicBingoService"),
+    Services.Wordle: ("src.services.wordle", "WordleService"),
 }
 
 

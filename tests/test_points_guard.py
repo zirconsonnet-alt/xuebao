@@ -43,6 +43,9 @@ class DummyPointsDB:
         self.balance = balance
         self.calls = []
 
+    def get_balance(self, **kwargs):
+        return self.balance
+
     def apply_points_cost(self, **kwargs):
         self.calls.append(dict(kwargs))
         return self.allowed, self.balance, False

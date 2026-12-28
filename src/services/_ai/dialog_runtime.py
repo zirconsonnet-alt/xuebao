@@ -8,14 +8,15 @@ import nonebot
 from nonebot.adapters.onebot.v11 import ActionFailed, Message, MessageSegment
 from nonebot_plugin_alconna import UniMessage
 
-from src.support.core import ServerType, TTSType, make_dict, process_text, tool_registry
+from src.support.core import ServerType, TTSType, make_dict, process_text
 from src.support.group import wait_for
 
 from .common import (
     BASE_MENU_ITEMS,
+    CHARACTER_SWITCHING_ENABLED,
+    LOCKED_CHARACTER_NAME,
     MenuItem,
     RANDOM_ACTIONS,
-    _default_excluded_tool_names,
     _strip_model_thought,
     config,
 )
@@ -54,6 +55,7 @@ class AIAssistantDialogRuntimeMixin:
             message,
             message_result=message_result,
             remember_only=remember_only,
+            self_id=getattr(self, "bot_self_id", None),
         )
 
     def _record_group_audio_output(
@@ -74,27 +76,41 @@ class AIAssistantDialogRuntimeMixin:
             markers=["[语音]"],
             message_result=message_result,
             remember_only=remember_only,
+            self_id=getattr(self, "bot_self_id", None),
         )
 
     def _bind_runtime_bot(self, bot: Any = None):
         if bot is not None:
             self._runtime_bot = bot
+            bot_self_id = str(getattr(bot, "self_id", "") or "")
+            if not getattr(self, "bot_self_id", "") or not bot_self_id or self.bot_self_id == bot_self_id:
+                self._runtime_bot_self_id = bot_self_id
 
     def _get_runtime_bot(self, bot: Any = None):
         if bot is not None:
             self._runtime_bot = bot
             return bot
 
+        try:
+            bots = nonebot.get_bots()
+        except Exception:
+            bots = {}
+        assigned = str(getattr(self, "bot_self_id", "") or getattr(self, "_runtime_bot_self_id", "") or "")
+        if assigned and assigned in bots:
+            self._runtime_bot = bots[assigned]
+            self._runtime_bot_self_id = assigned
+            return self._runtime_bot
+
         runtime_bot = getattr(self, "_runtime_bot", None)
         if runtime_bot is not None:
-            return runtime_bot
-
-        bots = nonebot.get_bots()
+            if not assigned or str(getattr(runtime_bot, "self_id", "") or "") == assigned:
+                return runtime_bot
         if not bots:
             return None
 
         runtime_bot = next(iter(bots.values()))
         self._runtime_bot = runtime_bot
+        self._runtime_bot_self_id = str(getattr(runtime_bot, "self_id", "") or "")
         return runtime_bot
 
     async def send_text(
@@ -258,6 +274,8 @@ class AIAssistantDialogRuntimeMixin:
             return await self.send_text(display_text, at_user_id=at_user_id, record_history=record_history)
 
     async def switch_character(self, target_name: str) -> bool:
+        if not CHARACTER_SWITCHING_ENABLED or target_name != LOCKED_CHARACTER_NAME:
+            return False
         return await self._with_conversation_lock(self._switch_character_now, target_name)
 
     async def _with_conversation_lock(self, action, *args):
@@ -301,8 +319,16 @@ class AIAssistantDialogRuntimeMixin:
                不要因为群聊历史里出现过图片、表情包或聊天背景中带了图片引用，就主动调用图片描述工具。
             3) 用户目标明确属于工具能力范围时，必须调用对应工具。
 
-            可用工具如下：
-            {tool_registry.get_tools_prompt(exclude_tool_names=list(_default_excluded_tool_names))}
+            【工具目录按需加载】
+            - 业务工具按类别分层存放：先根据用户意图判断属于哪一类，调用 open_tool_category 打开对应类别，
+              或调用 search_tools 用自然语言搜索；下一轮请求会带上该类别的完整工具定义，再直接调用业务工具。
+            - 不要因为当前请求里暂时看不到某项业务工具就回答“没有这个能力”，先打开可能相关的类别或搜索。
+            - open_tool_category 和 search_tools 只负责查找/加载工具，不直接回复用户。
+
+            【游戏常用术语】
+            “牢大”指猎人；“傻豹”指白痴；“猎豹人”指狼人；“训豹师”指预言家；
+            “乌云盖雪”指女巫；“黑豹”指骑士。它们只是项目内称呼，不表示当前对局状态；
+            回答平衡性或规则问题时按对应角色理解，需要具体对局信息时再查询实际规则或记录。
 
             现在开始工作。
         """
@@ -316,11 +342,14 @@ class AIAssistantDialogRuntimeMixin:
             self.msg_list[0] = new_msg
 
     async def set_nickname(self):
-        await self.send_text("您想用什么昵称来召唤我呢？")
-        new_nickname = await wait_for(10)
-        if new_nickname:
-            self.nickname = new_nickname
-            await self.send_text("嗯嗯，明白了！随时来找我玩哦~")
+        from nonebot.matcher import current_bot
+        from src.services.local_interactions import change_private_setting
+        await self.send_text("想用什么小名召唤我？")
+        event = await self._private_menu_input()
+        if event:
+            name = event.get_message().extract_plain_text().strip()
+            if name not in {"退出", "取消", "算了"}:
+                await change_private_setting(current_bot.get(), event, self, ("nickname", name))
 
     async def clear_conversation(self):
         return await self._with_conversation_lock(self._clear_conversation_now)
@@ -334,9 +363,14 @@ class AIAssistantDialogRuntimeMixin:
             state.window = None
             state.save('recent', [])
             state.save('tasks', [])
+        clear_private = getattr(self, "clear_private_history", None)
+        if callable(clear_private):
+            clear_private()
         await self.send("呜呜，头好痛...")
 
     async def switch_character_menu(self):
+        if not CHARACTER_SWITCHING_ENABLED:
+            return
         await self.send_text(f"可用的人格如下：\n{'，'.join(self.get_character_names())}。")
         target_name = await wait_for(10)
         if target_name:
@@ -379,23 +413,49 @@ class AIAssistantDialogRuntimeMixin:
                 lines.append(f"*{item.key}.{item.label}：{status}；")
             else:
                 lines.append(f"*{item.key}.{item.label}。")
-        lines.append("输入序号，修改对应设置！")
+        lines.append("可回复序号或直接说要改什么。")
         lines.append(random.choice(RANDOM_ACTIONS))
         return "\n".join(lines)
 
-    async def _handle_menu_response(self, response: str):
-        for item in self._get_menu_items():
-            if response == item.key and item.action:
-                method = getattr(self, item.action, None)
-                if method:
-                    await method()
+    async def _private_menu_input(self, titles=()):
+        from nonebot.adapters.onebot.v11 import PrivateMessageEvent
+        from nonebot.matcher import current_event
+        from nonebot_plugin_waiter import waiter
+        from src.services.menu_navigation import menu_choice
+        origin = current_event.get()
+
+        @waiter(waits=["message"], block=True)
+        async def receive(event: PrivateMessageEvent):
+            if (event.self_id, event.user_id) != (origin.self_id, origin.user_id):
                 return
+            message = event.get_message()
+            text = message.extract_plain_text().strip()
+            if not text or text.startswith("/") or any(seg.type != "text" for seg in message):
+                return
+            if not titles:
+                return event
+            choice = menu_choice(text.removeprefix("修改"), titles)
+            if choice in {item.key for item in self._get_menu_items()} or choice == "退出":
+                return event, choice
+
+        return await receive.wait(timeout=10, default=None)
 
     async def text_menu(self):
+        from nonebot.matcher import current_bot
+        from src.services.local_interactions import change_private_setting
         await self.send_text(self._build_menu_text())
-        response = await wait_for(10)
-        if response:
-            await self._handle_menu_response(response)
+        items = self._get_menu_items()
+        response = await self._private_menu_input([item.label for item in items])
+        if not response:
+            return
+        event, choice = response
+        for item in items:
+            if choice == item.key and item.action:
+                if item.action == "clear_conversation":
+                    await change_private_setting(current_bot.get(), event, self, ("clear", None))
+                else:
+                    await getattr(self, item.action)()
+                return
 
 
 class AIAssistantBaseRuntimeMixin(

@@ -9,6 +9,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 
+def test_bundled_basicpitch_weights_exist() -> None:
+    path = REPO_ROOT / "src" / "services" / "_audio2midi" / "nmp.pth"
+    assert path.is_file()
+    assert path.stat().st_size == 75374
+
+
 def test_audio2midi_tool_returns_clear_failure_when_dependency_unavailable(monkeypatch) -> None:
     import bot  # noqa: F401
 

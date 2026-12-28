@@ -36,9 +36,9 @@ WHAT_DRINK_PATTERN = re.compile(
     r"^(/)?[今|明|后]?[天|日]?(早|中|晚)?(上|午|餐|饭|夜宵|宵夜)喝(什么|啥|点啥)$"
 )
 VIEW_ALL_PATTERN = re.compile(r"^(/)?查[看|寻]?全部(菜[单|品]|饮[料|品])$")
-VIEW_PATTERN = re.compile(r"^(/)?查[看|寻]?(菜[单|品]|饮[料|品])[\s]?(.*)?$")
-ADD_PATTERN = re.compile(r"^(/)?添[加]?(菜[品|单]|饮[品|料])[\s]?(.*)?$")
-DELETE_PATTERN = re.compile(r"^(/)?删[除]?(菜[品|单]|饮[品|料])[\s]?(.*)?$")
+VIEW_PATTERN = re.compile(r"^(?:雪豹[，, ]*)?(?:请|帮我|给我|我想)*(/)?查[看|寻]?(菜[单|品]|饮[料|品])[\s]?(.*)?$")
+ADD_PATTERN = re.compile(r"^(?:雪豹[，, ]*)?(?:请|帮我|给我|我想)*(/)?添[加]?(菜[品|单]|饮[品|料])[\s]?(.*)?$")
+DELETE_PATTERN = re.compile(r"^(?:雪豹[，, ]*)?(?:请|帮我|给我|我想)*(/)?删[除]?(菜[品|单]|饮[品|料])[\s]?(.*)?$")
 
 _last_recommend_time = 0
 _user_count: dict[str, int] = {}
@@ -332,6 +332,7 @@ class WhateatService(BaseService):
                     event.group_id,
                     history_summary,
                     message_result=message_result,
+                    self_id=event.self_id,
                 )
             except Exception:
                 pass
@@ -497,6 +498,14 @@ class WhateatService(BaseService):
             return
 
         path = _eat_path() if raw_type in {"菜品", "菜单"} else _drink_path()
+        from src.support.authorization import confirm
+        from .operations import admin
+        if not name or any(c in name for c in ("/", "\\", ":")):
+            return await self.group.send_msg("菜品名称无效。")
+        if not await confirm(self.group, event, "添加公共菜品或饮料", f"{raw_type} · {name} · 图片消息 {image_event.message_id}"):
+            return
+        if not await admin(self.group, event) and str(event.user_id) not in nonebot.get_driver().config.superusers:
+            return
         path.mkdir(parents=True, exist_ok=True)
         save_path = path / f"{name}.jpg"
         try:
@@ -533,13 +542,24 @@ class WhateatService(BaseService):
             name = response.strip()
 
         path = _eat_path() if raw_type in {"菜单", "菜品"} else _drink_path()
+        if not name or any(c in name for c in ("/", "\\", ":")):
+            return await self.group.send_msg("菜品名称无效。")
         candidates = [path / f"{name}.jpg", path / f"{name}.png"]
         target = next((item for item in candidates if item.exists()), None)
         if target is None:
             await self.group.send_msg(f"不存在该{raw_type}，请检查下菜单再重试吧")
             return
 
+        from src.support.authorization import confirm
+        from .operations import admin
+        version = target.stat().st_mtime_ns
+        if not await confirm(self.group, event, "删除公共菜品或饮料", f"{raw_type} · {target.name}"):
+            return
+        if not await admin(self.group, event) and str(event.user_id) not in nonebot.get_driver().config.superusers:
+            return
         try:
+            if target.stat().st_mtime_ns != version:
+                return await self.group.send_msg("菜品已更新，请重新确认。")
             os.remove(target)
         except OSError:
             await self.group.send_msg(f"不存在该{raw_type}，请检查下菜单再重试吧")

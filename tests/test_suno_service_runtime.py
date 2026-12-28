@@ -8,7 +8,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 
-def test_suno_generate_music_tool_uploads_group_file_result(tmp_path) -> None:
+def test_suno_generate_music_tool_uploads_group_file_result(tmp_path, monkeypatch) -> None:
     import bot  # noqa: F401
 
     suno_module = importlib.import_module("src.services.suno")
@@ -18,6 +18,7 @@ def test_suno_generate_music_tool_uploads_group_file_result(tmp_path) -> None:
 
     async def _send_msg(message):
         captured["messages"].append(message)
+        return {"message_id": 111}
 
     service = service_cls.__new__(service_cls)
     service.group = SimpleNamespace(send_msg=_send_msg)
@@ -75,6 +76,13 @@ def test_suno_generate_music_tool_uploads_group_file_result(tmp_path) -> None:
         }
 
     service._generate_music_request = _fake_generate_music_request
+    from src.services._ai import conversation_state
+    from unittest.mock import Mock
+    state = Mock()
+    monkeypatch.setattr(conversation_state, "get_conversation_state", lambda group, bot: state)
+    source = SimpleNamespace(user_id=456, self_id=99, message_id=12)
+    service._remember_music(source, "尚未上传", {"data": {"uploaded": False}})
+    state.complete_media.assert_not_called()
 
     result = asyncio.run(
         service.generate_music_tool(
@@ -82,12 +90,17 @@ def test_suno_generate_music_tool_uploads_group_file_result(tmp_path) -> None:
             group_id=123,
             prompt="一首带有夜色感的钢琴纯音乐",
             make_instrumental=True,
+            _tool_context={"event": source, "message": "雪豹，帮我写一首夜色钢琴曲"},
         )
     )
 
     assert result["success"] is True
     assert result["data"]["uploaded"] is True
     assert result["data"]["file_name"] == "夜色钢琴曲.mp3"
+    state.complete_media.assert_called_once_with(
+        user_id=456, message_id=12, response_id=111, kind="音乐",
+        request="雪豹，帮我写一首夜色钢琴曲", reply="音乐已上传到群文件：夜色钢琴曲.mp3",
+    )
     assert captured["messages"], "应当向群里发送生成结果"
     assert "已上传到群文件：夜色钢琴曲.mp3" in str(captured["messages"][0])
     assert captured["uploads"] == [(str(tmp_path / "night_piano.mp3"), "夜色钢琴曲.mp3")]

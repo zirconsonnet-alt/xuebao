@@ -1,9 +1,14 @@
 import asyncio
 import importlib
 import os.path
+import shutil
+import time
+import uuid
+from pathlib import Path
 from functools import wraps
+from html import unescape
 from typing import cast, Iterable, Union
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote, urljoin
 
 from nonebot import get_driver, on_command
 from nonebot.adapters.onebot.v11 import Message, Event, Bot, MessageSegment, GROUP_ADMIN, GROUP_OWNER
@@ -19,7 +24,11 @@ from .constants import COMMON_HEADER, URL_TYPE_CODE_DICT, DOUYIN_VIDEO, GENERAL_
     BILIBILI_HEADER, NETEASE_API_CN, NETEASE_TEMP_API, VIDEO_MAX_MB, \
     WEIBO_SINGLE_INFO, KUGOU_TEMP_API
 from .core.acfun import parse_url, download_m3u8_videos, parse_m3u8, merge_ac_file_to_mp4
-from .core.bili23 import download_b_file, merge_file_to_mp4
+from .core.bili23 import (
+    convert_file_to_mp4,
+    download_b_file,
+    merge_file_to_mp4,
+)
 from .core.common import *
 from .core.tiktok import generate_x_bogus_url, dou_transfer_other
 from .core.weibo import mid2id
@@ -70,12 +79,178 @@ resolver_proxy: str = getattr(global_config, "resolver_proxy", "http://127.0.0.1
 IS_OVERSEA: bool = bool(getattr(global_config, "is_oversea", False))
 # 哔哩哔哩限制的最大视频时长（默认8分钟），单位：秒
 VIDEO_DURATION_MAXIMUM: int = int(getattr(global_config, "video_duration_maximum", 480))
+RESOLVER_SHARED_VIDEO_DIR = Path(
+    os.getenv(
+        "RESOLVER_SHARED_VIDEO_DIR",
+        str(Path.cwd() / "data" / "resolver" / "shared"),
+    )
+).resolve()
 # 全局解析内容控制
 GLOBAL_RESOLVE_CONTROLLER: list = split_and_strip(str(getattr(global_config, "global_resolve_controller", "[]")), ",")
 # 哔哩哔哩的 SESSDATA
 BILI_SESSDATA: str = str(getattr(global_config, "bili_sessdata", ""))
 # 构建哔哩哔哩的Credential
 credential = Credential(sessdata=BILI_SESSDATA)
+
+
+def _normalize_shared_text(raw_text: str) -> str:
+    text = unescape(unquote(str(raw_text or "")))
+    return (
+        text.replace("\\\\/", "/")
+        .replace("\\/", "/")
+        .replace('\\"', '"')
+        .replace("\\u002F", "/")
+        .replace("\\u002f", "/")
+        .replace("\\u003A", ":")
+        .replace("\\u003a", ":")
+        .replace("\\u0026", "&")
+    )
+
+
+def normalize_bilibili_target(raw_text: str) -> str:
+    text = _normalize_shared_text(raw_text)
+    short_match = re.search(
+        r"https?://(?:b23\.tv|bili2233\.cn)/"
+        r"[A-Za-z\d._?%&+\-=\/#]+",
+        text,
+        re.IGNORECASE,
+    )
+    if short_match:
+        short_url = short_match.group(0).rstrip("),，。；;]}")
+        current_url = short_url
+        for _attempt in range(3):
+            try:
+                response = httpx.get(
+                    current_url,
+                    headers=BILIBILI_HEADER,
+                    follow_redirects=False,
+                    timeout=15,
+                )
+            except Exception:
+                break
+            location = unescape(str(response.headers.get("location") or "")).strip()
+            if location:
+                candidate = urljoin(current_url, location)
+                video_match = re.search(
+                    r"https?://(?:m\.|www\.)?bilibili\.com/video/[^?\s\"']+",
+                    candidate,
+                    re.IGNORECASE,
+                )
+                if video_match:
+                    return video_match.group(0)
+                if "b23.tv" in candidate or "bili2233.cn" in candidate:
+                    current_url = candidate
+                    continue
+                return candidate
+            response_text = _normalize_shared_text(response.text[:20000])
+            embedded_match = re.search(
+                r"https?://(?:m\.|www\.)?bilibili\.com/video/"
+                r"[A-Za-z\d]+(?:[?][^\s\"'<>]*)?",
+                response_text,
+                re.IGNORECASE,
+            )
+            if embedded_match:
+                return unescape(embedded_match.group(0))
+            break
+        return current_url
+    url_match = re.search(
+        r"https?://(?:m\.|www\.|space\.|live\.)?bilibili\.com/"
+        r"[A-Za-z\d._?%&+\-=\/#]*",
+        text,
+        re.IGNORECASE,
+    )
+    if url_match:
+        return url_match.group(0).rstrip("),，。；;]}")
+    bv_match = re.search(r"BV[0-9A-Za-z]{10}", text)
+    if bv_match:
+        return f"https://www.bilibili.com/video/{bv_match.group(0)}"
+    return ""
+
+
+def _bilibili_stream_urls(item: dict) -> list[str]:
+    urls: list[str] = []
+
+    def append(value) -> None:
+        if isinstance(value, str):
+            normalized = value.strip()
+            if normalized and normalized not in urls:
+                urls.append(normalized)
+        elif isinstance(value, (list, tuple)):
+            for nested in value:
+                append(nested)
+
+    for key in ("base_url", "baseUrl", "url", "backup_url", "backupUrl"):
+        append(item.get(key))
+    return urls
+
+
+def select_bilibili_media_stream_candidates(
+    download_url_data: dict,
+) -> tuple[list[str], list[str], list[str]]:
+    payload = download_url_data if isinstance(download_url_data, dict) else {}
+    dash = payload.get("dash") if isinstance(payload.get("dash"), dict) else {}
+
+    videos = [
+        item
+        for item in dash.get("video", [])
+        if isinstance(item, dict) and _bilibili_stream_urls(item)
+    ]
+    audios = [
+        item
+        for item in dash.get("audio", [])
+        if isinstance(item, dict) and _bilibili_stream_urls(item)
+    ]
+    if videos:
+        videos.sort(
+            key=lambda item: (
+                str(item.get("codecs") or "").lower().startswith("avc1"),
+                int(item.get("codecid") or 0) == 7,
+                int(item.get("id") or 0),
+                int(item.get("bandwidth") or 0),
+            ),
+            reverse=True,
+        )
+    if audios:
+        audios.sort(
+            key=lambda item: (
+                int(item.get("id") or 0),
+                int(item.get("bandwidth") or 0),
+            ),
+            reverse=True,
+        )
+
+    video_urls: list[str] = []
+    for item in videos:
+        for url in _bilibili_stream_urls(item):
+            if url not in video_urls:
+                video_urls.append(url)
+    audio_urls: list[str] = []
+    for item in audios:
+        for url in _bilibili_stream_urls(item):
+            if url not in audio_urls:
+                audio_urls.append(url)
+
+    durls = payload.get("durl") if isinstance(payload.get("durl"), list) else []
+    direct_urls: list[str] = []
+    for item in durls:
+        if isinstance(item, dict):
+            for url in _bilibili_stream_urls(item):
+                if url not in direct_urls:
+                    direct_urls.append(url)
+    return video_urls, audio_urls, direct_urls
+
+
+def select_bilibili_media_streams(
+    download_url_data: dict,
+) -> tuple[str, str, str]:
+    video_urls, audio_urls, direct_urls = (
+        select_bilibili_media_stream_candidates(download_url_data)
+    )
+    return (
+        video_urls[0] if video_urls else "",
+        audio_urls[0] if audio_urls else "",
+        direct_urls[0] if direct_urls else "",
+    )
 
 
 class _ResolverRuntimeResponder:
@@ -266,26 +441,10 @@ async def bilibili(bot: Bot, event: Event) -> None:
     :return:
     """
     # 消息
-    url: str = str(event.message).strip()
-    # 正则匹配
-    url_reg = r"(http:|https:)\/\/(space|www|live).bilibili.com\/[A-Za-z\d._?%&+\-=\/#]*"
-    b_short_rex = r"(https?://(?:b23\.tv|bili2233\.cn)/[A-Za-z\d._?%&+\-=\/#]+)"
-    # BV处理
-    if re.match(r'^BV[1-9a-zA-Z]{10}$', url):
-        url = 'https://www.bilibili.com/video/' + url
-    # 处理短号、小程序问题
-    if "b23.tv" in url or "bili2233.cn" in url or "QQ小程序" in url:
-        b_short_match = re.search(b_short_rex, url.replace("\\", ""))
-        if not b_short_match:
-            return
-        b_short_url = b_short_match.group(0)
-        resp = httpx.get(b_short_url, headers=BILIBILI_HEADER, follow_redirects=True)
-        url: str = str(resp.url)
-    else:
-        url_match = re.search(url_reg, url)
-        if not url_match:
-            return
-        url = url_match.group(0)
+    url = normalize_bilibili_target(str(event.message))
+    if not url:
+        await bili23.send("没有从分享内容中识别到可解析的 B 站视频链接。")
+        return
     # ===============发现解析的是动态，转移一下===============
     if ('t.bilibili.com' in url or '/opus' in url) and BILI_SESSDATA != '':
         # 去除多余的参数
@@ -353,7 +512,11 @@ async def bilibili(bot: Bot, event: Event) -> None:
         await bili23.send(make_node_segment(bot.self_id, favs))
         return
     # 获取视频信息
-    video_id = re.search(r"video\/[^\?\/ ]+", url)[0].split('/')[1]
+    video_match = re.search(r"video/([^?/\s]+)", url, re.IGNORECASE)
+    if not video_match:
+        await bili23.send("B站链接已识别，但无法从中提取视频编号。")
+        return
+    video_id = video_match.group(1)
     v = video.Video(video_id, credential=credential)
     video_info = await v.get_info()
     if video_info is None:
@@ -389,21 +552,83 @@ async def bilibili(bot: Bot, event: Event) -> None:
     # 获取下载链接
     logger.info(page_num)
     download_url_data = await v.get_download_url(page_index=page_num)
-    detecter = VideoDownloadURLDataDetecter(download_url_data)
-    streams = detecter.detect_best_streams()
-    video_url, audio_url = streams[0].url, streams[1].url
+    video_urls, audio_urls, direct_urls = (
+        select_bilibili_media_stream_candidates(download_url_data)
+    )
+    if direct_urls:
+        for direct_url in direct_urls:
+            if await auto_video_send(event, direct_url):
+                return
+        await bili23.send("B站视频发送失败。")
+        return
+    if not video_urls:
+        await bili23.send("B站视频下载地址获取失败，未找到可用媒体流。")
+        return
     # 下载视频和音频
     path = os.getcwd() + "/" + video_id
+    output_path = f"{path}-res.mp4"
+    await bili23.send(
+        f"已识别 B 站视频，开始下载：{video_info.get('title') or video_id}"
+    )
     try:
-        await asyncio.gather(
-            download_b_file(video_url, f"{path}-video.m4s", logger.info),
-            download_b_file(audio_url, f"{path}-audio.m4s", logger.info))
-        await merge_file_to_mp4(f"{path}-video.m4s", f"{path}-audio.m4s", f"{path}-res.mp4")
+        downloads = [
+            asyncio.create_task(
+                download_b_file(
+                    video_urls,
+                    f"{path}-video.m4s",
+                    logger.info,
+                ),
+                name=f"bilibili_video_{video_id}",
+            )
+        ]
+        if audio_urls:
+            downloads.append(
+                asyncio.create_task(
+                    download_b_file(
+                        audio_urls,
+                        f"{path}-audio.m4s",
+                        logger.info,
+                    ),
+                    name=f"bilibili_audio_{video_id}",
+                )
+            )
+        try:
+            await asyncio.gather(*downloads)
+        except BaseException:
+            for task in downloads:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*downloads, return_exceptions=True)
+            raise
+        if audio_urls:
+            merged = await merge_file_to_mp4(
+                f"{path}-video.m4s",
+                f"{path}-audio.m4s",
+                output_path,
+            )
+        else:
+            merged = await convert_file_to_mp4(
+                f"{path}-video.m4s",
+                output_path,
+            )
+        if not merged or not os.path.exists(output_path):
+            await bili23.send(
+                "视频下载完成，但 ffmpeg 合并或转码失败，请检查服务器 ffmpeg。"
+            )
+            return
+    except Exception as exc:
+        logger.exception(f"B站视频下载失败 video_id={video_id}: {exc}")
+        await bili23.send(
+            "B站视频下载失败，可能是网络、Cookie、视频权限或接口限制。"
+        )
+        return
     finally:
         remove_res = remove_files([f"{path}-video.m4s", f"{path}-audio.m4s"])
         logger.info(remove_res)
     # 发送出去
-    await auto_video_send(event, f"{path}-res.mp4")
+    sent = await auto_video_send(event, output_path)
+    if not sent:
+        await bili23.send("视频已下载，但发送到群聊失败。")
 
 
 @resolve_handler
@@ -964,11 +1189,13 @@ def make_node_segment(user_id, segments: Union[MessageSegment, List]) -> Union[
                                       content=Message(segments))
 
 
-def _record_group_ai_output(group_id: int, message, message_result=None) -> None:
+def _record_group_ai_output(group_id: int, message, message_result=None, *, self_id=None) -> None:
     try:
         from src.services._ai.message_bridge import record_group_output
 
-        record_group_output(group_id, message, message_result=message_result)
+        record_group_output(
+            group_id, message, message_result=message_result, self_id=self_id,
+        )
     except Exception:
         return
 
@@ -984,7 +1211,9 @@ async def send_forward_both(bot: Bot, event: Event, segments: Union[MessageSegme
     if isinstance(event, GroupMessageEvent):
         message_result = await bot.send_group_forward_msg(group_id=event.group_id,
                                                           messages=segments)
-        _record_group_ai_output(event.group_id, segments, message_result)
+        _record_group_ai_output(
+            event.group_id, segments, message_result, self_id=event.self_id,
+        )
     else:
         await bot.send_private_forward_msg(user_id=event.user_id,
                                            messages=segments)
@@ -1002,7 +1231,9 @@ async def send_both(bot: Bot, event: Event, segments: MessageSegment) -> None:
         message = Message(segments)
         message_result = await bot.send_group_msg(group_id=event.group_id,
                                                   message=message)
-        _record_group_ai_output(event.group_id, message, message_result)
+        _record_group_ai_output(
+            event.group_id, message, message_result, self_id=event.self_id,
+        )
     elif isinstance(event, PrivateMessageEvent):
         await bot.send_private_msg(user_id=event.user_id,
                                    message=Message(segments))
@@ -1019,10 +1250,20 @@ async def upload_both(bot: Bot, event: Event, file_path: str, name: str) -> None
     """
     if isinstance(event, GroupMessageEvent):
         # 上传群文件
-        await bot.upload_group_file(group_id=event.group_id, file=file_path, name=name)
+        await bot.upload_group_file(
+            group_id=event.group_id,
+            file=file_path,
+            name=name,
+            _timeout=300,
+        )
     elif isinstance(event, PrivateMessageEvent):
         # 上传私聊文件
-        await bot.upload_private_file(user_id=event.user_id, file=file_path, name=name)
+        await bot.upload_private_file(
+            user_id=event.user_id,
+            file=file_path,
+            name=name,
+            _timeout=300,
+        )
 
 
 def get_id_both(event: Event):
@@ -1032,22 +1273,121 @@ def get_id_both(event: Event):
         return event.user_id
 
 
-async def auto_video_send(event: Event, data_path: str):
+def _contains_video_segment(payload) -> bool:
+    if isinstance(payload, str):
+        return "[CQ:video" in payload
+    if isinstance(payload, MessageSegment):
+        return payload.type == "video"
+    if isinstance(payload, Message):
+        return any(segment.type == "video" for segment in payload)
+    if isinstance(payload, dict):
+        segment_type = payload.get("type")
+        if segment_type == "video":
+            return True
+        if segment_type:
+            return False
+        for key in ("message", "content"):
+            if key in payload and _contains_video_segment(payload[key]):
+                return True
+        return False
+    if isinstance(payload, (list, tuple)):
+        return any(_contains_video_segment(item) for item in payload)
+    return False
+
+
+def _iter_history_messages(payload):
+    if isinstance(payload, dict):
+        messages = payload.get("messages")
+        if isinstance(messages, list):
+            return messages
+    return payload if isinstance(payload, list) else []
+
+
+async def _wait_for_group_video_delivery(
+    bot: Bot,
+    *,
+    group_id: int,
+    self_id: int,
+    sent_after: int,
+    timeout: float = 35.0,
+) -> bool:
+    deadline = time.monotonic() + timeout
+    payloads = (
+        {"group_id": group_id, "count": 8},
+        {"group_id": group_id, "message_seq": 0, "count": 8},
+        {"group_id": group_id, "message_seq": -1, "count": 8},
+    )
+    while time.monotonic() < deadline:
+        for query in payloads:
+            try:
+                history = await bot.call_api(
+                    "get_group_msg_history",
+                    **query,
+                )
+            except Exception:
+                continue
+            for item in reversed(_iter_history_messages(history)):
+                if not isinstance(item, dict):
+                    continue
+                sender = item.get("sender") if isinstance(item.get("sender"), dict) else {}
+                sender_id = (
+                    item.get("user_id")
+                    or item.get("sender_id")
+                    or sender.get("user_id")
+                )
+                try:
+                    if int(sender_id or 0) != int(self_id):
+                        continue
+                    message_time = int(item.get("time") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if message_time <= 0 or message_time < sent_after:
+                    continue
+                message = item.get("message", item.get("content"))
+                if _contains_video_segment(message):
+                    return True
+        await asyncio.sleep(1.5)
+    return False
+
+
+async def stage_video_for_onebot(data_path: str) -> str:
+    source_path = Path(data_path)
+    if not source_path.is_file():
+        raise FileNotFoundError(f"视频文件不存在: {source_path}")
+    RESOLVER_SHARED_VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+    target_path = RESOLVER_SHARED_VIDEO_DIR / (
+        f"{uuid.uuid4().hex}{source_path.suffix.lower() or '.mp4'}"
+    )
+    try:
+        await asyncio.to_thread(shutil.copyfile, source_path, target_path)
+        target_path.chmod(0o644)
+    except Exception:
+        target_path.unlink(missing_ok=True)
+        raise
+    return str(target_path)
+
+
+async def auto_video_send(event: Event, data_path: str) -> bool:
     """
     自动判断视频类型并进行发送，支持群发和私发
     :param event:
     :param data_path:
     :return:
     """
+    cleanup_paths: set[str] = set()
+    shared_path = ""
     try:
         bot: Bot = cast(Bot, current_bot.get())
 
         # 如果data以"http"开头，先下载视频
         if data_path is not None and data_path.startswith("http"):
             data_path = await download_video(data_path)
+        cleanup_paths.add(str(data_path))
 
+        shared_path = await stage_video_for_onebot(data_path)
+        cleanup_paths.add(shared_path)
         # 检测文件大小
-        file_size_in_mb = get_file_size_mb(data_path)
+        file_size_in_mb = get_file_size_mb(shared_path)
         # 如果视频大于 100 MB 自动转换为群文件
         if file_size_in_mb > VIDEO_MAX_MB:
             fallback_notice = Message(
@@ -1055,23 +1395,54 @@ async def auto_video_send(event: Event, data_path: str):
             )
             await bot.send(event, fallback_notice)
             if isinstance(event, GroupMessageEvent):
-                _record_group_ai_output(event.group_id, fallback_notice)
+                _record_group_ai_output(
+                    event.group_id, fallback_notice, self_id=event.self_id,
+                )
                 _record_group_ai_output(
                     event.group_id,
                     MessageSegment.video(f"file://{data_path}"),
+                    self_id=event.self_id,
                 )
-            await upload_both(bot, event, data_path, data_path.split('/')[-1])
-            return
+            await upload_both(
+                bot,
+                event,
+                shared_path,
+                Path(shared_path).name,
+            )
+            return True
         # 根据事件类型发送不同的消息
-        await send_both(bot, event, MessageSegment.video(f'file://{data_path}'))
+        video_uri = Path(shared_path).resolve().as_uri()
+        sent_after = int(time.time()) - 3
+        try:
+            await send_both(
+                bot,
+                event,
+                MessageSegment.video(video_uri),
+            )
+        except Exception:
+            if isinstance(event, GroupMessageEvent) and await _wait_for_group_video_delivery(
+                bot,
+                group_id=event.group_id,
+                self_id=int(event.self_id),
+                sent_after=sent_after,
+            ):
+                logger.warning("视频发送回执异常，但群历史已确认视频送达")
+                return True
+            raise
+        return True
     except Exception as e:
         logger.error(f"解析发送出现错误，具体为\n{e}")
+        return False
     finally:
-        # 删除临时文件
-        if os.path.exists(data_path):
-            os.unlink(data_path)
-        if os.path.exists(data_path + '.jpg'):
-            os.unlink(data_path + '.jpg')
+        for path in cleanup_paths:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            try:
+                os.unlink(path + '.jpg')
+            except OSError:
+                pass
 
 
 RESOLVER_MESSAGE_ROUTES: tuple[tuple[re.Pattern[str], object, bool], ...] = (
@@ -1088,8 +1459,16 @@ RESOLVER_MESSAGE_ROUTES: tuple[tuple[re.Pattern[str], object, bool], ...] = (
 )
 
 
-async def dispatch_resolver_message(bot: Bot, event: Event, message_text: str | None = None) -> bool:
-    candidate = str(message_text if message_text is not None else getattr(event, "message", "")).strip()
+async def dispatch_resolver_message(
+    bot: Bot,
+    event: Event,
+    message_text: str | None = None,
+) -> bool:
+    candidate = _normalize_shared_text(
+        message_text
+        if message_text is not None
+        else getattr(event, "message", "")
+    ).strip()
     if not candidate:
         return False
 

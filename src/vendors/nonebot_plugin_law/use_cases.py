@@ -72,10 +72,9 @@ class AwardHonorForTopicVoteUseCase:
         )
         if reserved:
             idem_key = f"honor:topic_vote:{group_id}:{topic_id}:{user_id}"
-            db.insert_ledger(
+            db.grant_reputation(
                 user_id=user_id,
-                currency="honor",
-                delta=self._honor_per_vote,
+                amount=self._honor_per_vote,
                 reason="topic_vote_participation",
                 ref_type="topic",
                 ref_id=str(topic_id),

@@ -11,6 +11,7 @@ from src.services._schedule import (
     validate_schedule,
 )
 from src.services._schedule.capabilities import prepare_tool_arguments_for_schedule
+from src.services._schedule.policy import check_quota
 from src.services.base import BaseService, config_property, service_action
 from src.support.core import CreateReminderInput, EmptyInput, Services, ai_tool, tool_registry
 from src.support.group import wait_for
@@ -189,7 +190,22 @@ class ScheduleService(BaseService):
         normalized_task_name = self._build_tool_task_name(normalized_tool_name, task_name)
         job_id = uuid.uuid4().hex
         metadata = infer_scheduled_tool_metadata(normalized_tool_name)
+        if any(task.get("task_name") == normalized_task_name for task in self._list_scheduler_tasks().values()):
+            return {"success": False, "message": "已有同名任务，请换个名称。"}
         context_snapshot = build_schedule_context_snapshot(context or {})
+        if normalized_tool_name == "generate_image":
+            from ._schedule.capabilities import paid_terms
+            terms = paid_terms(context or {})
+            if not terms:
+                return {"success": False, "message": "收费任务需有效的次数、费用、预算和截止时间。"}
+            context_snapshot["authorization"] = terms
+        error, record = await check_quota(self, user_id, task_type, normalized_time)
+        if error:
+            return {"success": False, "message": error}
+        # 身份查询会让出事件循环，落库前再次核对同名任务，避免覆盖并发创建。
+        current = self._list_scheduler_tasks()
+        if any(t.get("job_id") == job_id or t.get("task_name") == normalized_task_name for t in current.values()):
+            return {"success": False, "message": "已有同名任务，请换个名称。"}
         payload = self._task_store.create_tool_job(
             job_id=job_id,
             creator_user_id=int(user_id),
@@ -203,6 +219,7 @@ class ScheduleService(BaseService):
             risk_level=str(metadata.get("risk_level") or "normal"),
             enabled=True,
         )
+        record(payload["task_id"])
         type_name = {"daily": "每天", "weekly": "每周", "once": "一次性"}
         return {
             "success": True,
@@ -228,7 +245,7 @@ class ScheduleService(BaseService):
             "创建定时提醒。当用户说「提醒我...」「X分钟后提醒我...」「设置一个提醒」时使用此工具。"
             "如果用户表达的是「X分钟后/几小时后/明天/今晚/某天某时」这类一次性或相对时间，"
             "必须先换算成绝对时间 YYYY-MM-DD HH:MM，再以 task_type=once 调用；"
-            "只有每天重复提醒才使用 task_type=daily 并传 HH:MM。"
+            "群内普通成员只允许 once，只有群主或管理员才能创建周期任务。"
         ),
         parameters={
             "type": "object",
@@ -247,7 +264,7 @@ class ScheduleService(BaseService):
                 },
                 "task_type": {
                     "type": "string",
-                    "enum": ["daily", "once"],
+                    "enum": ["daily", "weekly", "once"],
                     "description": (
                         "任务类型：daily=每天重复提醒，仅配合 HH:MM；"
                         "once=一次性提醒，凡是相对时间或指定日期时间都应使用 once。"
@@ -258,7 +275,7 @@ class ScheduleService(BaseService):
                     "description": "任务名称，用于识别此提醒"
                 }
             },
-            "required": ["message", "time", "task_type", "task_name"]
+            "required": ["message", "time"]
         },
         category="schedule",
         triggers=["提醒我", "设置提醒", "创建提醒", "定时提醒"],
@@ -314,10 +331,16 @@ class ScheduleService(BaseService):
             callback_id = f"schedule_msg_callback_{group_id}_{task_name}"
             description = f"{task_name}: {message[:20]}..."
 
-            # 注册回调函数
+            error, record = await check_quota(self, user_id, task_type, time)
+            if error:
+                return {"success": False, "message": error}
+            tasks = self._list_scheduler_tasks()
+            if task_id in tasks or any(item.get("task_name") == task_name for item in tasks.values()):
+                return {"success": False, "message": "已有同名任务，请换个名称。"}
             self._register_message_callback(callback_id, message)
 
-            self._sync_scheduler_task(
+            self._task_store.upsert_task(
+                creator_user_id=int(user_id), task_name=task_name,
                 task_id=task_id,
                 task_type=task_type,
                 schedule=time,
@@ -327,9 +350,11 @@ class ScheduleService(BaseService):
                 message=message,
             )
 
-            type_name = {"daily": "每天", "once": "一次性"}
+            record(task_id)
+            type_name = {"daily": "每天", "weekly": "每周", "once": "一次性"}
             return {
                 "success": True,
+                "data": {"task_id": task_id},
                 "message": f"已创建{type_name.get(task_type, '')}提醒：{time} - {message}"
             }
 
@@ -361,18 +386,45 @@ class ScheduleService(BaseService):
                 "message": "定时服务未开启"
             }
 
-        tasks = self._list_scheduler_tasks()
+        raw_tasks = self._list_scheduler_tasks()
 
-        if not tasks:
+        if not raw_tasks:
             return {
                 "success": True,
                 "message": "当前群组没有定时任务"
             }
 
+        tasks = []
+        lines = []
+        for raw_id, task in raw_tasks.items():
+            if not isinstance(task, dict):
+                continue
+            task_id = str(task.get("task_id") or raw_id)
+            task_type = str(task.get("task_type") or task.get("type") or "")
+            schedule_text = str(task.get("schedule") or "")
+            descriptor = str(
+                task.get("task_name") or task.get("description") or task.get("tool_name") or "未命名任务"
+            )[:80]
+            enabled = bool(task.get("enabled", True))
+            tool_name = str(task.get("tool_name") or "").strip()[:60]
+            item = {
+                "task_id": task_id,
+                "task_name": descriptor,
+                "task_type": task_type,
+                "schedule": schedule_text,
+                "enabled": enabled,
+                "kind": "tool" if tool_name else "message",
+            }
+            if tool_name:
+                item["tool_name"] = tool_name
+            tasks.append(item)
+            status = "启用" if enabled else "禁用"
+            suffix = f" -> {tool_name}" if tool_name else ""
+            lines.append(f"[{status}] {task_id} · {descriptor}{suffix} ({task_type} {schedule_text})")
         return {
             "success": True,
-            "message": build_task_summary_message(tasks),
-            "data": {"count": len(tasks), "tasks": list(tasks.values())}
+            "message": f"共 {len(tasks)} 个任务:\n" + "\n".join(lines),
+            "data": {"count": len(tasks), "tasks": tasks}
         }
 
     @ai_tool(
@@ -387,8 +439,12 @@ class ScheduleService(BaseService):
             "properties": {
                 "tool_name": {
                     "type": "string",
-                    "description": "目标工具名，必须是当前已注册的工具名，例如 draw_tarot_card、describe_image、audio2midi_transcribe",
+                    "description": "目标工具名，必须是允许定时执行的工具，例如 tarot_fortune、generate_image、dialectlist_rank_today、wordcloud_wordcloud_today",
                 },
+                "max_runs": {"type": "integer", "description": "收费任务最多执行次数，须由用户明确提供"},
+                "price": {"type": "integer", "description": "用户授权的单次积分"},
+                "budget": {"type": "integer", "description": "用户授权的积分总上限"},
+                "expires": {"type": "string", "description": "授权截止 YYYY-MM-DD HH:MM"},
                 "tool_arguments": {
                     "type": "object",
                     "description": "传给目标工具的参数对象；如果目标工具无参数，可传空对象",
@@ -464,16 +520,78 @@ class ScheduleService(BaseService):
         if not task_id:
             return {"success": False, "message": "未提供 job_id"}
 
-        runtime_task_id = f"scheduled_tool_{task_id}"
-        removed = self._remove_tool_job(runtime_task_id)
-        if not removed:
-            return {"success": False, "message": f"未找到定时工具任务：{task_id}"}
-        return {"success": True, "message": f"已取消定时工具任务：{task_id}"}
+        return await self.manage_reminder(user_id, group_id, task_id, "delete", **kwargs)
+
+    async def can_manage(self, task, user_id):
+        if int(user_id) > 0 and int(task.get("creator_user_id") or 0) == int(user_id):
+            return True
+        try:
+            member = await self.group.get_group_member_info(user_id)
+            return member.get("role") in {"owner", "admin"}
+        except Exception:
+            return False
+
+    @ai_tool(name="manage_reminder", category="schedule", desc="按真实任务编号删除、暂停、恢复或修改普通提醒和工具任务。先查列表。",
+             parameters={"type": "object", "properties": {
+                 "task_id": {"type": "string"}, "operation": {"type": "string", "enum": ["delete", "pause", "resume", "edit"]},
+                 "task_name": {"type": "string"}, "content": {"type": "string"}, "time": {"type": "string"},
+                 "task_type": {"type": "string", "enum": ["once", "daily", "weekly"]}},
+                 "required": ["task_id", "operation"]})
+    async def manage_reminder(self, user_id, group_id, task_id, operation, task_name="", content="", time="", task_type="", **kwargs):
+        tasks = self._list_scheduler_tasks()
+        if task_id not in tasks:
+            task_id = f"scheduled_tool_{task_id}"
+        task = tasks.get(task_id)
+        if not self.enabled or not task or int(group_id) != self.group.group_id or not await self.can_manage(task, user_id):
+            return {"success": False, "message": "找不到有权管理的任务。"}
+        if self._list_scheduler_tasks().get(task_id) != task:
+            return {"success": False, "message": "任务已变化，请重新确认。"}
+        tool = task.get("task_kind") == "tool"
+        if operation == "delete":
+            removed = self._remove_tool_job(task_id) if tool else self._remove_scheduler_task(task_id)
+            return {"success": bool(removed), "message": "已删除任务。" if removed else "未能核实删除结果。"}
+        if task.get("tool_name") == "farm_once" and operation != "pause":
+            return {"success": False, "message": "一次性经营不可更改或重复启用。请取消后重新预演并确认。"}
+        if operation not in {"pause", "resume", "edit"}:
+            return {"success": False, "message": "未知任务操作。"}
+        enabled = task.get("enabled", True) if operation == "edit" else operation == "resume"
+        if operation != "edit" and enabled == task.get("enabled", True):
+            return {"success": True, "message": "已是目标状态。"}
+        name = task_name or task.get("task_name") or task["description"].split(":", 1)[0]
+        if any(key != task_id and item.get("task_name") == name for key, item in tasks.items()):
+            return {"success": False, "message": "已有同名任务。"}
+        cycle, schedule = task_type or task["task_type"], time or task["schedule"]
+        if not self._validate_schedule(cycle, schedule) or enabled and not self._validate_future_once_schedule(cycle, schedule)[0]:
+            return {"success": False, "message": "请核对任务周期及未来执行时间。"}
+        if operation != "pause":
+            error, record = await check_quota(self, task.get("creator_user_id"), cycle, schedule,
+                                              editing=task_id, enabled=enabled)
+            if error:
+                return {"success": False, "message": error}
+            if self._list_scheduler_tasks().get(task_id) != task:
+                return {"success": False, "message": "任务已变化，请重新确认。"}
+        if tool:
+            if content or task["tool_name"] == "generate_image" and operation == "edit":
+                return {"success": False, "message": "变更收费授权或工具内容需重新创建。"}
+            if operation != "edit":
+                if not self._set_tool_job_enabled(task_id, enabled):
+                    return {"success": False, "message": "任务状态更新失败。"}
+            else:
+                self._task_store.create_tool_job(task_name=name, task_type=cycle, schedule=schedule, enabled=enabled,
+                    **{k: task[k] for k in ("job_id", "creator_user_id", "tool_name", "tool_args", "context_snapshot", "delivery_mode", "risk_level")})
+        else:
+            message = content or self._extract_task_message(task)
+            self._register_message_callback(task["callback_id"], message)
+            self._task_store.upsert_task(task_id=task_id, task_type=cycle, schedule=schedule, enabled=enabled,
+                callback_id=task["callback_id"], description=f"{name}: {message[:20]}...", message=message, task_name=name)
+        if operation != "pause":
+            record(task_id)
+        return {"success": True, "message": f"已更新「{name}」 {cycle} {schedule}，{'启用' if enabled else '暂停'}。"}
 
     # ==================== 用户命令入口（参数适配器） ====================
 
     @service_action(cmd="定时服务")
-    async def schedule_system(self):
+    async def schedule_system(self, event):
         """定时服务主菜单"""
         if not self.enabled:
             await self.group.send_msg("❌ 定时服务未开启！请先使用【开启定时服务】命令")
@@ -502,13 +620,13 @@ class ScheduleService(BaseService):
                     return
 
                 if response == "1":
-                    await self.add_scheduled_message()
+                    await self.add_scheduled_message(event)
                 elif response == "2":
                     await self.list_scheduled_tasks()
                 elif response == "3":
-                    await self.remove_scheduled_task()
+                    await self.remove_scheduled_task(event)
                 elif response == "4":
-                    await self.toggle_scheduled_task()
+                    await self.toggle_scheduled_task(event)
                 else:
                     await self.group.send_msg("❌ 无效选择，请重新输入")
             except Exception as e:
@@ -517,7 +635,7 @@ class ScheduleService(BaseService):
                 return
 
     @service_action(cmd="添加定时消息")
-    async def add_scheduled_message(self):
+    async def add_scheduled_message(self, event):
         """添加定时消息"""
         if not self.enabled:
             await self.group.send_msg("❌ 定时服务未开启！")
@@ -592,33 +710,11 @@ class ScheduleService(BaseService):
                 await self.group.send_msg("❌ 任务名称不能为空")
                 return
 
-            # 生成任务ID
-            task_id = f"schedule_msg_{self.group.group_id}_{task_name}"
-            callback_id = f"schedule_msg_callback_{self.group.group_id}_{task_name}"
-            description = f"{task_name}: {message[:20]}..."
-
-            # 注册回调函数
-            self._register_message_callback(callback_id, message)
-
-            self._sync_scheduler_task(
-                task_id=task_id,
-                task_type=task_type,
-                schedule=schedule,
-                callback_id=callback_id,
-                enabled=True,
-                description=description,
-                message=message,
-            )
-
-            type_name = {"daily": "每天", "weekly": "每周", "once": "一次性"}
-            await self.group.send_msg(
-                f"✅ 定时消息添加成功！\n\n"
-                f"📝 任务名称: {task_name}\n"
-                f"📋 类型: {type_name[task_type]}\n"
-                f"⏰ 时间: {schedule}\n"
-                f"💬 消息: {message[:50]}{'...' if len(message) > 50 else ''}"
-            )
-
+            from src.support.authorization import confirm
+            if not await confirm(self.group, event, "添加定时消息", f"{task_name} · {task_type} {schedule} · {message}"):
+                return
+            result = await self.create_reminder(event.user_id, event.group_id, message, schedule, task_type, task_name)
+            await self.group.send_msg(result["message"])
         except Exception as e:
             print(e)
             await self.group.send_msg("❌ 添加失败")
@@ -640,7 +736,7 @@ class ScheduleService(BaseService):
         return tasks
 
     @service_action(cmd="删除定时任务")
-    async def remove_scheduled_task(self):
+    async def remove_scheduled_task(self, event):
         """删除定时任务"""
         if not self.enabled:
             await self.group.send_msg("❌ 定时服务未开启！")
@@ -670,22 +766,25 @@ class ScheduleService(BaseService):
                 return
 
             task_id, task = task_list[index]
-            task_kind = str(task.get("task_kind") or "message")
-            if task_kind == "tool":
-                removed = self._remove_tool_job(task_id)
-            else:
-                removed = self._remove_scheduler_task(task_id)
-            if removed:
-                await self.group.send_msg(f"✅ 任务已删除: {task.get('description', task_id)}")
-            else:
-                await self.group.send_msg("❌ 删除失败")
-
+            if not await self.can_manage(task, event.user_id):
+                await self.group.send_msg("仅创建者或管理员可以管理此任务。")
+                return
+            from src.support.authorization import confirm
+            operation = "delete"
+            label = {"delete": "删除", "pause": "暂停", "resume": "恢复"}[operation]
+            if not await confirm(self.group, event, label + "定时任务", f"{task_id} · {task['description']} · {task['schedule']}"):
+                return
+            if self._list_scheduler_tasks().get(task_id) != task:
+                await self.group.send_msg("任务已变化，请重新确认。")
+                return
+            result = await self.manage_reminder(event.user_id, event.group_id, task_id, operation)
+            await self.group.send_msg(result["message"])
         except Exception as e:
             print(e)
             await self.group.send_msg("❌ 操作出错")
 
     @service_action(cmd="切换定时任务")
-    async def toggle_scheduled_task(self):
+    async def toggle_scheduled_task(self, event):
         """切换定时任务状态"""
         if not self.enabled:
             await self.group.send_msg("❌ 定时服务未开启！")
@@ -715,29 +814,19 @@ class ScheduleService(BaseService):
                 return
 
             task_id, task = task_list[index]
-            current_status = task.get("enabled", True)
-            new_status = not current_status
-            task_kind = str(task.get("task_kind") or "message")
-            if task_kind == "tool":
-                updated_task = self._set_tool_job_enabled(task_id, new_status)
-                if updated_task is None:
-                    await self.group.send_msg("❌ 更新失败，未找到该任务")
-                    return
-            else:
-                self._sync_scheduler_task(
-                    task_id=task_id,
-                    task_type=task.get("task_type", task.get("type", "")),
-                    schedule=task.get("schedule", ""),
-                    callback_id=task.get("callback_id", ""),
-                    enabled=new_status,
-                    description=task.get("description", task_id),
-                    message=self._extract_task_message(task),
-                )
-            status_text = "启用" if new_status else "禁用"
-            await self.group.send_msg(
-                f"✅ 任务状态已切换为【{status_text}】\n"
-                f"📝 {task.get('description', task_id)}"
-            )
+            if not await self.can_manage(task, event.user_id):
+                await self.group.send_msg("仅创建者或管理员可以管理此任务。")
+                return
+            from src.support.authorization import confirm
+            operation = "pause" if task.get("enabled", True) else "resume"
+            label = {"delete": "删除", "pause": "暂停", "resume": "恢复"}[operation]
+            if not await confirm(self.group, event, label + "定时任务", f"{task_id} · {task['description']} · {task['schedule']}"):
+                return
+            if self._list_scheduler_tasks().get(task_id) != task:
+                await self.group.send_msg("任务已变化，请重新确认。")
+                return
+            result = await self.manage_reminder(event.user_id, event.group_id, task_id, operation)
+            await self.group.send_msg(result["message"])
         except Exception as e:
             print(e)
             await self.group.send_msg("❌ 操作出错")

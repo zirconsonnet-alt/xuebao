@@ -42,8 +42,19 @@ async def before_command(matcher: Matcher, event: GroupMessageEvent, state: T_St
     if not root and not text.startswith(('*', '/')) and not parsed.get('command'):
         return
     root = root or {'group_id': event.group_id, 'self_id': event.self_id, 'message_id': event.message_id}
+    new_root = not matcher.state.get(_ROOT_KEY)
     matcher.state[_ROOT_KEY] = state[_ROOT_KEY] = root
     conversation = _state(root['group_id'], root['self_id'])
+    if new_root:
+        # 命令打开窗口只用于保持上下文，不算作用户主动和雪豹聊天。
+        conversation.summon(event.user_id, event.message_id, direct=False)
+        from src.services.menu_navigation import cancel_active_menu
+
+        cancel_active_menu(
+            self_id=event.self_id,
+            group_id=event.group_id,
+            user_id=event.user_id,
+        )
     record = _find(conversation, root['message_id'])
     if record is None:
         sensitive = bool(re.search(r'cookie|token|api[_ -]?key|密钥|密码|授权码', text, re.I))

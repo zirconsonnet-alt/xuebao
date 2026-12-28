@@ -1,4 +1,5 @@
 from datetime import datetime
+import importlib
 from typing import Any, Callable, Coroutine, Dict, Optional, Tuple
 
 from .core import Services
@@ -14,6 +15,51 @@ def _get_scheduler():
     from nonebot_plugin_apscheduler import scheduler
 
     return scheduler
+
+
+def load_reminder_runtime_classes():
+    problem_solver = importlib.import_module(
+        "src.vendors.nonebot_plugin_reminder.problem_solver"
+    )
+    reminder = importlib.import_module(
+        "src.vendors.nonebot_plugin_reminder.reminder"
+    )
+    reviewer = importlib.import_module(
+        "src.vendors.nonebot_plugin_reminder.reviewer"
+    )
+    scoring = importlib.import_module(
+        "src.vendors.nonebot_plugin_reminder.scoring_system"
+    )
+    return {
+        "problem_solver": problem_solver.ProblemSolverSystem,
+        "reminder": reminder.ReminderSystem,
+        "reviewer": reviewer.Viewer,
+        "scoring": scoring.ScoringSystem,
+    }
+
+
+def get_scheduled_runtime_manager():
+    reminder = importlib.import_module(
+        "src.vendors.nonebot_plugin_reminder.reminder"
+    )
+    return reminder.scheduled_task_manager
+
+
+def register_scheduled_runtime_callback(
+    task_id: str,
+    callback: Callable[[], Coroutine[Any, Any, None]],
+) -> None:
+    reminder = importlib.import_module(
+        "src.vendors.nonebot_plugin_reminder.reminder"
+    )
+    reminder.register_scheduled_callback(task_id, callback)
+
+
+def unregister_scheduled_runtime_callback(task_id: str) -> None:
+    reminder = importlib.import_module(
+        "src.vendors.nonebot_plugin_reminder.reminder"
+    )
+    reminder.unregister_scheduled_callback(task_id)
 
 
 def is_expired_once_schedule(
@@ -111,6 +157,11 @@ def upsert_scheduler_state_entry(
     resolved_group_id, service_name, entry_key, payload = record
     db = GroupDatabase(resolved_group_id)
     try:
+        if service_name == Services.Schedule.value:
+            current = db.get_service_state_entry(service_name, SCHEDULER_STATE_SCOPE, entry_key) or {}
+            for field in ("creator_user_id", "task_name"):
+                if field in current:
+                    payload[field] = current[field]
         db.upsert_service_state_entry(service_name, SCHEDULER_STATE_SCOPE, entry_key, payload)
     finally:
         db.conn.close()
@@ -121,28 +172,20 @@ def register_runtime_callback(
     task_id: str,
     callback: Callable[[], Coroutine[Any, Any, None]],
 ) -> None:
-    from src.services.reminder import register_reminder_scheduled_callback
-
-    register_reminder_scheduled_callback(task_id, callback)
+    register_scheduled_runtime_callback(task_id, callback)
 
 
 def unregister_runtime_callback(task_id: str) -> None:
-    from src.vendors.nonebot_plugin_reminder.reminder import unregister_scheduled_callback
-
-    unregister_scheduled_callback(task_id)
+    unregister_scheduled_runtime_callback(task_id)
 
 
 def get_runtime_task(task_id: str) -> Optional[Dict[str, Any]]:
-    from src.services.reminder import get_reminder_scheduled_task_manager
-
-    task = get_reminder_scheduled_task_manager().get_task(task_id)
+    task = get_scheduled_runtime_manager().get_task(task_id)
     return dict(task) if task else None
 
 
 def list_runtime_tasks_by_group(group_id: int) -> Dict[str, Dict[str, Any]]:
-    from src.services.reminder import get_reminder_scheduled_task_manager
-
-    scheduled_task_manager = get_reminder_scheduled_task_manager()
+    scheduled_task_manager = get_scheduled_runtime_manager()
 
     return {
         task_id: dict(task)
@@ -151,9 +194,7 @@ def list_runtime_tasks_by_group(group_id: int) -> Dict[str, Dict[str, Any]]:
 
 
 def iter_runtime_tasks() -> Dict[str, Dict[str, Any]]:
-    from src.services.reminder import get_reminder_scheduled_task_manager
-
-    scheduled_task_manager = get_reminder_scheduled_task_manager()
+    scheduled_task_manager = get_scheduled_runtime_manager()
     return {task_id: dict(task) for task_id, task in scheduled_task_manager.tasks.items()}
 
 
@@ -168,9 +209,7 @@ def upsert_runtime_task(
     description: str,
     message: Optional[str] = None,
 ) -> Dict[str, Any]:
-    from src.services.reminder import get_reminder_scheduled_task_manager
-
-    scheduled_task_manager = get_reminder_scheduled_task_manager()
+    scheduled_task_manager = get_scheduled_runtime_manager()
     existing_task = scheduled_task_manager.get_task(task_id)
     if existing_task:
         scheduled_task_manager.update_task(
@@ -200,9 +239,7 @@ def upsert_runtime_task(
 
 
 def remove_runtime_task(task_id: str) -> bool:
-    from src.services.reminder import get_reminder_scheduled_task_manager
-
-    return get_reminder_scheduled_task_manager().remove_task(task_id)
+    return get_scheduled_runtime_manager().remove_task(task_id)
 
 
 def register_runtime_scheduler_job() -> None:
@@ -228,14 +265,18 @@ __all__ = [
     "SCHEDULER_STATE_SCOPE",
     "build_scheduler_state_record",
     "extract_schedule_message",
+    "get_scheduled_runtime_manager",
     "get_runtime_task",
     "is_expired_once_schedule",
     "iter_runtime_tasks",
+    "load_reminder_runtime_classes",
     "list_runtime_tasks_by_group",
     "register_runtime_callback",
     "register_runtime_scheduler_job",
+    "register_scheduled_runtime_callback",
     "remove_runtime_task",
     "unregister_runtime_callback",
+    "unregister_scheduled_runtime_callback",
     "resolve_scheduler_state_target",
     "upsert_runtime_task",
     "upsert_scheduler_state_entry",

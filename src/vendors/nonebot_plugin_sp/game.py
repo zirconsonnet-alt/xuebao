@@ -1,5 +1,6 @@
 import time
 import asyncio
+import uuid
 import nonebot
 from typing import Dict, Tuple, Optional, Union, List
 from nonebot.internal.rule import Rule
@@ -10,6 +11,11 @@ from nonebot.adapters.onebot.v11 import (
     GroupMessageEvent,
     Message,
     MessageSegment
+)
+from src.support.economy_rewards import award_game_win
+from src.support.achievements import (
+    format_new_achievements,
+    record_game_result,
 )
 
 
@@ -31,6 +37,39 @@ class TurtleSoupGame:
         self.next_question_id = 1
         self.last_message_time = 0
         self.last_activity_time = time.time()
+        self.reward_event_id = f'turtle_soup:{group_id}:{uuid.uuid4().hex}'
+
+    def _record_finished_achievements(self):
+        participant_ids = {
+            int(self.host_id),
+            *(
+                int(asker_id)
+                for asker_id, _, _ in self.qa_records.values()
+                if asker_id is not None
+            ),
+        }
+        if self.winner is not None:
+            participant_ids.add(int(self.winner))
+        achievement_unlocks = []
+        for user_id in participant_ids:
+            achievement_unlocks.extend(record_game_result(
+                user_id,
+                'turtle_soup',
+                won=user_id == self.winner,
+                game_id=self.reward_event_id,
+                group_id=self.group_id,
+                specific_achievement_ids=(
+                    ('turtle_soup_host',)
+                    if user_id == int(self.host_id) else ()
+                ),
+            ))
+        return format_new_achievements(
+            achievement_unlocks,
+            {
+                user_id: str(MessageSegment.at(user_id))
+                for user_id in participant_ids
+            },
+        )
 
     async def start_game(self):
         await nonebot.get_bot().set_group_card(
@@ -93,6 +132,11 @@ class TurtleSoupGame:
                 await asyncio.sleep(1)
             mvp_players = await self.calculate_mvp()
             mvp_text = self.format_mvp_text(mvp_players)
+            achievement_text = self._record_finished_achievements()
+            if achievement_text:
+                mvp_text += f"\n\n{achievement_text}"
+            # 榜单和成就均由程序生成，保留其中的 OneBot 提及消息段。
+            summary = Message("\n" + mvp_text if mvp_players else mvp_text)
             if self.winner:
                 elapsed = time.time() - self.start_time
                 min_sec = f"{int(elapsed // 60)}分{int(elapsed % 60)}秒"
@@ -104,17 +148,23 @@ class TurtleSoupGame:
                         "\n猜中了汤底！\n"
                         f"💡 汤底: 见回复消息\n"
                         f"⏱️ 用时: {min_sec}\n"
-                        f"❓ 使用问题数: {self.max_questions - self.remaining_questions}/{self.max_questions}\n"
-                        f"{mvp_text}"
+                        f"❓ 使用问题数: {self.max_questions - self.remaining_questions}/{self.max_questions}"
                     ),
+                    *summary,
                     MessageSegment.reply(self.answer)
                 ])
                 )
+                award_game_win(
+                    bot_id=str(getattr(nonebot.get_bot(), 'self_id', 'default')),
+                    group_id=self.group_id,
+                    user_id=int(self.winner),
+                    game='turtle_soup',
+                    event_id=self.reward_event_id,
+                )
             else:
                 await self.send(
-                    f"🔚 游戏结束！无人猜中汤底\n"
-                    f"💡 请主持人公布答案"
-                    f"{mvp_text}"
+                    MessageSegment.text("🔚 游戏结束！无人猜中汤底\n💡 请主持人公布答案")
+                    + summary
                 )
         except Exception as e:
             print(e)
@@ -168,13 +218,14 @@ class TurtleSoupGame:
 
     def question_rule(self):
         def _(event: GroupMessageEvent):
+            from .intents import is_question
             question = event.message.extract_plain_text().strip()
             return (
                 event.group_id == self.group_id and
                 event.user_id != self.host_id and
                 self.game_is_running and
                 len(question) >= 3 and
-                question.endswith(('??', '？？'))
+                is_question(question)
             )
         return Rule(_)
 
@@ -262,7 +313,14 @@ class TurtleSoupGame:
                 f"🙋 提问者: {MessageSegment.at(asker_id)}"
             )
 
-    async def close_game_handler(self):
+    async def close_game_handler(self, event: GroupMessageEvent):
+        if event.user_id != self.host_id:
+            return await self.send("只有主持人可以结束本局。")
+        from src.support.authorization import confirm
+        from src.services.registry import service_manager
+        group = service_manager.get_group(event.group_id, self_id=event.self_id)
+        if not await confirm(group, event, "结束海龟汤", "结束当前真人主持对局。") or not self.game_is_running:
+            return
         self.game_is_running = False
         await self.send("🛑 已结束游戏")
 

@@ -10,9 +10,11 @@
 """
 
 import asyncio
+from contextvars import ContextVar
 import csv
 from contextlib import asynccontextmanager
 import ffmpeg
+import hashlib
 import json
 from abc import ABC, abstractmethod
 import random
@@ -43,10 +45,12 @@ from .model_chains import (
 from ..cache_cleanup import cleanup_speech_cache
 from ..core import VisionGateway
 from ..llm_policy import DEEPSEEK_BASE_URL
+from ..model_cost import CostLedger
 from ..storage_guard import ensure_optional_write_allowed
 
 
 _SEARCH_SPIDER_LOCK = asyncio.Lock()
+_speech_task_id = ContextVar("xuebao_api_speech_task_id", default=None)
 
 # LLM / 视觉 / 画图模型列表统一看这里。
 MODEL_LISTS_CONFIG_PATH = AI_MODEL_LISTS_CONFIG_PATH
@@ -78,8 +82,6 @@ class AIAssistantConfig:
     model: str = DEFAULT_LLM_MODEL
     official_llm_fallback_model: str = DEFAULT_LLM_MODEL
     default_temperature: float = 1.0
-    tool_max_rounds: int = 3
-    tool_orchestrator: str = "langgraph"
     mcp_servers: List[Dict[str, Any]] = field(default_factory=list)
     max_msg_count: int = 40
     max_total_length: int = 32000
@@ -132,8 +134,6 @@ class AIAssistantConfig:
             model=str(llm_models[0] if llm_models else DEFAULT_LLM_MODEL),
             official_llm_fallback_model=str(runtime_config.get("official_llm_fallback_model", DEFAULT_LLM_MODEL)).strip(),
             default_temperature=float(runtime_config.get("default_temperature", 1.0)),
-            tool_max_rounds=int(runtime_config.get("tool_max_rounds", 3)),
-            tool_orchestrator=str(runtime_config.get("tool_orchestrator", "langgraph")),
             mcp_servers=list(runtime_config.get("mcp_servers", [])),
             max_msg_count=int(runtime_config.get("max_msg_count", 40)),
             max_total_length=int(runtime_config.get("max_total_length", 32000)),
@@ -322,10 +322,27 @@ def get_official_llm_fallback_upstream_context(model: str | None = None) -> Upst
 
 
 def get_vision_models_to_try() -> List[str]:
+    try:
+        from src.services._vision.model_catalog import get_candidates
+        candidates = get_candidates("image_understanding", limit=3)
+        if candidates:
+            return candidates
+    except Exception:
+        pass
     return get_vision_model_chain()
 
 
 def get_image_generation_models_to_try() -> List[str]:
+    try:
+        from src.services._vision.model_catalog import get_candidates
+        candidates = get_candidates("text_to_image", limit=3)
+        if candidates:
+            return candidates
+        candidates = get_candidates("image_edit", limit=3)
+        if candidates:
+            return candidates
+    except Exception:
+        pass
     return get_image_generation_model_chain()
 
 
@@ -649,6 +666,68 @@ class ApiSpeechGenerator(SpeechGenerator):
     def __init__(self):
         super().__init__()
         self.url = config.tts_api_url
+        self._cost_ledger = None
+
+    def _native_tts_task_id(self, text, voice_id, request_id):
+        task_id = _speech_task_id.get()
+        if task_id:
+            return str(task_id)
+        try:
+            from src.services._ai.model_requests import current_task_id, stable_task_id
+
+            current = current_task_id()
+            if current:
+                return str(current)
+            digest = hashlib.sha256(str(text or "").encode("utf8")).hexdigest()[:24]
+            return stable_task_id("tts", voice_id, digest)
+        except Exception:
+            return f"tts:{request_id}"
+
+    def _start_tts_observation(self, text, model_name, index, request_id):
+        try:
+            from src.services._ai.model_requests import current_model_run
+
+            run = current_model_run()
+            ledger = self._cost_ledger or (
+                getattr(run, "ledger", None) if run is not None else None
+            ) or CostLedger()
+            state = getattr(run, "state", None) if run is not None else None
+            attempt = ledger.start_native(
+                provider="tts_api",
+                model=str(model_name or ""),
+                flow="tts",
+                operation="speech_slice",
+                unit="character",
+                units=len(str(text or "")),
+                task_id=self._native_tts_task_id(text, model_name, request_id),
+                job_id=f"{request_id}:{index}",
+                provider_request_id=request_id,
+                bot_id=(
+                    getattr(run, "bot_id", "")
+                    or getattr(state, "self_id", "")
+                ),
+                group_id=(
+                    getattr(run, "group_id", "")
+                    or getattr(state, "group_id", "")
+                ),
+                user_id=getattr(run, "user_id", "") if run is not None else "",
+            )
+            return ledger, attempt
+        except Exception:
+            return None, None
+
+    @staticmethod
+    def _finish_tts_observation(ledger, attempt, status, *, error_type=""):
+        if ledger is None or not attempt:
+            return
+        try:
+            ledger.finish_native(
+                attempt,
+                status=status,
+                error_type=error_type,
+            )
+        except Exception:
+            pass
 
     @classmethod
     async def get_session(cls) -> aiohttp.ClientSession:
@@ -659,12 +738,17 @@ class ApiSpeechGenerator(SpeechGenerator):
     async def text_to_speech(self, text, voice_id):
         request_id = uuid.uuid4().hex
         texts = self.split_text_to_segments(text)
-        audio_files = []
-        for index, segment in enumerate(texts):
-            print(f"处理片段 {index + 1}/{len(texts)}: {segment}")
-            audio_path = await self.call_api(segment, voice_id, index + 1, request_id=request_id)
-            if audio_path:
-                audio_files.append(audio_path)
+        task_id = self._native_tts_task_id(text, voice_id, request_id)
+        token = _speech_task_id.set(task_id)
+        try:
+            audio_files = []
+            for index, segment in enumerate(texts):
+                print(f"处理片段 {index + 1}/{len(texts)}: {segment}")
+                audio_path = await self.call_api(segment, voice_id, index + 1, request_id=request_id)
+                if audio_path:
+                    audio_files.append(audio_path)
+        finally:
+            _speech_task_id.reset(token)
         if not audio_files:
             print("[AI TTS] API TTS 没有生成可用切片")
             return ""
@@ -710,11 +794,33 @@ class ApiSpeechGenerator(SpeechGenerator):
             "if_sr": False,
         }
 
+        ledger = attempt = None
+        finished = False
+
+        def finish(status, error_type=""):
+            nonlocal finished
+            if finished:
+                return
+            finished = True
+            self._finish_tts_observation(
+                ledger,
+                attempt,
+                status,
+                error_type=error_type,
+            )
+
         try:
             session = await self.get_session()
+            ledger, attempt = self._start_tts_observation(
+                text,
+                model_name,
+                index,
+                request_id,
+            )
             async with session.post(api_url, headers=headers, data=json.dumps(payload)) as response:
                 if response.status != 200:
                     error = await response.text()
+                    finish("failed", f"http_{response.status}")
                     print(f"API错误: {response.status} - {error}")
                     return ""
 
@@ -722,10 +828,12 @@ class ApiSpeechGenerator(SpeechGenerator):
                 print("API响应:", result)
 
                 if "audio_url" not in result or not result["audio_url"]:
+                    finish("failed", "missing_audio_url")
                     print("响应中缺少音频URL")
                     return ""
 
                 audio_url = result["audio_url"]
+                finish("success")
                 download_url = self._resolve_audio_download_url(audio_url)
 
                 async with session.get(download_url) as audio_resp:
@@ -750,9 +858,16 @@ class ApiSpeechGenerator(SpeechGenerator):
                     with open(file_path, "wb") as file_obj:
                         file_obj.write(await audio_resp.read())
                     return str(file_path)
-        except Exception as exc:
+        except asyncio.TimeoutError as exc:
+            finish("timeout", type(exc).__name__)
             print(f"API请求异常: {exc}")
             return ""
+        except Exception as exc:
+            finish("failed", type(exc).__name__)
+            print(f"API请求异常: {exc}")
+            return ""
+        finally:
+            finish("failed", "unclassified")
 
     @staticmethod
     def split_text_to_segments(text, max_length=30):
@@ -797,7 +912,7 @@ class HttpVisionGateway(VisionGateway):
 
         last_error = "未配置可用的视觉模型"
         async with aiohttp.ClientSession() as session:
-            for model_name in get_vision_models_to_try():
+            for model_name in get_vision_models_to_try()[:3]:
                 if not has_upstream_for_model(model_name):
                     last_error = f"模型 {model_name} 未配置可用上游"
                     continue
@@ -851,7 +966,7 @@ class HttpVisionGateway(VisionGateway):
 
         last_error = "未配置可用的视觉模型"
         async with aiohttp.ClientSession() as session:
-            for model_name in get_vision_models_to_try():
+            for model_name in get_vision_models_to_try()[:3]:
                 if not has_upstream_for_model(model_name):
                     last_error = f"模型 {model_name} 未配置可用上游"
                     continue
@@ -902,7 +1017,7 @@ class HttpVisionGateway(VisionGateway):
     async def generate_image(self, *, prompt: str) -> str:
         last_error = "未配置可用的画图模型"
         async with aiohttp.ClientSession() as session:
-            for model_name in get_image_generation_models_to_try():
+            for model_name in get_image_generation_models_to_try()[:3]:
                 if not has_upstream_for_model(model_name):
                     last_error = f"模型 {model_name} 未配置可用上游"
                     continue
@@ -1027,7 +1142,7 @@ class HttpVisionGateway(VisionGateway):
         poll_headers = {**headers, "X-ModelScope-Task-Type": "image_generation"}
         await asyncio.sleep(1.0)
 
-        while time.time() - start_time < config.image_gen_max_wait:
+        while time.time() - start_time < min(1800.0, max(config.image_gen_max_wait, 600.0)):
             try:
                 async with session.get(poll_url, headers=poll_headers) as response:
                     result = await response.json()

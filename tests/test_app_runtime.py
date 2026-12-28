@@ -75,3 +75,93 @@ def test_send_law_forward_chunks_reports_failed_batch(monkeypatch) -> None:
         assert isinstance(exc.original, RuntimeError)
     else:
         raise AssertionError("expected LawOriginalForwardSendError")
+
+
+def test_account_groups_enumerates_cold_start_and_skips_invalid_groups(monkeypatch):
+    class Bot:
+        self_id = "20002"
+
+        async def get_group_list(self):
+            return [
+                {"group_id": "123"},
+                {"group_id": 0},
+                {"group_id": "bad"},
+                {},
+                {"group_id": 456},
+                {"group_id": 789},
+            ]
+
+    created = []
+
+    def get_group(group_id, *, self_id=None):
+        created.append((group_id, self_id))
+        if group_id == 456:
+            raise RuntimeError("损坏的群数据")
+        return SimpleNamespace(group_id=group_id, self_id=self_id)
+
+    monkeypatch.setattr(app_module.service_manager, "get_group", get_group)
+    groups = asyncio.run(app_module._account_groups(Bot()))
+
+    assert [(group.group_id, group.self_id) for group in groups] == [
+        (123, "20002"),
+        (789, "20002"),
+    ]
+    assert created == [(123, "20002"), (456, "20002"), (789, "20002")]
+
+
+def test_periodic_group_scan_deduplicates_accounts_and_isolates_errors(monkeypatch):
+    class Bot:
+        def __init__(self, self_id, group_ids, *, fail_list=False):
+            self.self_id = self_id
+            self.group_ids = group_ids
+            self.fail_list = fail_list
+
+        async def get_group_list(self):
+            if self.fail_list:
+                raise RuntimeError("平台暂时不可用")
+            return [{"group_id": group_id} for group_id in self.group_ids]
+
+    bots = {
+        "broken": Bot("10000", [], fail_list=True),
+        "first": Bot("10001", [123, 456, 555]),
+        "second": Bot("20002", [123, 456, 789]),
+    }
+    groups = {}
+
+    def get_group(group_id, *, self_id=None):
+        group = SimpleNamespace(group_id=group_id, self_id=self_id)
+        groups[(group_id, self_id)] = group
+        return group
+
+    async def is_owner(bot, group):
+        if bot.self_id == "10001" and group.group_id == 555:
+            return False
+        return True
+
+    calls = []
+
+    async def callback(bot, group):
+        calls.append((bot.self_id, group.group_id))
+        if bot.self_id == "10001" and group.group_id == 123:
+            raise RuntimeError("单群巡检失败")
+
+    monkeypatch.setattr(app_module, "get_bots", lambda: bots)
+    monkeypatch.setattr(app_module.service_manager, "get_group", get_group)
+    monkeypatch.setattr(app_module, "bot_is_group_owner", is_owner)
+
+    asyncio.run(app_module._visit_groups(callback))
+
+    assert calls == [
+        ("10001", 123),
+        ("10001", 456),
+        ("20002", 123),
+        ("20002", 789),
+    ]
+    assert set(groups) == {
+        (123, "10001"),
+        (456, "10001"),
+        (555, "10001"),
+        (123, "20002"),
+        (456, "20002"),
+        (789, "20002"),
+    }

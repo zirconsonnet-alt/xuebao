@@ -121,8 +121,7 @@ class Viewer:
     async def download_image_from_segment(self, segment, save_path: Path):
         url = segment.data.get('url') or segment.data.get('file')
         if url:
-            await self.download_image(url, save_path)
-            return True
+            return await self.download_image(url, save_path)
         return False
 
     async def download_images_from_message(
@@ -156,55 +155,53 @@ class Viewer:
             task_id = f"{today.strftime('%Y-%m-%d')}-{index}"
             task_dir = self.data / task_id
             screenshots_dir = task_dir / "screen_shots"
+            from .tools import confirm_learning_write
+            await self.send("请发送问题图片。")
+            question = await self.handle_input(120)
+            images = [seg for seg in question.get_message() if seg.type == "image"]
+            if not images:
+                await self.send("没有收到问题图片，未保存。")
+                return
+            await self.send("请发送回放图片，说“发完了”或回复 0 结束收集。")
+            screenshots = []
+            refs = []
+            while True:
+                event = await self.handle_input(60)
+                msg = event.get_message()
+                text = msg.extract_plain_text().strip()
+                if text in {"0", "发完了", "结束收集", "没有了", "下一步", "跳过"}:
+                    break
+                if text in {"取消", "退出", "算了"}:
+                    return
+                batch = [seg for seg in msg if seg.type == "image"]
+                if batch:
+                    screenshots.extend(batch)
+                    refs.append(str(event.message_id))
+            await self.send("请发送本次学习周期的进度描述。")
+            progress_event = await self.handle_input(120)
+            progress_text = progress_event.get_message().extract_plain_text().strip()
+            if not progress_text or progress_text in {"取消", "退出", "算了"}:
+                return
+            detail = (f"学习周期 {task_id} · 问题图片来自消息 {question.message_id}\n"
+                      f"回放 {len(screenshots)} 张 · 消息 {', '.join(refs) or '无'}\n"
+                      f"将覆盖相同文件名的图片及进度 · {progress_text}")
+            if not await confirm_learning_write("collect_task", "保存学习记录", detail, event=progress_event):
+                return
             task_dir.mkdir(exist_ok=True, parents=True)
             screenshots_dir.mkdir(exist_ok=True)
-            await self.send("📝 请发送问题")
-            try:
-                event = await self.handle_input(120)
-            except SystemExitException:
-                await self.send('❌ 系统已退出')
-                return
-            saved_count = await self.download_images_from_message(
-                event.get_message(),
-                save_dir=task_dir,
-                filename_pattern="question.jpg",
-                max_count=1
-            )
-            if not saved_count:
-                await self.send("❌ 未收到问题，已退出")
-                return
-            await self.send("📝 问题已保存，请发送回放（输入0结束）")
-            total_screenshots = 0
-            while True:
+            saved = 0
+            for segment, path in [(images[0], task_dir / "question.jpg")] + [
+                (seg, screenshots_dir / f"screenshot_{n}.jpg") for n, seg in enumerate(screenshots)
+            ]:
                 try:
-                    event = await self.handle_input(60)
-                except SystemExitException:
-                    await self.send('❌ 系统已退出')
+                    if not await self.download_image_from_segment(segment, path):
+                        raise ValueError("图片下载失败")
+                except Exception:
+                    await self.send(f"已保存 {saved}/{1+len(screenshots)} 张图片，进度未保存。")
                     return
-                msg = event.get_message()
-                if msg.extract_plain_text().strip() == '0':
-                    await self.send("✅ 结束收集回放")
-                    break
-                count = await self.download_images_from_message(
-                    msg,
-                    save_dir=screenshots_dir,
-                    filename_pattern="screenshot_{index}.jpg"
-                )
-                if count > 0:
-                    total_screenshots += count
-                else:
-                    await self.send("📝 请发送回放或输入0结束")
-            await self.send("📝 请发送本次学习周期的进度描述")
-            try:
-                progress_event = await self.handle_input(120)
-            except SystemExitException:
-                await self.send('❌ 系统已退出')
-                return
-            progress_text = progress_event.get_message().extract_plain_text().strip()
-            progress_file = task_dir / "progress.txt"
-            with open(progress_file, 'w', encoding='utf-8') as f:
-                f.write(progress_text)
-            await self.send(f"✅ 共保存了{total_screenshots}张回放和进度描述")
+                saved += 1
+            (task_dir / "progress.txt").write_text(progress_text, encoding="utf-8")
+            await self.send(f"已保存问题、{len(screenshots)} 张回放和进度描述。")
         except SystemExitException:
             await self.send("❌ 已退出问题收集")
         except Exception as e:

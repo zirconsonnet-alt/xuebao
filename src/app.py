@@ -11,10 +11,12 @@ import traceback
 from pathlib import Path
 from typing import List, Optional
 
-from nonebot import get_app, get_driver, on_command, on_message, on_notice
+from nonebot import get_app, get_bot, get_bots, get_driver, on_command, on_message, on_notice
 from nonebot.adapters.onebot.v11 import (
     ActionFailed,
     Bot,
+    GroupDecreaseNoticeEvent,
+    GroupIncreaseNoticeEvent,
     GroupMessageEvent,
     Message,
     MessageEvent,
@@ -30,8 +32,48 @@ from nonebot_plugin_apscheduler import scheduler
 from src.services import load_internal_services
 from src.services._schedule import restore_scheduled_tool_jobs_to_runtime
 from src.services._ai.config_runtime import migrate_all_legacy_ai_assistant_configs, migrate_text_reply_defaults
+from src.services._memory.runtime import register_memory_tools
+from src.services._memory.history_runtime import register_history_tools
+from src.services._ai.context_retrieval import register_retrieval_tools
+from src.services.game_knowledge import register_game_knowledge_tools
+from src.services.game_records import register_game_record_tools
+from src.services.help_navigation import (
+    register_feature_help_tool,
+)
+from src.services.member_legacy import (
+    claim_member_legacy,
+    notify_member_legacy,
+    should_handle_legacy_claim,
+)
+from src.services.join_review import (
+    should_handle_join_review_reply,
+    start_join_review_vote,
+)
+from src.services.private_votes import (
+    handle_private_vote,
+    has_active_private_vote,
+    parse_private_vote_message,
+)
+from src.services.reputation import (
+    queue_invite_reputation,
+    settle_due_invite_reputation,
+)
+from src.services.community_governance import (
+    bot_is_group_owner,
+    compact_rules_text,
+    handle_private_community_support,
+    tick_community_governance,
+)
+from src.services.feature_hierarchy import (
+    parse_hierarchy_action,
+    resolve_entry,
+    send_entry_help,
+    set_entry_enabled,
+)
+from src.services._vision.model_catalog import refresh_catalog
 from src.services.ai import AIAssistantManager
 from src.services.base import ServiceConfigOption, migrate_all_legacy_service_configs
+from src.services.friend_verification import register_friend_verification
 from src.services.reminder import register_reminder_scheduler_jobs
 from src.services.registry import register_all_service_handlers, run_service, service_manager
 from src.support.api import codex_bridge, internal_api_router
@@ -62,11 +104,59 @@ from src.support.storage_guard import run_storage_guard, summarize_storage_revie
 
 load_internal_services()
 register_all_service_handlers()
+
+
+local_requests = on_message(priority=-2, block=False)
+
+
+@local_requests.handle()
+async def _local_request(bot: Bot, event: MessageEvent, matcher: Matcher):
+    from src.services.local_interactions import submit_request
+
+    await submit_request(
+        service_manager,
+        bot,
+        event,
+        matcher,
+        law_sender=_send_law_document,
+        private_manager_getter=get_private_ai_manager,
+    )
+
+
+async def _pending_response(event: MessageEvent):
+    from src.support.authorization import decision, has_pending_notice
+    return bool(decision(event) and has_pending_notice(event))
+
+
+pending_response = on_message(rule=Rule(_pending_response), priority=-10, block=True)
+
+
+@pending_response.handle()
+async def _(bot: Bot, event: MessageEvent):
+    from src.support.authorization import respond
+    farm_pending = False
+    response_group = bot
+    if isinstance(event, GroupMessageEvent):
+        from src.services.farm import _session
+        session = _session(event)
+        farm_pending = bool(session and session.pending)
+        response_group = await service_manager.get_group(event.group_id, self_id=event.self_id)
+    await respond(event, other_pending=farm_pending, group=response_group)
+
+register_friend_verification()
 from src.services._ai.command_history import register_command_history
 register_command_history()
+register_memory_tools()
+register_history_tools()
+register_retrieval_tools()
+register_game_knowledge_tools()
+register_game_record_tools()
 register_law_doc_tools()
 from src.services.feature_catalog import register_menu_tool
 register_menu_tool()
+from src.services._ai.tool_catalog import register_tool_catalog_tools
+register_tool_catalog_tools()
+register_feature_help_tool()
 get_app().include_router(internal_api_router)
 
 _private_ai_manager = None
@@ -1013,12 +1103,235 @@ async def _group_menu_poke_handler(bot: Bot, event: PokeNotifyEvent, matcher: Ma
     await service.handle_poke(event, matcher=matcher, bot=bot)
 
 
-menu_entry = on_command("功能菜单", aliases={"菜单", "服务"}, priority=2, block=True)
+member_decrease_notice = on_notice(
+    rule=Rule(
+        lambda event: isinstance(event, GroupDecreaseNoticeEvent)
+    ),
+    priority=1,
+    block=True,
+)
+
+
+@member_decrease_notice.handle()
+async def _member_decrease_handler(
+    bot: Bot,
+    event: GroupDecreaseNoticeEvent,
+):
+    await notify_member_legacy(bot, service_manager, event)
+
+
+member_increase_reputation = on_notice(
+    rule=Rule(
+        lambda event: isinstance(event, GroupIncreaseNoticeEvent)
+    ),
+    priority=1,
+    block=False,
+)
+
+
+@member_increase_reputation.handle()
+async def _member_increase_reputation_handler(
+    bot: Bot,
+    event: GroupIncreaseNoticeEvent,
+):
+    group = service_manager.get_group(
+        event.group_id,
+        self_id=event.self_id,
+    )
+    if await bot_is_group_owner(bot, group):
+        queue_invite_reputation(group, event)
+
+
+legacy_claim = on_message(
+    rule=Rule(
+        lambda event: (
+            isinstance(event, GroupMessageEvent)
+            and should_handle_legacy_claim(
+                service_manager,
+                event,
+            )
+        )
+    ),
+    priority=1,
+    block=True,
+)
+
+
+@legacy_claim.handle()
+async def _legacy_claim_handler(event: GroupMessageEvent):
+    await claim_member_legacy(service_manager, event)
+
+
+join_review_reply = on_message(
+    rule=Rule(
+        lambda event: (
+            isinstance(event, GroupMessageEvent)
+            and should_handle_join_review_reply(
+                service_manager,
+                event,
+            )
+        )
+    ),
+    priority=1,
+    block=True,
+)
+
+
+@join_review_reply.handle()
+async def _join_review_reply_handler(
+    bot: Bot,
+    event: GroupMessageEvent,
+):
+    from src.support.authorization import offer
+    group = service_manager.get_group(event.group_id, self_id=event.self_id)
+
+    async def start():
+        if not should_handle_join_review_reply(service_manager, event):
+            return {"message": "该申请已处理或过期。"}
+        await start_join_review_vote(bot, service_manager, event)
+
+    await offer(group, event, "发起入群投票", f"群 {event.group_id} · 通知 {event.reply.message_id}", start)
+
+
+menu_entry = on_command(
+    "菜单",
+    aliases={"功能", "功能菜单", "服务"},
+    priority=2,
+    block=True,
+)
 
 
 @menu_entry.handle()
 async def _(matcher: Matcher, event: GroupMessageEvent, arg: Message = CommandArg()):
     await handle_menu(matcher, event, arg)
+
+
+help_entry = on_command(
+    "帮助",
+    aliases={"功能帮助"},
+    priority=2,
+    block=True,
+)
+
+
+@help_entry.handle()
+async def _(
+    matcher: Matcher,
+    event: GroupMessageEvent,
+    arg: Message = CommandArg(),
+):
+    topic = arg.extract_plain_text().strip()
+    if not topic:
+        from src.services.menu_navigation import open_service_navigation
+
+        await open_service_navigation(
+            service_manager,
+            event,
+            matcher,
+            detach=True,
+        )
+        return
+    entry = resolve_entry(topic, service_manager)
+    if entry is None:
+        await matcher.send("没有找到对应分类、模块或功能。")
+        return
+    group = service_manager.get_group(
+        event.group_id,
+        self_id=event.self_id,
+    )
+    from src.services.menu_navigation import (
+        cancel_active_menu,
+        summon_menu_window,
+    )
+
+    cancel_active_menu(
+        self_id=event.self_id,
+        group_id=event.group_id,
+        user_id=event.user_id,
+    )
+    summon_menu_window(group, event)
+    await send_entry_help(
+        service_manager,
+        group,
+        event,
+        entry,
+    )
+
+
+def _is_hierarchy_entry_action(event: GroupMessageEvent) -> bool:
+    if any(
+        segment.type == "at"
+        and str(segment.data.get("qq")) != str(event.self_id)
+        for segment in event.get_message()
+    ):
+        return False
+    parsed = parse_hierarchy_action(
+        event.get_message().extract_plain_text()
+    )
+    if parsed is None:
+        return False
+    target, _action = parsed
+    return resolve_entry(target, service_manager) is not None
+
+
+hierarchy_entry_action = on_message(
+    rule=Rule(_is_hierarchy_entry_action),
+    priority=1,
+    block=True,
+)
+
+
+@hierarchy_entry_action.handle()
+async def _(
+    matcher: Matcher,
+    bot: Bot,
+    event: GroupMessageEvent,
+):
+    target, action = parse_hierarchy_action(
+        event.get_message().extract_plain_text()
+    )
+    entry = resolve_entry(target, service_manager)
+    if entry is None:
+        return
+    group = service_manager.get_group(
+        event.group_id,
+        self_id=event.self_id,
+    )
+    from src.services.menu_navigation import summon_menu_window
+
+    summon_menu_window(group, event)
+    if action == "help":
+        await send_entry_help(
+            service_manager,
+            group,
+            event,
+            entry,
+        )
+        return
+    from src.support.group import get_group_member_identity
+
+    identity = await get_group_member_identity(bot, event)
+    from src.services.community_governance import (
+        is_effective_community_admin,
+    )
+
+    if (
+        identity.get("role_code") not in {"admin", "owner"}
+        and not is_effective_community_admin(
+            group,
+            event.user_id,
+        )
+    ):
+        await group.send_msg("开启和关闭仅群主或管理员可用。")
+        return
+    _ok, message = await set_entry_enabled(
+        service_manager,
+        group,
+        event,
+        entry,
+        action == "enable",
+    )
+    await group.send_msg(message)
 
 
 law_query = on_command("群规", aliases={"查群规", "依据"}, priority=2, block=True)
@@ -1028,10 +1341,7 @@ law_query = on_command("群规", aliases={"查群规", "依据"}, priority=2, bl
 async def _(matcher: Matcher, arg: Message = CommandArg()):
     query = arg.extract_plain_text().strip()
     if not query:
-        await matcher.send(
-            "可查看：/群规原文、/简明群规、/群规FAQ原文\n"
-            "可查询：/群规 弹劾冻结、/条文 第三十五条、/FAQ 荣誉群主"
-        )
+        await matcher.send(compact_rules_text())
         return
     await matcher.send(format_law_search_response(query, source="all", limit=3))
 
@@ -1210,7 +1520,7 @@ async def _(matcher: Matcher, bot: Bot, event: MessageEvent, arg: Message = Comm
 
 @law_brief_original_query.handle()
 async def _(matcher: Matcher, bot: Bot, event: MessageEvent):
-    await _send_law_document(matcher, bot, event, "brief")
+    await matcher.send(compact_rules_text())
 
 
 @law_faq_original_query.handle()
@@ -1249,22 +1559,83 @@ menu_command = on_command("撤回", priority=5, block=True)
 
 @menu_command.handle()
 async def _(event: GroupMessageEvent):
-    if event.reply:
-        await service_manager.get_group(event.group_id, self_id=event.self_id).delete_msg(event.reply.message_id)
+    from src.services.operations import recall
+    await recall(service_manager.get_group(event.group_id, self_id=event.self_id), event)
+
+
+def _is_private_group_vote(event: MessageEvent) -> bool:
+    return bool(
+        isinstance(event, PrivateMessageEvent)
+        and has_active_private_vote()
+        and parse_private_vote_message(
+            event.get_message().extract_plain_text()
+        )
+        is not None
+    )
+
+
+private_group_vote = on_message(
+    rule=Rule(_is_private_group_vote),
+    priority=1,
+    block=False,
+)
+
+
+@private_group_vote.handle()
+async def _(
+    bot: Bot,
+    event: PrivateMessageEvent,
+    matcher: Matcher,
+):
+    if await handle_private_vote(bot, event):
+        matcher.stop_propagation()
+
+
+def _is_private_community_support(event: MessageEvent) -> bool:
+    if not isinstance(event, PrivateMessageEvent):
+        return False
+    text = event.get_message().extract_plain_text().strip()
+    return bool(
+        text.startswith("支持换届")
+        or text.startswith("支持结束争议")
+    )
+
+
+private_community_support = on_message(
+    rule=Rule(_is_private_community_support),
+    priority=1,
+    block=False,
+)
+
+
+@private_community_support.handle()
+async def _(
+    bot: Bot,
+    event: PrivateMessageEvent,
+    matcher: Matcher,
+):
+    handled = await handle_private_community_support(
+        bot,
+        event,
+        list(await _account_groups(bot)),
+    )
+    if handled:
+        matcher.stop_propagation()
 
 
 ai_private_msg = on_message(rule=Rule(_is_private_message_event), priority=20, block=True)
 
 
 @ai_private_msg.handle()
-async def _(event: PrivateMessageEvent):
+async def _(bot: Bot, event: PrivateMessageEvent):
     ai_manager = get_private_ai_manager()
-    ai_assistant = ai_manager.get_private_server(event.user_id)
+    ai_assistant = ai_manager.get_private_server(event.user_id, event.self_id)
+    ai_assistant._bind_runtime_bot(bot)
     if event.user_id in ai_assistant.black_list:
         return
     msg_text = event.get_message().extract_plain_text().strip()
-    if not msg_text and not event.reply:
-        await ai_private_msg.send("我现在只能处理文字消息。")
+    if not msg_text and not event.reply and not any(s.type == "image" for s in event.get_message()):
+        await ai_private_msg.send("请发送文字或图片。")
         return
     try:
         await ai_assistant.reply(event)
@@ -1284,7 +1655,7 @@ async def _(event: PokeNotifyEvent):
         return
 
     ai_manager = get_private_ai_manager()
-    ai_assistant = ai_manager.get_private_server(event.user_id)
+    ai_assistant = ai_manager.get_private_server(event.user_id, event.self_id)
     await ai_assistant.text_menu()
 
 
@@ -1296,19 +1667,16 @@ ai_private_voice = on_command('语音开关', aliases={'开启语音', '关闭�
 
 
 @ai_private_voice.handle()
-async def _(event: PrivateMessageEvent, command: tuple = Command()):
-    assistant = get_private_ai_manager().get_private_server(event.user_id)
-    if event.user_id in assistant.black_list:
-        return
-    name = command[0]
-    assistant.voice_enable = True if name == '开启语音' else False if name == '关闭语音' else not assistant.voice_enable
-    await ai_private_voice.send('语音回复已开启。' if assistant.voice_enable else '文字回复已开启。')
+async def _(bot: Bot, event: PrivateMessageEvent, command: tuple = Command()):
+    from src.services.local_interactions import change_private_setting, private_setting
+    assistant = get_private_ai_manager().get_private_server(event.user_id, event.self_id)
+    await change_private_setting(bot, event, assistant, private_setting(command[0]))
 
 
 @ai_private_speak.handle()
 async def _(event: PrivateMessageEvent, arg: Message = CommandArg()):
     ai_manager = get_private_ai_manager()
-    ai_assistant = ai_manager.get_private_server(event.user_id)
+    ai_assistant = ai_manager.get_private_server(event.user_id, event.self_id)
     if event.user_id in ai_assistant.black_list:
         return
 
@@ -1429,16 +1797,141 @@ async def cleanup_runtime_caches_on_startup():
     await _run_runtime_cache_cleanup("startup")
 
 
+@get_driver().on_startup
+async def recover_pending_game_rewards_on_startup():
+    from src.support.economy_rewards import get_game_reward_coordinator
+
+    try:
+        recovered = await asyncio.to_thread(
+            get_game_reward_coordinator().recover_pending
+        )
+        if recovered:
+            print(f"已恢复 {recovered} 笔未确认的游戏胜利奖励")
+    except Exception as exc:
+        print(f"恢复游戏胜利奖励失败: {exc}")
+
+
+@get_driver().on_startup
+async def refresh_model_catalog_on_startup():
+    task = asyncio.create_task(refresh_catalog(), name="refresh_modelscope_catalog_on_startup")
+
+    def finished(done):
+        if done.cancelled():
+            return
+        error = done.exception()
+        if error is not None:
+            print(f"ModelScope 目录刷新失败: {type(error).__name__}")
+
+    task.add_done_callback(finished)
+
+
+@scheduler.scheduled_job("interval", hours=6, id="refresh_modelscope_catalog")
+async def refresh_model_catalog_periodically():
+    try:
+        await refresh_catalog()
+    except Exception as exc:
+        print(f"ModelScope 目录定期刷新失败: {type(exc).__name__}")
+
+
+async def _account_groups(bot):
+    # 使用当前账号的成员关系发现冷启动后还未活跃的群。
+    groups = []
+    for item in await bot.get_group_list():
+        try:
+            gid = int(item["group_id"])
+            if gid > 0:
+                groups.append(service_manager.get_group(gid, self_id=bot.self_id))
+        except Exception as exc:
+            print(f"群上下文加载失败 {type(exc).__name__}")
+    return groups
+
+
+async def _visit_groups(callback):
+    done = set()
+    for bot in get_bots().values():
+        try:
+            groups = await _account_groups(bot)
+        except Exception as exc:
+            print(f"巡检群列表读取失败 {type(exc).__name__}")
+            continue
+        for group in groups:
+            if group.group_id in done:
+                continue
+            try:
+                if not await bot_is_group_owner(bot, group):
+                    continue
+                await callback(bot, group)
+                done.add(group.group_id)
+            except Exception as exc:
+                print(f"群 {group.group_id} 巡检失败 {type(exc).__name__}")
+
+
+@scheduler.scheduled_job("interval", minutes=5, id="settle_invite_reputation")
+async def settle_invite_reputation_periodically():
+    await _visit_groups(settle_due_invite_reputation)
+
+
+@scheduler.scheduled_job("interval", minutes=1, id="tick_community_governance")
+async def tick_community_governance_periodically():
+    await _visit_groups(tick_community_governance)
+
+
+@scheduler.scheduled_job("interval", hours=1, id="model_balance")
+async def check_model_balance():
+    from src.support.model_cost import refresh_balance
+    await refresh_balance()
+
+
 @get_driver().on_bot_connect
 async def restore_background_image_jobs(bot: Bot):
     from src.services._vision.image_jobs import restore_image_jobs
-    await restore_image_jobs(bot, service_manager, _iter_persisted_group_ids())
+    from src.services._ai.group_state import restore_media_description_tasks
+    from src.services._ai.conversation_state import restore_persisted_interjections
+    from src.services.suno import restore_suno_generations
+
+    group_ids = _iter_persisted_group_ids()
+    await restore_image_jobs(bot, service_manager, group_ids)
+    try:
+        await restore_media_description_tasks(bot, service_manager, group_ids)
+    except Exception as exc:
+        print(f"媒体描述任务恢复失败: {type(exc).__name__}")
+    try:
+        await restore_suno_generations(bot, service_manager, group_ids)
+    except Exception as exc:
+        print(f"Suno 任务恢复失败: {type(exc).__name__}")
+    try:
+        await restore_persisted_interjections(bot, service_manager, group_ids)
+    except Exception as exc:
+        print(f"主动接话恢复失败: {type(exc).__name__}")
+    await check_model_balance()
+
+
+@get_driver().on_bot_connect
+async def review_periodic_tasks(bot: Bot):
+    from src.services._schedule.policy import audit_periodic
+    persisted = set(_iter_persisted_group_ids())
+    if not persisted:
+        return
+    for item in await bot.get_group_list():
+        gid = int(item["group_id"])
+        if gid not in persisted:
+            continue
+        try:
+            service = await service_manager.get_service(gid, Services.Schedule, self_id=bot.self_id)
+            report = await audit_periodic(service)
+            if report["paused"] or report["unknown"]:
+                print(f"群 {gid} 周期任务已暂停 {len(report['paused'])}，待核实 {len(report['unknown'])}")
+        except Exception as exc:
+            print(f"群 {gid} 周期任务核实失败 {type(exc).__name__}")
 
 
 @get_driver().on_shutdown
 async def stop_background_image_jobs():
     from src.services._vision.image_jobs import stop_image_jobs
+    from src.services.suno import stop_suno_generations
+
     await stop_image_jobs()
+    await stop_suno_generations()
 
 
 @scheduler.scheduled_job(
@@ -1495,14 +1988,15 @@ def init_scheduled_callbacks() -> None:
                     else:
                         message = description
 
-                def make_msg_callback(gid, msg):
+                def make_msg_callback(gid, msg, callback):
                     async def cb():
                         group = group_context_factory.get_group(gid)
-                        await group.send_msg(f"⏰ 定时提醒：\n{msg}")
+                        from src.services._schedule.policy import deliver_reminder
+                        await deliver_reminder(group, callback, msg)
 
                     return cb
 
-                register_runtime_callback(callback_id, make_msg_callback(group_id, message))
+                register_runtime_callback(callback_id, make_msg_callback(group_id, message, callback_id))
             elif callback_id.startswith("wordcloud_daily_"):
 
                 def make_wordcloud_callback(gid):

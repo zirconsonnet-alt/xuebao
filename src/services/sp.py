@@ -125,19 +125,27 @@ class TurtleSoupService(BaseService):
         if balance < 5:
             return await reject(format_points_insufficient_message(
                 required_points=5, current_balance=balance, action_label='海龟汤开局'))
-        if not TurtleSoupGameManager().start_solo_game(
-            event.group_id, event.user_id, event.self_id, mode=mode, points_db=self.group.db,
-            request_id=event.message_id,
-        ):
-            return await reject('本群已有一个进行中的海龟汤游戏。')
-        return {'success': True, 'message': '已提交抽题任务；题目准备成功后开局并扣5积分。', 'pending': True, 'terminal': True}
+        from src.support.authorization import offer
+
+        async def launch():
+            if not self.enabled or self.group.db.get_balance(user_id=event.user_id, currency="points") < 5:
+                return {"success": False, "message": "服务已关闭或余额不足，未开局。"}
+            if not TurtleSoupGameManager().start_solo_game(
+                event.group_id, event.user_id, event.self_id, mode=mode, points_db=self.group.db,
+                request_id=event.message_id,
+            ):
+                return await reject('本群已有一个进行中的海龟汤游戏。')
+            return {'success': True, 'message': '已提交抽题任务；题目准备成功后开局并扣5积分。', 'pending': True, 'terminal': True}
+
+        label = "独立 AI 主持、雪豹陪玩" if mode == "companion" else "雪豹主持"
+        return await offer(self.group, event, "海龟汤开局", f"{label}，由 {event.user_id} 支付 5 积分，余额 {balance} → {balance-5}。", launch)
 
     async def _complete_mode_choice(self, origin):
         selected = await wait_mode_choice(origin)
         if selected is None or source_text(selected) in {'退出', '取消'}:
             return
         result = await self.solo_turtle_soup(selected)
-        if not result.get('success'):
+        if not result.get('success') and not result.get('delivered'):
             await self.group.send_msg(result['message'])
 
     @ai_tool(name='start_turtle_soup', category='turtle_soup', input_model=EmptyInput,
@@ -167,10 +175,12 @@ class TurtleSoupService(BaseService):
         if game.mode == 'companion':
             return {'success': False, 'message': '本局雪豹是陪玩玩家。请直接称呼“主持人”操作游戏；雪豹只能用 ask_turtle_soup_host 以玩家身份提问。'}
         if action == 'question' and not is_question(event.get_plaintext()):
-            return {'success': False, 'message': '正式提问须以问号结尾，纯问号不算提问；未扣次数。'}
+            return {'success': False, 'message': '请提出明确问题，纯问号不算提问；未扣次数。'}
         if action not in actions:
             return {'success': False, 'message': '不支持的游戏操作。'}
-        await game.perform_action(event, actions[action])
+        result = await game.perform_action(event, actions[action])
+        if isinstance(result, dict):
+            return result
         return {'success': True, 'message': '本局操作结果已直接发送。', 'terminal': True}
 
     @ai_tool(name='play_turtle_soup', category='turtle_soup', input_model=_PlayInput,
@@ -190,6 +200,26 @@ class TurtleSoupService(BaseService):
         if not isinstance(game, SoloTurtleSoupGame) or game.self_id != str(self_id):
             return {'success': False, 'message': '本群没有对应的海龟汤游戏。'}
         return await game.ask_as_companion(question.strip())
+
+    @ai_tool(
+        name='show_turtle_soup_help',
+        category='turtle_soup',
+        input_model=EmptyInput,
+        desc=(
+            '用户询问海龟汤怎么玩、主持模式、陪玩模式、提问、提示、结束或费用时调用。'
+            '只回答实际规则，不创建游戏、不扣积分。'
+        ),
+    )
+    async def show_turtle_soup_help_core(self, **kwargs):
+        return {
+            'success': True,
+            'message': (
+                '海龟汤从题库抽题。雪豹可亲自主持并知道汤底，也可作为陪玩和群友一起猜。'
+                '正式提问以问号结尾，主持人回答是/不是/无关；可用“提示”和“线索”。'
+                '发起者可用“结束”公布汤底。AI 模式每局发起者 5 积分，真人主持免费。'
+                '正式猜中者每次获得 3 积分，每日最多 6 分，并与其他四款游戏共享每日 15 分奖励上限。'
+            ),
+        }
 
     @service_action(cmd="海龟汤", need_arg=True, desc="打开海龟汤菜单")
     @check_enabled

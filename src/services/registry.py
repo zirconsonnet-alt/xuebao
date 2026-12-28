@@ -53,7 +53,7 @@ def _build_toggle_action_meta(service_cls: Type[BaseService], action: str) -> di
         "visible": True,
         "trigger_type": "command",
         "tool_callable": False,
-        "require_admin": False,
+        "require_admin": True,
         "require_owner": False,
         "allow_when_disabled": True,
     }
@@ -196,7 +196,7 @@ def _record_service_command_ai_context(
     from src.services._ai.message_bridge import record_group_user_command
 
     context_text = _build_ai_command_context_text(service, action_meta, event, kwargs or {})
-    record_group_user_command(event.group_id, context_text)
+    record_group_user_command(event.group_id, context_text, self_id=event.self_id)
 
 
 async def _check_action_permissions(
@@ -293,8 +293,8 @@ async def _check_action_points_cost(
 
 class ServiceManager:
     def __init__(self):
-        self.groups: Dict[int, GroupContext] = {}
-        self.services: Dict[Services, Dict[int, BaseService]] = {}
+        self.groups: Dict[tuple[int, str | None], GroupContext] = {}
+        self.services: Dict[Services, Dict[tuple[int, str | None], BaseService]] = {}
         self.service_commands: Dict[Services, List[ServiceCommand]] = {}
         self._service_classes: Dict[Services, Type[BaseService]] = {}
 
@@ -339,23 +339,24 @@ class ServiceManager:
 
     def get_group(self, group_id: int, *, self_id=None) -> GroupContext:
         group = group_context_factory.get_group(group_id, self_id=self_id)
-        self.groups[group_id] = group
+        self.groups[(int(group_id), str(self_id) if self_id not in (None, "") else None)] = group
         return group
 
     async def get_service(self, group_id: int, service_type: Services, *, self_id=None) -> BaseService:
         self.services.setdefault(service_type, {})
         group = self.get_group(group_id, self_id=self_id)
+        key = (int(group_id), str(self_id) if self_id not in (None, "") else None)
 
-        if group_id not in self.services[service_type]:
+        if key not in self.services[service_type]:
             service_cls = self._service_classes.get(service_type)
             if not service_cls:
                 service_cls = _load_service_class(service_type)
                 self._service_classes[service_type] = service_cls
                 self._collect_service_commands(service_cls)
                 service_bridge.init_service_tools()
-            self.services[service_type][group_id] = service_cls(group)
+            self.services[service_type][key] = service_cls(group)
 
-        return self.services[service_type][group_id]
+        return self.services[service_type][key]
 
     def get_all_service_types(self) -> List[Services]:
         return list(self.service_commands.keys())
@@ -372,9 +373,9 @@ class ServiceManager:
         return service_cls.get_default_action_name()
 
     async def get_bound_commands(
-        self, group_id: int, service_type: Services
+        self, group_id: int, service_type: Services, *, self_id=None
     ) -> List[Tuple[ServiceCommand, callable]]:
-        service = await self.get_service(group_id, service_type)
+        service = await self.get_service(group_id, service_type, self_id=self_id)
         result = []
         for cmd in self.get_service_commands(service_type):
             handler = getattr(service, cmd.handler_name)
@@ -393,7 +394,7 @@ class ServiceManager:
         lines = ["群服务面板："]
         for stype in self.get_all_service_types():
             try:
-                service = await self.get_service(group.group_id, stype)
+                service = await self.get_service(group.group_id, stype, self_id=group.self_id)
                 enabled = bool(getattr(service, "enabled", False))
             except Exception:
                 enabled = False
@@ -424,7 +425,79 @@ def _register_command(service_enum, action, meta):
     async def _(bot: Bot, event: GroupMessageEvent, matcher: Matcher = Matcher(), arg: Message = CommandArg()):
         kwargs = {"event": event, "matcher": matcher, "bot": bot}
         if meta.get("need_arg", False):
-            kwargs["arg"] = arg
+            service = await service_manager.get_service(
+                event.group_id,
+                service_enum,
+                self_id=event.self_id,
+            )
+            command = next(
+                (
+                    item
+                    for item in service_manager.get_service_commands(
+                        service_enum
+                    )
+                    if item.handler_name == action
+                ),
+                None,
+            )
+            if command is None:
+                kwargs["arg"] = arg
+            else:
+                from .command_arguments import prepare_argument
+                from .feature_catalog import (
+                    feature_enabled,
+                    feature_for_action,
+                )
+                from .feature_hierarchy import command_enabled
+
+                feature = feature_for_action(service_enum, action)
+                allow_when_disabled = bool(
+                    meta.get("allow_when_disabled", False)
+                )
+                feature_ready = (
+                    allow_when_disabled
+                    or feature is None
+                    or (
+                        feature_enabled(
+                            service.group,
+                            feature,
+                            service_manager,
+                        )
+                        and command_enabled(
+                            service.group,
+                            feature,
+                            action,
+                        )
+                    )
+                )
+                has_permission, _ = await _check_action_permissions(
+                    service,
+                    action_meta=meta,
+                    event=event,
+                )
+                if (
+                    feature_ready
+                    and (
+                        allow_when_disabled
+                        or getattr(service, "enabled", False)
+                    )
+                    and has_permission
+                ):
+                    prepared = await prepare_argument(
+                        service_manager,
+                        service.group,
+                        event,
+                        service,
+                        command,
+                        arg,
+                        service_enum,
+                        call_kwargs=kwargs,
+                    )
+                    if prepared is None:
+                        return
+                    kwargs["arg"] = prepared
+                else:
+                    kwargs["arg"] = arg
         await run_service(
             group_id=event.group_id,
             service_enum=service_enum,
@@ -503,6 +576,11 @@ def register_all_service_handlers():
         if not service_enum:
             print("注册失败：没有 service_type")
             continue
+        # 初始化时遇到循环导入的服务，在全部插件加载完后补齐同一份目录。
+        if (service_enum not in service_manager._service_classes
+                and _SERVICE_CLASS_IMPORTS.get(service_enum) == (service_cls.__module__, service_cls.__name__)):
+            service_manager._service_classes[service_enum] = service_cls
+            service_manager._collect_service_commands(service_cls)
         for attr in dir(service_cls):
             method = getattr(service_cls, attr)
             if meta := _resolve_service_action_meta(service_cls, attr, method):
@@ -514,6 +592,7 @@ def register_all_service_handlers():
             if meta := getattr(method, "__service_request__", None):
                 _register_request(service_enum, attr, meta)
 
+    service_bridge.init_service_tools()
     _handlers_registered = True
 
 
@@ -523,33 +602,35 @@ async def run_service(
     service_enum,
     action: str,
     event=None,
+    _approved=False,
+    _manager=None,
     **kwargs,
 ):
     try:
-        service = await service_manager.get_service(
-            group_id,
-            service_enum,
-            self_id=getattr(event, "self_id", None),
-        )
+        manager = _manager or service_manager
+        get_service = manager.get_service
+        parameters = inspect.signature(get_service).parameters
+        service_kwargs = {}
+        if (
+            'self_id' in parameters
+            or any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            )
+        ):
+            service_kwargs['self_id'] = getattr(event, "self_id", None)
+        service = await get_service(group_id, service_enum, **service_kwargs)
         method = getattr(service, action, None)
         if method is None:
             raise AttributeError(f"{service.__class__.__name__} 没有方法 {action}")
 
         action_meta = _resolve_service_action_meta(service.__class__, action, method)
         allow_when_disabled = bool(action_meta.get("allow_when_disabled", False)) if action_meta else False
-        if action_meta and event is not None and action == service.__class__.get_default_action_name() and action not in {'enable_service', 'disable_service'}:
-            from .menu_navigation import open_service_navigation
-            await open_service_navigation(service_manager, event, kwargs.get('matcher'), service_enum, detach=True)
-            return {'status': True, 'message': 'feature_menu_opened'}
-        from .feature_navigation import SETTINGS_ACTIONS
-        if action not in {'enable_service', 'disable_service', 'service_entry'} | SETTINGS_ACTIONS and not allow_when_disabled:
-            from .feature_catalog import feature_for_action, feature_enabled
-            feature = feature_for_action(service_enum, action)
-            if feature is not None and not feature_enabled(service.group, feature, service_manager):
-                if action_meta and action_meta.get('trigger_type', 'command') == 'command':
-                    await service.group.send_msg(f'{feature.title}未开启，请联系管理员在机器人设置中开启。')
-                return {'status': False, 'error': 'feature_disabled'}
-
+        default_action_name = getattr(
+            service.__class__,
+            "get_default_action_name",
+            lambda: "",
+        )()
         availability_checker = getattr(service, "check_service_availability", None)
         if callable(availability_checker):
             service_available, unavailable_reason = await availability_checker(
@@ -561,6 +642,23 @@ async def run_service(
                 await service.group.send_msg(unavailable_reason or "⛔ 当前环境不可使用该服务。")
                 return {"status": False, "error": "service_unavailable"}
 
+        from .feature_navigation import SETTINGS_ACTIONS
+        if action not in {'enable_service', 'disable_service', 'service_entry'} | SETTINGS_ACTIONS and not allow_when_disabled:
+            from .feature_catalog import feature_for_action, feature_enabled
+            feature = feature_for_action(service_enum, action)
+            if feature is not None and not feature_enabled(service.group, feature, manager):
+                if action_meta and action_meta.get('trigger_type', 'command') == 'command':
+                    await service.group.send_msg(f'{feature.title}未开启，请联系管理员在「/菜单」中开启。')
+                return {'status': False, 'error': 'feature_disabled'}
+            if feature is not None:
+                from .feature_hierarchy import command_enabled
+
+                if not command_enabled(service.group, feature, action):
+                    await service.group.send_msg(
+                        f"该功能入口已关闭，请联系管理员在「/菜单」中开启。"
+                    )
+                    return {'status': False, 'error': 'command_disabled'}
+
         if hasattr(service, "enabled") and not getattr(service, "enabled", False):
             if not allow_when_disabled:
                 if action_meta:
@@ -570,10 +668,13 @@ async def run_service(
         if action_meta and not service.is_feature_enabled(action, default=True):
             await service.group.send_msg(
                 f"⛔ 功能『{action_meta.get('cmd', action)}』已在本群设置为关闭。\n"
-                f"管理员请使用『/设置』开启后再试。"
+                f"管理员请使用『/菜单』开启后再试。"
             )
             return {"status": False, "error": "feature_disabled"}
 
+        if action == "disable_service" and service_enum in {Services.Vote, Services.Request}:
+            await service.group.send_msg("治理功能属于核心功能，不能关闭。")
+            return
         has_permission, permission_error = await _check_action_permissions(
             service,
             action_meta=action_meta,
@@ -583,6 +684,37 @@ async def run_service(
             await service.group.send_msg(f"⛔ {permission_error}")
             return {"status": False, "error": "permission_denied"}
 
+        if action_meta and event is not None:
+            from .operations import check_native, register_preview, ADMIN, COMMUNITY_ADMIN, admin
+            if not await check_native(action_meta, kwargs.get("bot"), event):
+                await service.group.send_msg("当前权限或使用条件不满足。")
+                return {"status": False, "error": "permission_denied"}
+            if action_meta["cmd"] in ADMIN or action in {"enable_service", "disable_service"}:
+                if not await admin(service.group, event, community=action_meta["cmd"] in COMMUNITY_ADMIN):
+                    await service.group.send_msg("仅群主或管理员可操作。")
+                    return {"status": False, "error": "permission_denied"}
+
+        from .natural_commands import SERVICE_PAGES
+        if action_meta and event is not None and (action == default_action_name or action_meta["cmd"] in SERVICE_PAGES) and action not in {'enable_service', 'disable_service'}:
+            from .menu_navigation import open_service_navigation
+            await open_service_navigation(manager, event, kwargs.get('matcher'), service_enum, detach=True)
+            return {'status': True, 'message': 'feature_menu_opened'}
+
+        if action_meta and event is not None and not _approved:
+            async def execute():
+                if action_meta.get("require_admin") or action_meta.get("require_owner"):
+                    info = await service.group.get_group_member_info(event.user_id)
+                    if info.get("role") != "owner" and (action_meta.get("require_owner") or info.get("role") != "admin"):
+                        return {"success": False, "message": "权限已变化，未执行。"}
+                return await run_service(group_id=group_id, service_enum=service_enum,
+                                         action=action, event=event, _approved=True, _manager=manager, **kwargs)
+            preview = await register_preview(service, event, action_meta, action, kwargs, execute)
+            if preview is not None:
+                return preview
+
+        desired = kwargs.pop("_desired", None)
+        if action == "toggle_thinking" and getattr(service, "thinking_enable", None) == "auto":
+            kwargs["desired"] = desired if isinstance(desired, bool) else True
         has_points, points_error = await _check_action_points_cost(
             service,
             action=action,
@@ -609,14 +741,59 @@ async def run_service(
             event=event,
             kwargs=filtered_kwargs,
         )
-        return await method(**filtered_kwargs)
-    except (FinishedException, RejectedException, PausedException):
+        from ._ai.model_requests import (
+            begin_cost_scope,
+            begin_task_scope,
+            current_task_id,
+            end_cost_scope,
+            end_task_scope,
+            task_id_for_event,
+        )
+        scope_token = begin_cost_scope(
+            bot_id=getattr(event, "self_id", None),
+            group_id=getattr(event, "group_id", None),
+            user_id=getattr(event, "user_id", None),
+        )
+        task_token = begin_task_scope(
+            current_task_id() or task_id_for_event("command", event)
+        ) if event is not None else None
+        try:
+            result = await method(**filtered_kwargs)
+        finally:
+            end_task_scope(task_token)
+            end_cost_scope(scope_token)
+        if event:
+            from ._memory.runtime import record_native_participation
+            record_native_participation(
+                service,
+                event,
+                action,
+                result,
+                label=action_meta.get("cmd", action) if action_meta else action,
+            )
+        if event and action_meta and action_meta.get("visible", True) and isinstance(result, dict):
+            from .feature_catalog import feature_for_action
+            from ._memory.runtime import record_feature
+            record_feature(service.group, feature_for_action(service_enum, action), event, result)
+        return result
+    except (FinishedException, RejectedException, PausedException) as exc:
+        if event is not None and isinstance(exc, FinishedException) and "service" in locals():
+            from ._memory.runtime import record_native_participation
+            record_native_participation(
+                service,
+                event,
+                action,
+                {"success": True, "message": "已发送消息。"},
+                label=action_meta.get("cmd", action) if locals().get("action_meta") else action,
+            )
         return {"status": True, "message": "matcher_flow_finished"}
     except Exception as e:
         error_id = uuid.uuid4().hex[:8]
         traceback.print_exc()
         try:
-            group = service_manager.get_group(group_id)
+            group = service_manager.get_group(
+                group_id, self_id=getattr(event, "self_id", None),
+            )
             await group.send_msg(f"❌ 操作失败（错误ID：{error_id}）")
         except Exception:
             pass

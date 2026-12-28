@@ -104,8 +104,9 @@ def test_sync_recent_group_bot_outputs_imports_video_history_once(monkeypatch, t
     }
 
     class DummyManager:
-        def get_group_server(self, group_id: int):
+        def get_group_server(self, group_id: int, self_id=None):
             assert group_id == 766072328
+            assert str(self_id) == "999001"
             return assistant
 
     class DummyGroup:
@@ -120,7 +121,7 @@ def test_sync_recent_group_bot_outputs_imports_video_history_once(monkeypatch, t
     monkeypatch.setattr(
         group_module.GroupManager,
         "get_group",
-        classmethod(lambda cls, group_id: DummyGroup()),
+        classmethod(lambda cls, group_id, self_id=None: DummyGroup()),
     )
 
     recorded_count = asyncio.run(sync_recent_group_bot_outputs(766072328, 999001))

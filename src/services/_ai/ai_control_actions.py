@@ -53,8 +53,8 @@ class AIControlActionMixin:
         await self.group.send_msg(f"✅ 工具调用已{'开启' if self.tools_enable else '关闭'}。")
 
     @service_action(cmd="思考模式", desc="切换深度思考模式", require_admin=True)
-    async def toggle_thinking(self, event: GroupMessageEvent):
-        self.thinking_enable = not self.thinking_enable
+    async def toggle_thinking(self, event: GroupMessageEvent, desired: bool | None = None):
+        self.thinking_enable = desired if isinstance(desired, bool) else self.thinking_enable is not True
         await self.group.send_msg(f"✅ 深度思考模式已{'开启' if self.thinking_enable else '关闭'}。")
 
     @service_action(cmd="限频开关", desc="切换使用频率限制", require_admin=True)

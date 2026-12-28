@@ -449,22 +449,67 @@ def _category_summary(models: list[dict[str, Any]]) -> dict[str, int]:
 def _build_model_status(bot_logs: str) -> dict[str, Any]:
     config_dir = _ai_config_dir()
     chains = _read_json_object(config_dir / "ai_model_chains.json")
+    catalog = _read_json_object(config_dir / "ai_model_catalog.json")
     runtime_config = _read_json_object(config_dir / "ai_support.json")
     secrets = _read_json_object(config_dir / "ai_support_secrets.json")
     upstreams = _upstream_snapshot(secrets)
 
     categories: list[dict[str, Any]] = []
     for key, label in AI_MODEL_CATEGORY_LABELS.items():
-        model_names, source = _model_list(chains, key)
-        models = [
-            _model_status(
-                model,
-                source=source,
-                upstream=_resolve_model_upstream(model, upstreams),
-                logs=bot_logs,
-            )
-            for model in model_names
+        catalog_capabilities = {
+            "vision_models": {"image_understanding", "video_understanding"},
+            "image_generation_models": {"text_to_image", "image_edit"},
+        }.get(key)
+        catalog_items = [
+            item for item in catalog.get("models", [])
+            if isinstance(item, dict)
+            and catalog_capabilities
+            and catalog_capabilities.intersection(item.get("capabilities", []))
         ]
+        if catalog_items:
+            catalog_items.sort(
+                key=lambda item: (
+                    (item.get("health") or {}).get("status") == "healthy",
+                    int(item.get("downloads") or 0),
+                    int(item.get("created") or 0),
+                ),
+                reverse=True,
+            )
+            models = []
+            for item in catalog_items[:20]:
+                model_name = str(item.get("model") or "")
+                status = _model_status(
+                    model_name,
+                    source="自动目录",
+                    upstream=_resolve_model_upstream(model_name, upstreams),
+                    logs=bot_logs,
+                )
+                health = item.get("health") or {}
+                if health.get("status") == "unavailable":
+                    status.update(status="bad", status_text="自动目录标记不可用")
+                elif health.get("status") == "healthy":
+                    status.update(status="ok", status_text="最近调用成功")
+                elif health.get("status") == "degraded":
+                    status.update(status="warn", status_text="最近调用异常")
+                status.update(
+                    capabilities=list(item.get("capabilities") or []),
+                    downloads=int(item.get("downloads") or 0),
+                    created=int(item.get("created") or 0),
+                    health=health,
+                )
+                models.append(status)
+            source = "自动目录"
+        else:
+            model_names, source = _model_list(chains, key)
+            models = [
+                _model_status(
+                    model,
+                    source=source,
+                    upstream=_resolve_model_upstream(model, upstreams),
+                    logs=bot_logs,
+                )
+                for model in model_names
+            ]
         categories.append(
             {
                 "key": key,
@@ -488,7 +533,9 @@ def _build_model_status(bot_logs: str) -> dict[str, Any]:
             "upstream": fallback_upstream.get("label", ""),
         },
         "checked_at": _now_iso(),
-        "mode": "config_and_logs",
+        "mode": "auto_catalog_and_logs" if catalog.get("models") else "config_and_logs",
+        "catalog_checked_at": catalog.get("checked_at", ""),
+        "catalog_error": catalog.get("last_error", ""),
     }
 
 
@@ -837,6 +884,15 @@ async def api_config():
 async def api_status(request: Request):
     _require_auth(request)
     return await _collect_status_payload()
+
+
+@app.get("/api/model-cost")
+async def api_model_cost(request: Request):
+    _require_auth(request)
+    path = _ai_config_dir() / "model-cost-summary.json"
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf8"))
 
 
 @app.get("/api/healthcheck")
@@ -1376,6 +1432,10 @@ OPS_PANEL_HTML = """<!doctype html>
         <h2 style="margin:0">模型</h2>
         <button id="refreshModels">刷新模型</button>
       </div>
+      <details id="costReport" hidden>
+        <summary id="costSummary"></summary>
+        <pre id="costDetails"></pre>
+      </details>
       <div id="modelSummary" class="upstream-list" style="margin-bottom:12px"></div>
       <div id="modelList" class="model-list"></div>
     </section>
@@ -1674,6 +1734,8 @@ OPS_PANEL_HTML = """<!doctype html>
           const detailParts = [];
           detailParts.push(item.source || "");
           detailParts.push(item.upstream || "未知上游");
+          if (item.capabilities && item.capabilities.length) detailParts.push(`能力 ${item.capabilities.join("/")}`);
+          if (item.downloads) detailParts.push(`下载 ${item.downloads}`);
           if (item.upstream_base_url) detailParts.push(item.upstream_base_url);
           if (item.last_error && item.last_error.line) detailParts.push(item.last_error.line);
           detail.textContent = detailParts.filter(Boolean).join(" · ");
@@ -1713,6 +1775,35 @@ OPS_PANEL_HTML = """<!doctype html>
       try {
         const data = await api("/api/status");
         state.latestStatus = data;
+        api("/api/model-cost").then(report => {
+          $("costReport").hidden = !report.day;
+          if (!report.day) return;
+          const balance = report.balance ? "余额 ¥" + report.balance.value.toFixed(2) : "余额未知";
+          const sim = report.simulation;
+          const quality = report.quality && report.quality.today;
+          let extra = "";
+          if (sim && sim.totals) {
+            extra += " · 七日模拟 " + sim.window.elapsed_days + "/7 天" +
+              " · 受影响调用 " + sim.totals.affected_calls + " · 本轮会拦截 " + sim.totals.blocked_calls +
+              " · 节省估计 ¥" + sim.totals.estimate_saved_cny.toFixed(4) +
+              " · 疑似误拦 " + sim.totals.possible_false_blocks + " · 未知费用 " + sim.totals.unknown_calls;
+          }
+          if (quality) {
+            extra += " · 已交付需求 " + quality.delivered_tasks + "/" + quality.tasks +
+              " · 每成功需求成本 " + (quality.cost_per_delivered == null ? "—" : "¥" + quality.cost_per_delivered.toFixed(4));
+          }
+          $("costSummary").textContent = report.day + " · " + balance + " · 核算费用（含估算） 今日 ¥" +
+            report.today.toFixed(4) + " / 本月 ¥" + report.month.toFixed(4) + " · 预算" + report.mode + extra;
+          $("costDetails").textContent = report.details.map(x =>
+            [x.day, x.provider, x.model, x.flow, x.stage, x.calls + " 次", "失败 " + x.failures,
+              "有发送回执 " + x.delivered + "/" + x.tasks, "平均耗时 " + (x.seconds ?? 0).toFixed(2) + " 秒",
+              "缺用量 " + x.missing_usage, "候选 " + x.schemas, "工具定义估计 " + x.definitions,
+              "系统/当前/历史/工具估计 " + [x.system_input,x.user_input,x.history_input,x.tool_input].join("/"),
+              "推理 " + (x.reasoning ?? "未知"), "视觉 " + (x.visual ?? "未知"), "金额未知 " + x.unknown,
+              "估算 " + x.estimates, "待核实 ¥" + x.pending.toFixed(4), "核算 ¥" + x.cny.toFixed(4),
+              "缓存 " + (x.cache_input ? (100*x.hits/x.cache_input).toFixed(1) + "%" : "未知")].join(" · ")
+          ).join("\\n");
+        }).catch(() => { $("costReport").hidden = true; });
         renderContainers(data.containers || []);
         renderRuntimeHealth(data.runtime || null);
         setMessage("状态已刷新。");

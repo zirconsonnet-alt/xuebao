@@ -22,8 +22,6 @@ AI_SECRETS_CONFIG_PATH = AI_CONFIG_DIR / "ai_support_secrets.json"
 
 _RUNTIME_DEFAULTS: Dict[str, Any] = {
     "default_temperature": 1.0,
-    "tool_max_rounds": 3,
-    "tool_orchestrator": "langgraph",
     "official_llm_fallback_model": DEFAULT_LLM_MODEL,
     "mcp_servers": [],
     "max_msg_count": 40,
@@ -139,10 +137,7 @@ def _normalize_runtime_config(data: Dict[str, Any]) -> Dict[str, Any]:
     normalized = copy.deepcopy(_RUNTIME_DEFAULTS)
 
     normalized["default_temperature"] = _coerce_float(data.get("default_temperature"), normalized["default_temperature"])
-    normalized["tool_max_rounds"] = _coerce_int(data.get("tool_max_rounds"), normalized["tool_max_rounds"], minimum=1, maximum=8)
 
-    tool_orchestrator = _coerce_str(data.get("tool_orchestrator"), normalized["tool_orchestrator"]).strip().lower()
-    normalized["tool_orchestrator"] = tool_orchestrator if tool_orchestrator in {"internal", "langgraph"} else normalized["tool_orchestrator"]
     normalized["official_llm_fallback_model"] = _coerce_str(
         data.get("official_llm_fallback_model"),
         normalized["official_llm_fallback_model"],

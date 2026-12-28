@@ -1,7 +1,7 @@
 from typing import Union
 from nonebot.matcher import Matcher
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, PrivateMessageEvent
-from .enum import Phase
+from .enum import Kind, Phase
 from .player import Player
 from .player_manager import PlayerManager
 
@@ -18,6 +18,15 @@ class FormalHandler:
                 matcher.stop_propagation()
             if phase == Phase.NIGHT and raw_message.startswith('chat') and isinstance(event, GroupMessageEvent):
                 await this_player.send('狼队交流请私聊机器人，发送 chat 加内容。')
+                return
+            if (phase == Phase.NIGHT
+                    and this_player.kind == Kind.WEREWOLF
+                    and this_player.wolf_chat_observer
+                    and any(token in raw_message for token in (
+                        '你决定', '你来决定', '交给你', '你定刀', '由你定',
+                        '你来定', '听你的安排',
+                    ))):
+                this_player.wolf_chat_observer(this_player, raw_message)
                 return
             funcs = {
                 'get_target_player': player_manager.get_target_player,

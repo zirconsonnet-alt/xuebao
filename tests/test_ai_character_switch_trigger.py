@@ -41,6 +41,14 @@ class DummyAssistant:
         self.buffer_payloads.append({"args": args, "kwargs": kwargs})
 
 
+class DummyDB:
+    def get_service_state_entry(self, *_args):
+        return None
+
+    def upsert_service_state_entry(self, *_args):
+        return None
+
+
 class DummyService(AIServiceHandlerMixin):
     def __init__(self, assistant: DummyAssistant):
         self.enabled = True
@@ -52,16 +60,24 @@ class DummyService(AIServiceHandlerMixin):
         self.rate_limit_per_hour = 10
         self.thinking_enable = False
         self._assistant = assistant
+        self.participation_mode = "natural"
+        self.group = SimpleNamespace(group_id=654321, db=DummyDB())
 
     def get_ai_assistant(self, event):
         return self._assistant
 
 
 class DummyEvent:
+    _next_message_id = 100
+
     def __init__(self, message_text: str = "", message=None):
+        type(self)._next_message_id += 1
+        self.message_id = type(self)._next_message_id
+        self.self_id = 999
         self.user_id = 123456
         self.group_id = 654321
         self.reply = None
+        self.sender = SimpleNamespace(card="", nickname="")
         self._message = message if message is not None else Message(message_text)
 
     def get_message(self):
@@ -81,32 +97,23 @@ def _patch_runtime(monkeypatch) -> None:
     monkeypatch.setattr(handler_module, "is_player_in_werewolf_game", lambda _user_id: False)
 
 
-def test_other_character_name_can_switch_before_response_gate(monkeypatch) -> None:
-    _patch_runtime(monkeypatch)
-    assistant = DummyAssistant(current_name="宝宝", names=["雪豹", "宝宝"])
-    service = DummyService(assistant)
-    event = DummyEvent("雪豹")
-
-    asyncio.run(service.handle_ai_message(event))
-
-    assert assistant.switch_calls == ["雪豹"]
-    assert assistant.sent_messages == []
-    assert assistant.reply_calls == 0
-    assert assistant.buffer_calls == 0
-
-
-def test_current_character_name_still_sends_switch_message_without_redundant_switch(monkeypatch) -> None:
-    _patch_runtime(monkeypatch)
+def test_character_switching_trigger_is_disabled() -> None:
     assistant = DummyAssistant(current_name="雪豹", names=["雪豹", "宝宝"])
     service = DummyService(assistant)
-    event = DummyEvent("雪豹")
+    assert service._get_trigger_character_name("雪豹", assistant) is None
+    assert service._get_trigger_character_name("雪豹，给我抽张牌", assistant) is None
+    assert service._get_trigger_character_name("宝宝", assistant) is None
 
-    asyncio.run(service.handle_ai_message(event))
 
-    assert assistant.switch_calls == []
-    assert assistant.sent_messages == ["雪豹已上线"]
-    assert assistant.reply_calls == 0
-    assert assistant.buffer_calls == 0
+def test_character_switching_commands_and_menu_are_not_registered() -> None:
+    from src.services._ai.ai_character_actions import AICharacterActionMixin
+    from src.services._ai.ai_service_actions import AIServiceActionMixin
+    from src.services._ai.common import BASE_MENU_ITEMS
+
+    assert not hasattr(AIServiceActionMixin.switch_character, "__service_action__")
+    for method_name in ("add_character", "delete_character", "list_characters"):
+        assert not hasattr(getattr(AICharacterActionMixin, method_name), "__service_action__")
+    assert all(item.label != "切换人格" for item in BASE_MENU_ITEMS)
 
 
 def test_buffered_group_history_does_not_register_images_from_unaddressed_messages(monkeypatch) -> None:
@@ -126,6 +133,10 @@ def test_buffered_group_history_does_not_register_images_from_unaddressed_messag
 
     assert assistant.switch_calls == []
     assert assistant.reply_calls == 0
-    assert assistant.buffer_calls == 1
-    assert assistant.buffer_payloads[0]["args"][2] == "大家看这个"
-    assert assistant.buffer_payloads[0]["args"][3] is None
+    assert assistant.buffer_calls == 0
+    from src.services._ai.conversation_state import get_conversation_state
+
+    state = get_conversation_state(service.group, event.self_id)
+    record = next(item for item in state.recent if item["message_id"] == event.message_id)
+    assert record["text"] == "大家看这个"
+    assert record["images"] == []

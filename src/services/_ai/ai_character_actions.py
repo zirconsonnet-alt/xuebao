@@ -7,11 +7,15 @@ from src.support.core import TTSType
 from src.support.group import wait_for
 from src.services.base import service_action
 
-from .common import Character, get_default_character_names
+from .common import CHARACTER_SWITCHING_ENABLED, Character, get_default_character_names
+
+
+def _character_service_action(**kwargs):
+    return service_action(**kwargs) if CHARACTER_SWITCHING_ENABLED else (lambda func: func)
 
 
 class AICharacterActionMixin:
-    @service_action(cmd="添加角色", desc="添加自定义AI角色", require_admin=True)
+    @_character_service_action(cmd="添加角色", desc="添加自定义AI角色", require_admin=True)
     async def add_character(self, event: GroupMessageEvent):
         ai_assistant = self.get_ai_assistant(event)
         await self.group.send_msg("请输入新角色的名称（2-12个字符）：")
@@ -72,7 +76,7 @@ class AICharacterActionMixin:
             return
         await self.group.send_msg("❌ 添加角色失败，角色名可能已存在。")
 
-    @service_action(cmd="删除角色", desc="删除自定义AI角色", require_admin=True)
+    @_character_service_action(cmd="删除角色", desc="删除自定义AI角色", require_admin=True)
     async def delete_character(self, event: GroupMessageEvent):
         ai_assistant = self.get_ai_assistant(event)
         custom_chars = ai_assistant.get_custom_characters()
@@ -104,7 +108,7 @@ class AICharacterActionMixin:
             return
         await self.group.send_msg("❌ 删除失败。")
 
-    @service_action(cmd="角色列表", desc="查看所有可用角色", tool_callable=True)
+    @_character_service_action(cmd="角色列表", desc="查看所有可用角色", tool_callable=True)
     async def list_characters(self, event: GroupMessageEvent):
         ai_assistant = self.get_ai_assistant(event)
         default_names = get_default_character_names()

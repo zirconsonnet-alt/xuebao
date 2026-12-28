@@ -1,4 +1,6 @@
 import time
+import inspect
+import time
 from typing import Dict, Optional
 
 from nonebot import require
@@ -149,8 +151,22 @@ class EmojimixService(BaseService):
             return {"success": False, "message": "Emoji合成服务未开启"}
 
         try:
-            sent = await self._send_mix_result(code1=emoji1, code2=emoji2, silent=silent, notify_errors=False)
-            if not sent:
+            send_kwargs = {
+                "code1": emoji1,
+                "code2": emoji2,
+                "silent": silent,
+            }
+            parameters = inspect.signature(self._send_mix_result).parameters
+            if (
+                'notify_errors' in parameters
+                or any(
+                    parameter.kind == inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters.values()
+                )
+            ):
+                send_kwargs['notify_errors'] = False
+            sent = await self._send_mix_result(**send_kwargs)
+            if sent is False:
                 return {'success': False, 'message': '不支持这个表情组合，或者表情图片下载失败。'}
             return {"success": True, "message": "已发送合成结果", "delivered": True}
         except Exception as exc:

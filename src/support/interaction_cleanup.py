@@ -1,5 +1,7 @@
 """仅撤回显式登记的会话中间消息，不收集业务结果。"""
 
+import re
+
 from nonebot.adapters.onebot.v11 import GroupMessageEvent
 
 
@@ -46,8 +48,26 @@ class InteractionCleanup:
         for message_id in pending:
             await self._delete(message_id)
 
-    async def consume(self, event):
+    def is_control(self, event, purpose):
+        if getattr(event, "reply", None):
+            return False
+        message = getattr(event, "original_message", None) or event.get_message()
+        if any(segment.type != "text" for segment in message):
+            return False
+        text = message.extract_plain_text().strip()
+        if purpose == "entry":
+            return bool(re.fullmatch(r"[/／]?(?:游戏|菜单|群服务|功能菜单|设置|群设置|机器人设置|帮助|help|24点|雪豹杀|狼人杀|海龟汤|个人中心|我的活动|点歌|农场|群管理|谁是卧底)", text, re.I))
+        if purpose == "choice" and re.fullmatch(r"(?:扣)?\d+(?:\s*(?:help|帮助|开启|关闭))?", text, re.I):
+            return True
+        return purpose in {"choice", "control"} and text in {
+            "退出", "返回", "上一页", "下一页", "取消", "确认", "确定", "结束", "跳过",
+        }
+
+    async def consume(self, event, *, purpose="entry"):
         if not self.matches(event):
+            return
+        if not self.is_control(event, purpose):
+            await self.clear()
             return
         # 只在拿到本人角色后才尝试撤回群友消息；权限变化或平台限制只记日志。
         try:
@@ -61,17 +81,15 @@ class InteractionCleanup:
             print(f"[交互清理] 无法确认机器人管理权限，仅清理自己的消息: {exc}")
         await self.clear()
 
-    async def wait_event(self, *, timeout=120):
+    async def wait_event(self, *, timeout=120, accept=None):
         from nonebot_plugin_waiter import waiter
 
         @waiter(waits=["message"], keep_session=True, block=True)
         async def receive(event: GroupMessageEvent):
-            if self.matches(event):
+            if self.matches(event) and (accept is None or accept(event)):
                 return event
 
         event = await receive.wait(timeout=timeout, default=None)
-        if event is not None:
-            await self.consume(event)
         return event
 
     def save_result(self, key, message):

@@ -40,10 +40,11 @@ def test_ascii_rank_tool_dispatches_original_period_and_preserves_command(monkey
     assert re.fullmatch(r"[a-zA-Z0-9_-]+", name)
     assert bridge._service_tools[name].method_name == f"{period}B话榜"
     assert bridge._service_tools[name].cmd == f"{period}B话榜"
+    from operation_helpers import command_context
     result = asyncio.run(tool_registry.execute_tool(
-        name, {"arg_text": "-k 测试"}, {"group_id": 123, "user_id": 456},
+        name, {"arg_text": "-k 测试"}, command_context(bridge, service, period+"B话榜"),
     ))
-    assert result["success"], result
+    assert not result["success"] and "实际回复" in result["message"], result
     assert len(calls) == 1
     assert calls[0]["keyword"] == "测试"
     assert (calls[0]["start"], calls[0]["stop"]) == _get_time_range_by_type(now, period)
@@ -51,12 +52,11 @@ def test_ascii_rank_tool_dispatches_original_period_and_preserves_command(monkey
 
 def test_entire_registered_tool_schema_has_valid_unique_names():
     from src.services import load_internal_services
-    from src.services._ai.tool_schema import ToolSchemaMixin
     from src.support.core import service_bridge
 
     load_internal_services()
     service_bridge.init_service_tools()
-    schemas = ToolSchemaMixin()._get_openai_tools_schema(exclude_categories=[], tools_enable=True, context={})
+    schemas = tool_registry.get_openai_tools_schema()
     names = [item["function"]["name"] for item in schemas]
     assert len(names) >= 62
     assert len(names) == len(set(names))

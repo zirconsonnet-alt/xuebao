@@ -30,26 +30,20 @@ def test_law_search_does_not_force_match_unrelated_noise():
     assert result["matches"] == []
 
 
-def test_law_doc_tool_gate_catches_law_lookup_without_tool_call():
+def test_law_doc_tool_uses_catalog_without_legacy_response_gate():
     register_law_doc_tools()
     tool = tool_registry.get_tool("query_law_docs")
 
     assert tool is not None
-    assert tool.gate is not None
-    assert gate_hit(tool.gate, "紧急护理程序是什么", "我没有找到紧急护理程序的相关条文")
-    assert not gate_hit(tool.gate, "今天吃什么", "可以吃点清淡的")
+    assert tool.gate is None
+    assert gate_hit(tool.gate, "紧急护理程序是什么", "我没有找到紧急护理程序的相关条文") is False
 
 
-def test_law_doc_tool_pre_route_catches_high_confidence_lookup():
+def test_law_doc_tool_has_no_legacy_pre_route_force():
     register_law_doc_tools()
     assistant = AIAssistantToolRuntimeMixin()
 
-    tool = assistant._select_preferred_tool_for_user("紧急护理程序是什么", exclude_categories=[])
-
-    assert tool is not None
-    assert tool.name == "query_law_docs"
-    assert assistant._select_preferred_tool_for_user("今天吃什么", exclude_categories=[]) is None
-    assert assistant._select_preferred_tool_for_user("这个依据是什么", exclude_categories=[]) is None
+    assert assistant._select_preferred_tool_for_user("紧急护理程序是什么", exclude_categories=[]) is None
 
 
 def test_law_original_plain_text_chunks_have_size_limit():

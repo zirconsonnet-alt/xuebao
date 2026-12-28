@@ -73,6 +73,16 @@ VENDOR_PLUGIN_OWNERS: dict[str, VendorOwner] = {
         owner_file="src/services/werewolf.py",
         notes="Werewolf service facade",
     ),
+    "nonebot_plugin_farm": VendorOwner(
+        owner_module="src.services.farm",
+        owner_file="src/services/farm.py",
+        notes="Farm 2.0.6 core adapted to Xuebao group-scoped identity",
+    ),
+    "logic_bingo": VendorOwner(
+        owner_module="src.services.logic_bingo",
+        owner_file="src/services/logic_bingo.py",
+        notes="Local logic-bingo rules and solver vendored for Xuebao",
+    ),
     "nonebot_plugin_whateat_pic": VendorOwner(
         owner_module="src.services.whateat",
         owner_file="src/services/whateat.py",

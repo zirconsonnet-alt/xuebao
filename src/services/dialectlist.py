@@ -156,7 +156,10 @@ def _make_rank_action(time_type: str):
                 await self.group.send_msg(f"❌ {exc}\n示例：/{time_type}B话榜 2026-02-01~2026-02-05 -k 关键词")
                 return
 
-        group_id = parsed.group_id or str(event.group_id)
+        if parsed.group_id and str(parsed.group_id) != str(event.group_id):
+            await self.group.send_msg("群聊仅可查询本群统计。")
+            return
+        group_id = str(event.group_id)
         await self._send_rank(
             event=event,
             group_id=str(group_id),
@@ -291,7 +294,10 @@ class DialectlistService(BaseService):
                 await self.group.send_msg(f"❌ {exc}\n示例：/B话榜 历史 2026-02-01~2026-02-05 -k 关键词")
                 return
 
-        group_id = parsed.group_id or str(event.group_id)
+        if parsed.group_id and str(parsed.group_id) != str(event.group_id):
+            await self.group.send_msg("群聊仅可查询本群统计。")
+            return
+        group_id = str(event.group_id)
         await self._send_rank(
             event=event,
             group_id=str(group_id),
@@ -331,7 +337,10 @@ class DialectlistService(BaseService):
             await self.group.send_msg("❌ 请 @ 某人或提供 QQ 号，例如：/看看B话 @某人 -k 关键词")
             return
 
-        group_id = parsed.group_id or str(event.group_id)
+        if parsed.group_id and str(parsed.group_id) != str(event.group_id):
+            await self.group.send_msg("群聊仅可查询本群统计。")
+            return
+        group_id = str(event.group_id)
         data = await get_user_message_counts(
             keyword=parsed.keyword,
             scene_ids=[str(group_id)],

@@ -19,7 +19,8 @@ def requested_mode(text: str) -> str:
 
 def is_question(text: str) -> bool:
     text = text.strip()
-    return bool(text.endswith(('?', '？')) and re.sub(r'[?？\s]', '', text))
+    return bool(re.sub(r'[?？\s]', '', text) and (
+        text.endswith(('?', '？', '吗', '么', '呢')) or re.search(r'是否|是不是|有没有|会不会|能不能|^请问|^我想问', text)))
 
 
 def is_start_request(text: str) -> bool:

@@ -87,7 +87,11 @@ async def handle_song_or_list(
 
         while True:
             if cleanup is not None:
-                selected_event = await cleanup.wait_event()
+                from src.services.menu_navigation import menu_choice
+                def choice(ev):
+                    text = ev.get_message().extract_plain_text().strip().lower()
+                    return menu_choice(text) or (text if text in (*NEXT_COMMAND, *PREVIOUS_COMMAND, *EXIT_COMMAND) or text.startswith(tuple(JUMP_PAGE_PREFIX)) else "")
+                selected_event = await cleanup.wait_event(accept=choice)
                 msg = selected_event.get_message() if selected_event is not None else None
             else:
                 msg = await prompt("")
@@ -95,17 +99,21 @@ async def handle_song_or_list(
                 await matcher.finish("等待超时，已退出选择")
             msg = msg.extract_plain_text().strip().lower()
 
-            if msg in EXIT_COMMAND:
+            if cleanup is not None and selected_event is not None:
+                msg = choice(selected_event)
+                if msg in (*NEXT_COMMAND, *PREVIOUS_COMMAND, *EXIT_COMMAND, "下一页", "上一页", "退出"):
+                    await cleanup.consume(selected_event, purpose="choice")
+            if msg in EXIT_COMMAND or msg == "退出":
                 await matcher.finish("已退出选择")
 
-            if msg in PREVIOUS_COMMAND:
+            if msg in PREVIOUS_COMMAND or msg == "上一页":
                 if song_list.is_first_page:
                     await tip_illegal("已经是第一页了")
                     continue
                 song_list.current_page -= 1
                 return song_list
 
-            if msg in NEXT_COMMAND:
+            if msg in NEXT_COMMAND or msg == "下一页":
                 if song_list.is_last_page:
                     await tip_illegal("已经是最后一页了")
                     continue
@@ -124,6 +132,8 @@ async def handle_song_or_list(
                 if not song_list.index_valid(index := int(msg) - 1):
                     await tip_illegal("序号输入有误，请重新输入")
                     continue
+                if cleanup is not None:
+                    await cleanup.consume(selected_event, purpose="choice")
                 try:
                     resp = await song_list.select(index)
                 except Exception:

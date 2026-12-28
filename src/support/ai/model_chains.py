@@ -1,12 +1,8 @@
 """AI 模型链条配置。
 
-重要：
-- LLM 模型列表
-- 视觉多模态模型列表
-- 画图模型列表
-
-统一都在 `config/ai_model_chains.json` 里维护。
-如果你在代码里要找“模型列表在哪里定义”，先看这个文件。
+语言模型链仍在 `config/ai_model_chains.json` 维护；识图、视频理解和画图
+优先使用 `src/services/_vision/model_catalog.py` 的 ModelScope 自动目录。
+旧视觉/画图配置只在首次迁移或自动目录不可用时作为启动兜底。
 """
 
 import copy

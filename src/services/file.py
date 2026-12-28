@@ -1,7 +1,7 @@
+from pathlib import Path
 import os
 import re
 import uuid
-from pprint import pprint
 
 import aiohttp
 from nonebot.adapters.onebot.v11.event import File
@@ -363,68 +363,92 @@ class FileService(BaseService):
     async def organize_files(self):
         if not self.enabled:
             await self.group.send_msg("❌ 文件服务未开启！")
-            return
+            return {"success": False, "message": "文件服务未开启。"}
+        processed = 0
         try:
             await self.group.send_msg("📋 开始整理群文件...")
             for file in await self.group.get_files():
                 await self._process_file(file)
+                processed += 1
             await self.group.send_msg("✅ 群文件整理完毕")
-        except Exception as e:
-            print(e)
+            return {"success": True, "processed": processed, "message": f"已整理 {processed} 个群文件。"}
+        except Exception as exc:
+            print(exc)
+            return {
+                "success": False,
+                "partial": True,
+                "processed": processed,
+                "message": f"已处理 {processed} 个文件后整理中断。",
+            }
+
+    async def duplicate_files(self, *, objects=False):
+        folder = await self.group.get_folder("群友作品")
+        if not folder:
+            return {}
+        files = await self.group.get_works(folder=folder)
+        seen, duplicates = set(), {}
+        for file in files:
+            name, fid = file.get("file_name"), file.get("file_id")
+            if name and name in seen and fid:
+                duplicates[(fid, name)] = file
+            seen.add(name)
+        return duplicates if objects else tuple(duplicates)
 
     @service_action(
         cmd="删除重名文件",
         desc="删除群文件中的重复文件",
         tool_callable=True,
     )
-    async def arrange_files(self):
+    async def arrange_files(self, expected=None):
         if not self.enabled:
-            await self.group.send_msg("❌ 文件服务未开启！")
-            return
-        try:
-            await self.group.send_msg("📋 开始删除“群友作品”文件夹中的重复作品...")
-            folder = await self.group.get_folder("群友作品")
-            files = await self.group.get_works(folder=folder)
-            seen_files = set()
-            for file in files:
-                if not (file_name := file.get("file_name")):
-                    continue
-                if file_name in seen_files:
-                    await self.group.delete_file(file)
-                else:
-                    seen_files.add(file_name)
-            await self.group.send_msg("✅ 整理完毕！")
-        except Exception as e:
-            print(e)
+            return {"success": False, "message": "文件服务未开启。"}
+        files = await self.duplicate_files(objects=True)
+        if expected is not None and tuple(files) != expected:
+            await self.group.send_msg("文件范围已变化，请重新查看并确认。")
+            return {"success": False, "partial": False, "processed": 0, "total": len(files),
+                    "message": "文件范围已变化，未删除。"}
+        removed = 0
+        total = len(files)
+        for file in files.values():
+            try:
+                await self.group.delete_file(file)
+            except Exception:
+                message = f"已处理 {removed}/{total} 项，后续删除未完成。"
+                await self.group.send_msg(message)
+                return {"success": False, "partial": removed > 0, "processed": removed,
+                        "total": total, "message": message}
+            removed += 1
+        message = f"已处理 {removed} 个重名文件。"
+        await self.group.send_msg(message)
+        return {"success": True, "partial": False, "processed": removed, "total": total, "message": message}
 
     @service_action(cmd="修改文件服务背景")
-    async def change_background(self):
-        await self.group.send_msg("📥 请发送新的背景图片（上传图片）或输入【退出】取消：")
+    async def change_background(self, event):
+        from src.support.authorization import confirm, scope
+        from .operations import admin
+        from .natural_commands import message_image
         try:
-            event = await wait_for_event(60)
-            message = event.message
-            if not message:
-                await self.group.send_msg("❌ 已取消")
+            selected = event
+            segment, source_id = message_image(event)
+            if not segment:
+                await self.group.send_msg("请发送新的背景图片，或输入【退出】取消。")
+                selected = await wait_for_event(60)
+                if not selected or scope(selected) != scope(event) or selected.get_message().extract_plain_text().strip() == "退出":
+                    await self.group.send_msg("已取消。")
+                    return
+                segment, source_id = message_image(selected)
+            if not segment or not (image := segment.data.get("url")):
+                await self.group.send_msg("未检测到图片，请重新操作。")
                 return
-            pprint(message)
-            image = None
-            file_ext = None
-            for seg in message:
-                if seg.type == "image":
-                    image = seg.data["url"]
-                    filename = seg.data["file"]
-                    if filename.endswith(".jpg"):
-                        file_ext = ".jpg"
-                    elif filename.endswith(".png"):
-                        file_ext = ".png"
-                    elif filename.endswith(".gif"):
-                        file_ext = ".gif"
-                    break
-            if not image:
-                await self.group.send_msg("❌ 未检测到图片，请重新操作")
+            file_ext = Path(segment.data.get("file", "")).suffix.lower()
+            if file_ext not in {".jpg", ".png", ".gif"}:
+                await self.group.send_msg("图片格式不合法。")
                 return
-            if not file_ext:
-                await self.group.send_msg("❌ 图片格式不合法")
+            if not await confirm(self.group, selected, "修改文件服务背景",
+                                 f"用消息 {source_id} 的图片替换群 {event.group_id} 的文件服务背景"):
+                return
+            if not self.enabled or not self.is_feature_enabled("change_background") or not await admin(self.group, event):
+                await self.group.send_msg("权限或功能状态已变化，未修改。")
                 return
             file_name = f"{uuid.uuid4()}{file_ext}"
             save_path = self.group.custom_path / file_name

@@ -89,7 +89,7 @@ def active_game(system, mode='host', limit=3):
 
 @pytest.mark.parametrize('text, valid', [
     ('是故障吗？', True), ('是故障吗?', True), ('句子？？？', True), ('。。。？', True),
-    ('？', False), ('??？', False), ('？ ？', False), (' ？？ \n', False), ('是故障吗', False), ('', False),
+    ('？', False), ('??？', False), ('？ ？', False), (' ？？ \n', False), ('是故障吗', True), ('', False),
 ])
 def test_question_mark_contract(text, valid):
     assert is_question(text) is valid
@@ -395,6 +395,9 @@ async def test_mode_question_accepts_short_reply_without_an_ai_chat_window(syste
     task = next(iter(sp._mode_choices.values()))
     choice.set_result(event('陪我玩', mid=2))
     await task
+    assert not calls
+    from src.support.authorization import respond
+    assert await respond(event("确认", mid=3))
     assert calls[0][1]['mode'] == 'companion' and calls[0][1]['request_id'] == 2
 
 

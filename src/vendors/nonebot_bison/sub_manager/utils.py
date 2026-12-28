@@ -129,3 +129,33 @@ async def only_allow_private(
 ):
     if not (hasattr(event, "message_type") and getattr(event, "message_type") == "private"):
         await matcher.finish("请在私聊中使用此命令")
+
+
+async def confirm_subscription(matcher, target, operation, detail):
+    from nonebot.matcher import current_bot, current_event
+    from src.services.registry import service_manager
+    from src.services.operations import admin
+    from src.services.feature_catalog import feature_enabled, feature_for_action
+    from src.support.authorization import confirm
+    from src.support.core import Services
+
+    event, bot = current_event.get(), current_bot.get()
+    gid = int(getattr(target, "group_id", 0) or 0)
+    origin = getattr(event, "group_id", None)
+    if not gid or origin and gid != origin:
+        await matcher.finish("请在目标群办理订阅。")
+    group = service_manager.get_group(gid, self_id=event.self_id)
+
+    async def allowed():
+        if not await SUPERUSER(bot, event) and not (origin and await admin(group, event)):
+            return False
+        service = await service_manager.get_service(gid, Services.Bison, self_id=event.self_id)
+        feature = feature_for_action(Services.Bison, "subscribe_up")
+        return service.enabled and (not feature or feature_enabled(group, feature, service_manager))
+
+    if not await allowed():
+        await matcher.finish("本群未启用订阅或无管理权限。")
+    if not await confirm(group if origin else bot, event, operation, f"群 {gid} · 操作者 {event.user_id}\n{detail}"):
+        await matcher.finish()
+    if not await allowed():
+        await matcher.finish("订阅权限或功能状态已变化，未执行。")

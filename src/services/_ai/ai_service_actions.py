@@ -3,12 +3,18 @@
 import json
 from typing import Any
 
+import nonebot
 from nonebot.adapters.onebot.v11 import GroupMessageEvent
 
 from src.services.base import service_action
 
 from .ai_character_actions import AICharacterActionMixin
 from .ai_control_actions import AIControlActionMixin
+from .common import CHARACTER_SWITCHING_ENABLED
+
+
+def _character_switch_action(**kwargs):
+    return service_action(**kwargs) if CHARACTER_SWITCHING_ENABLED else (lambda func: func)
 
 
 class AIServiceActionMixin(AICharacterActionMixin, AIControlActionMixin):
@@ -59,7 +65,7 @@ class AIServiceActionMixin(AICharacterActionMixin, AIControlActionMixin):
                 "tools_enable": bool(getattr(self, "tools_enable", False)),
                 "rate_limit_enable": bool(getattr(self, "rate_limit_enable", False)),
                 "rate_limit_per_hour": getattr(self, "rate_limit_per_hour", 0),
-                "thinking_enable": bool(getattr(self, "thinking_enable", False)),
+                "thinking_enable": getattr(self, "thinking_enable", "auto"),
                 "group_mode": bool(getattr(self, "group_mode", False)),
             },
             "msg_count": len(msg_list),
@@ -138,6 +144,11 @@ class AIServiceActionMixin(AICharacterActionMixin, AIControlActionMixin):
             runtime_bot = bot
             if ai_assistant is not None and hasattr(ai_assistant, "_get_runtime_bot"):
                 runtime_bot = ai_assistant._get_runtime_bot(bot)
+            if runtime_bot is None:
+                try:
+                    runtime_bot = nonebot.get_bot()
+                except Exception:
+                    runtime_bot = None
             if runtime_bot is not None:
                 message_result = await runtime_bot.send_group_msg(group_id=event.group_id, message=message)
                 normalized_message_id = self._extract_message_id(message_result)
@@ -155,7 +166,7 @@ class AIServiceActionMixin(AICharacterActionMixin, AIControlActionMixin):
         except Exception:
             pass
 
-    @service_action(cmd="切换人格", desc="切换AI人格角色", tool_callable=True, require_admin=True)
+    @_character_switch_action(cmd="切换人格", desc="切换AI人格角色", tool_callable=True, require_admin=True)
     async def switch_character(self, event: GroupMessageEvent):
         await self.get_ai_assistant(event).switch_character_menu()
 

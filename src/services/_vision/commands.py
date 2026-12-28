@@ -59,24 +59,17 @@ class VisionCommandMixin(VisionToolMixin):
         ai_context_label="识别图片内容",
     )
     async def describe_image_cmd(self, event: GroupMessageEvent):
-        await self.group.send_msg("请发送一张图片（60 秒内），或输入【退出】取消。")
-        ev = await wait_for_event(60)
-        if not ev:
-            await self.group.send_msg("⏱️ 超时，已取消。")
-            return
-
-        text = ev.get_message().extract_plain_text().strip()
-        if text.lower() == "退出":
-            await self.group.send_msg("❌ 已取消")
-            return
-
-        image_url = None
-        for seg in ev.get_message():
-            if seg.type == "image":
-                image_url = seg.data.get("url") or seg.data.get("file")
-                if image_url:
-                    break
-
+        from ..natural_commands import message_image
+        from src.support.authorization import scope
+        image, _ = message_image(event)
+        if not image:
+            await self.group.send_msg("请发送一张图片（60 秒内），或输入【退出】取消。")
+            ev = await wait_for_event(60)
+            if not ev or scope(ev) != scope(event) or ev.get_message().extract_plain_text().strip() == "退出":
+                await self.group.send_msg("已取消。")
+                return
+            image, _ = message_image(ev)
+        image_url = image and (image.data.get("url") or image.data.get("file"))
         if not image_url:
             await self.group.send_msg("❌ 未检测到图片，请重新发送一张图片。")
             return
@@ -115,6 +108,11 @@ class VisionCommandMixin(VisionToolMixin):
             if not resp or resp.strip().lower() == '退出':
                 return
             prompt = resp.strip()
+        from src.support.authorization import payment
+        if not await payment(self.group, event, "生成图片", self._GENERATE_IMAGE_POINTS_COST, f"1 张 · {prompt}"):
+            return
+        if not self.enabled or not self.is_feature_enabled("generate_image_cmd", default=True):
+            return
         allowed, error_message = self._consume_generate_image_points(event)
         if not allowed:
             await self.group.send_msg(error_message)

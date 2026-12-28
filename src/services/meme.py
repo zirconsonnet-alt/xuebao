@@ -1,13 +1,30 @@
+import asyncio
+import hashlib
 import random
+import re
+import time
 import traceback
 from typing import Any, Dict, List, Optional
 
 import aiohttp
 import nonebot
-from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message
+from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
 
 from src.support.core import GenerateMemeInput, ListMemesInput, Services, ai_tool
 from src.support.group import Group
+from src.services._ai.message_utils import build_message_record
+from src.services._meme_library import (
+    ImageSourceError,
+    MemeItem,
+    MemeLibraryStore,
+    VISION_INDEX_PROMPT,
+    merge_tags,
+    parse_library_args,
+    parse_target_id,
+    parse_vision_metadata,
+    read_image_source,
+    validate_image_bytes,
+)
 
 from .base import BaseService, check_enabled, config_property, service_action
 
@@ -41,6 +58,444 @@ class MemeService(BaseService):
 
     def __init__(self, group: Group):
         super().__init__(group)
+
+    @property
+    def library(self) -> MemeLibraryStore:
+        library = getattr(self, "_library", None)
+        if library is None:
+            library = MemeLibraryStore(
+                self.group.group_path,
+                self.group.group_id,
+            )
+            self._library = library
+        return library
+
+    @staticmethod
+    def _format_file_size(size: int) -> str:
+        value = float(max(0, int(size)))
+        for unit in ("B", "KB", "MB", "GB"):
+            if value < 1024 or unit == "GB":
+                return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+            value /= 1024
+        return f"{value:.1f} GB"
+
+    @staticmethod
+    def _format_library_item(item: MemeItem, score: float | None = None) -> str:
+        lines = [f"#{item.id} [{item.category}] {item.caption or '暂无描述'}"]
+        if item.tags:
+            lines.append("标签：" + "、".join(item.tags))
+        if score is not None:
+            lines.append(f"匹配度：{score:.0f}")
+        return "\n".join(lines)
+
+    async def _event_image_source(
+        self,
+        event: GroupMessageEvent,
+        arg: Message | None,
+        bot: Bot | None,
+    ) -> str:
+        for payload in (arg, event.get_message()):
+            record = build_message_record(payload)
+            image_urls = record.get("image_urls") or []
+            if image_urls:
+                return str(image_urls[0])
+
+        reply_id = 0
+        for segment in event.get_message():
+            if segment.type != "reply":
+                continue
+            try:
+                reply_id = int(segment.data.get("id") or 0)
+            except (TypeError, ValueError):
+                reply_id = 0
+            if reply_id > 0:
+                break
+        if reply_id <= 0 or bot is None:
+            return ""
+        try:
+            payload = await bot.get_msg(message_id=reply_id)
+        except Exception:
+            return ""
+        record = build_message_record(payload)
+        image_urls = record.get("image_urls") or []
+        return str(image_urls[0]) if image_urls else ""
+
+    async def _describe_library_item(self, item: MemeItem) -> tuple[str, list[str]]:
+        try:
+            from src.services.registry import service_manager
+
+            vision = await service_manager.get_service(
+                self.group.group_id,
+                Services.Vision,
+            )
+            raw = await asyncio.wait_for(
+                vision._describe_image_api(
+                    str(self.library.path_for(item)),
+                    VISION_INDEX_PROMPT,
+                ),
+                timeout=45,
+            )
+        except Exception as exc:
+            print(f"[表情库] 视觉标注失败 #{item.id}: {exc}")
+            return "", []
+        return parse_vision_metadata(raw)
+
+    async def _save_library_image(
+        self,
+        *,
+        event: GroupMessageEvent,
+        arg: Message | None,
+        bot: Bot | None,
+    ) -> tuple[MemeItem, bool, bool]:
+        category, tags = parse_library_args(
+            (arg.extract_plain_text() if arg is not None else "")
+        )
+        source = await self._event_image_source(event, arg, bot)
+        if not source:
+            raise ImageSourceError(
+                "请回复一张图片，或在指令后附带图片。"
+                "用法：/表情库添加 开心 好笑"
+            )
+        image_bytes = await read_image_source(source, bot=bot)
+        media_type, suffix, _width, _height = validate_image_bytes(image_bytes)
+        item, created = self.library.add_image(
+            image_bytes,
+            suffix=suffix,
+            media_type=media_type,
+            category=category,
+            tags=tags,
+            source_user_id=event.user_id,
+        )
+        if not created:
+            return item, False, False
+
+        caption, vision_tags = await self._describe_library_item(item)
+        merged_tags = merge_tags(item.tags, vision_tags)
+        if caption or merged_tags != list(item.tags):
+            item = self.library.update_metadata(
+                item.id,
+                caption=caption,
+                tags=merged_tags,
+            )
+        return item, True, bool(caption or vision_tags)
+
+    async def _send_library_item(self, item: MemeItem):
+        image_path = self.library.path_for(item)
+        if not image_path.is_file():
+            raise FileNotFoundError("表情原图不存在")
+        image_bytes = image_path.read_bytes()
+        receipt = await UniMessage.image(raw=image_bytes).send()
+        from src.support.tool_delivery import record_delivery
+
+        record_delivery(receipt, kind="image")
+        from src.services._ai.message_bridge import record_group_media_output
+
+        record_group_media_output(
+            self.group.group_id,
+            text=f"表情库 #{item.id} {item.caption}".strip(),
+            image_bytes_list=[image_bytes],
+            image_suffix=image_path.suffix or ".png",
+            message_result=receipt,
+            self_id=getattr(self.group, "self_id", None),
+        )
+        return receipt
+
+    @ai_tool(
+        name="search_memes",
+        desc="搜索本群已保存的表情库。传入想表达的情绪、动作或用途，返回最多20个候选编号和描述；发送图片要再调用 send_meme。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "要表达的情绪、态度、动作或画面关键词",
+                },
+                "category": {
+                    "type": "string",
+                    "description": "可选的分类过滤",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "候选数量，默认8，最多20",
+                    "default": 8,
+                },
+            },
+            "required": ["query"],
+        },
+        category="memes",
+        triggers=["找表情包", "搜表情包", "来张表情"],
+    )
+    async def search_stored_memes_core(
+        self,
+        user_id: int,
+        group_id: int,
+        query: str,
+        category: str = "",
+        limit: int = 8,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        if not self.enabled:
+            return {"success": False, "message": "表情包服务未开启"}
+        results = self.library.search(
+            str(query or "")[:200],
+            category=str(category or "")[:32],
+            limit=limit,
+        )
+        results = [
+            (item, score) for item, score in results
+            if not self._item_blocked(user_id, item)
+        ]
+        items = [
+            {
+                "id": item.id,
+                "category": item.category,
+                "caption": item.caption,
+                "tags": list(item.tags),
+                "score": score,
+            }
+            for item, score in results
+        ]
+        return {
+            "success": True,
+            "message": f"找到 {len(items)} 张表情",
+            "data": {"items": items},
+        }
+
+    def _state_entry(self, scope: str, key: str):
+        try:
+            return self.get_state_entry(scope, key)
+        except Exception:
+            return None
+
+    def _set_state_entry(self, scope: str, key: str, value) -> None:
+        try:
+            self.put_state_entry(scope, key, value)
+        except Exception:
+            pass
+
+    def _item_blocked(self, user_id: int, item: MemeItem) -> bool:
+        if self._state_entry("blocked_digest", item.sha256):
+            return True
+        return bool(self._state_entry("automation", f"refuse:{int(user_id or 0)}:{item.sha256}"))
+
+    def _record_item_use(self, user_id: int, item: MemeItem, source: str) -> None:
+        try:
+            self.library.update_usage_context(item.id, {
+                "uses": [source],
+                "sources": [source],
+                "confidence": "medium",
+                "last_used_at": time.time(),
+            })
+        except Exception:
+            pass
+
+    async def request_save_image(self, *, event, sources, tags: str = "", bot=None) -> Dict[str, Any]:
+        if not self.enabled:
+            return {"success": False, "message": "表情包服务未开启"}
+        try:
+            member = await self.group.get_group_member_info(event.user_id)
+        except Exception:
+            member = {}
+        if member.get("role") not in {"owner", "admin"}:
+            return {"success": False, "message": "只有群主或管理员可以收藏本群共享表情。"}
+        raw = None
+        media_type = suffix = None
+        last_error = ""
+        for source in sources or []:
+            try:
+                raw = await read_image_source(str(source), bot=bot)
+                media_type, suffix, _width, _height = validate_image_bytes(raw)
+                break
+            except Exception as exc:
+                last_error = str(exc)
+                raw = None
+        if raw is None:
+            return {"success": False, "message": last_error or "没找到要收藏的图片，请重新发送或引用原图。"}
+        digest = hashlib.sha256(raw).hexdigest()
+        existing = self.library.get_by_digest(digest)
+        if existing is not None:
+            self._record_item_use(event.user_id, existing, "成员收藏表情")
+            return {"success": True, "message": f"这张表情已在本群表情库 #{existing.id}，无需重复收藏。", "data": {"id": existing.id}}
+        category, tag_list = parse_library_args(tags)
+        preview_lines = [f"群 {getattr(self.group, 'group_id', '')} · 操作者 {event.user_id}",
+                         "把这张图片加入本群共享表情库（仅本群可见，成员可搜索和发送）。"]
+        if category != "未分类" or tag_list:
+            preview_lines.append("分类/标签：" + " · ".join([category, *tag_list]))
+        from src.support.authorization import offer
+
+        async def execute():
+            if not self.enabled:
+                return {"message": "本群表情库服务已关闭，未收藏。"}
+            try:
+                info = await self.group.get_group_member_info(event.user_id)
+            except Exception:
+                info = {}
+            if info.get("role") not in {"owner", "admin"}:
+                return {"message": "权限已变化，未收藏。"}
+            current = self.library.get_by_digest(digest)
+            if current is not None:
+                self._record_item_use(event.user_id, current, "成员收藏表情")
+                return {"message": f"这张表情已在本群表情库 #{current.id}，无需重复收藏。"}
+            item, created = self.library.add_image(
+                raw,
+                suffix=suffix,
+                media_type=media_type,
+                category=category,
+                caption="",
+                tags=tag_list,
+                source_user_id=event.user_id,
+            )
+            if created:
+                try:
+                    self.library.update_usage_context(item.id, {
+                        "uses": ["成员明确要求收藏"],
+                        "sources": ["本群成员明确收藏"],
+                        "confidence": "medium",
+                    })
+                except Exception:
+                    pass
+            self._record_item_use(event.user_id, item, "成员收藏表情")
+            if not created:
+                return {"message": f"这张表情已在本群表情库 #{item.id}，无需重复收藏。"}
+            return {"message": f"已收藏到本群表情库 #{item.id}。之后可以说出编号，或让我搜索表情库后发送。"}
+
+        return await offer(self.group, event, "收藏表情", "\n".join(preview_lines), execute)
+
+    @ai_tool(
+        name="save_meme",
+        desc=(
+            "把用户当前发送、引用或指定历史消息里的图片/表情包收藏保存到本群表情库。"
+            "用户说收藏/保存这个表情包、保存这张图时调用；若要收藏历史消息里的图，先从 "
+            "find_messages 或 retrieval_manifest.recent_media 取得 message_id 并作为 target_message_id 传入，不需要图片链接。"
+            "当前消息或引用消息可留空 target_message_id。收藏前会发出确认。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "tags": {"type": "string", "description": "可选分类或标签，例如 无语 猫猫；不确定时留空"},
+                "target_message_id": {
+                    "type": "integer",
+                    "description": "可选；历史图片所在消息ID（不是当前提问消息ID），从 find_messages 或 retrieval_manifest.recent_media 句柄获取；当前消息或引用消息可留空",
+                },
+            },
+            "required": [],
+        },
+        category="memes",
+        triggers=["收藏这个", "收藏这张", "收藏表情", "保存这个", "保存这张", "保存表情", "存表情", "收藏图片", "保存图片"],
+        require_admin=True,
+    )
+    async def save_meme_core(
+        self,
+        user_id: int,
+        group_id: int,
+        tags: str = "",
+        target_message_id: int = 0,
+        _tool_context: Dict[str, Any] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        if not self.enabled:
+            return {"success": False, "message": "表情包服务未开启"}
+        context = _tool_context or {}
+        event = context.get("event")
+        if event is None:
+            return {"success": False, "message": "缺少原消息，无法收藏图片。"}
+        sources: List[str] = []
+
+        def add_source(url):
+            value = str(url or "").strip()
+            if value and value not in sources:
+                sources.append(value)
+
+        if target_message_id:
+            from ._ai.context_retrieval import resolve_message_media_urls
+            urls, error = await resolve_message_media_urls(
+                context.get("bot"), event, int(target_message_id), media_type="image",
+            )
+            if not urls:
+                return {"success": False, "message": error or "没能读取该消息的图片，请确认消息ID或重新发送原图。"}
+            for url in urls:
+                add_source(url)
+        if not sources:
+            registry = context.get("image_registry") or {}
+            cfg = context.get("service_config") or {}
+            for key in cfg.get("_reference_image_ids") or []:
+                add_source(registry.get(key))
+            reference_ids = set(cfg.get("_reference_target_ids") or [])
+            for row in cfg.get("_conversation_records") or []:
+                if row.get("message_id") in reference_ids:
+                    for url in row.get("images") or []:
+                        add_source(url)
+            if hasattr(event, "get_message"):
+                for url in build_message_record(event.get_message()).get("image_urls", []):
+                    add_source(url)
+            reply = getattr(event, "reply", None)
+            if reply is not None and getattr(reply, "message", None) is not None:
+                try:
+                    from ._ai.message_references import _as_message
+                    for url in build_message_record(_as_message(reply.message)).get("image_urls", []):
+                        add_source(url)
+                except Exception:
+                    pass
+            if not sources:
+                for url in registry.values():
+                    add_source(url)
+        if not sources:
+            return {"success": False, "message": "没有找到要收藏的图片，请重新发送、引用原图或提供消息ID。"}
+        try:
+            return await self.request_save_image(event=event, sources=sources, tags=str(tags or ""), bot=context.get("bot"))
+        except Exception as exc:
+            return {"success": False, "message": f"收藏表情失败：{type(exc).__name__}"}
+
+    @ai_tool(
+        name="send_meme",
+        desc="从本群表情库按编号发送一张表情图片。target 必须是 search_memes 返回的编号，或最近收藏回执中明确给出的编号；没有编号时先搜索或从回执确认，不能猜测。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "search_memes 返回或最近收藏回执中的表情编号，例如 12",
+                },
+            },
+            "required": ["target"],
+        },
+        category="memes",
+        triggers=["发表情包", "发这张表情", "发出来", "再发一下", "刚才那个表情", "刚才的表情包"],
+    )
+    async def send_meme_core(
+        self,
+        user_id: int,
+        group_id: int,
+        target: str = "",
+        **kwargs,
+    ) -> Dict[str, Any]:
+        if not self.enabled:
+            return {"success": False, "message": "表情包服务未开启"}
+        matched = re.search(r"\d+", str(target or ""))
+        if not matched:
+            return {"success": False, "message": "请先通过 search_memes 查出要发送的表情编号，或从最近收藏回执中确认编号。"}
+        item_id = int(matched.group(0))
+        item = self.library.get(item_id)
+        if item is None:
+            return {"success": False, "message": f"本群表情库没有 #{item_id}"}
+        if self._state_entry("blocked_digest", item.sha256):
+            return {"success": False, "message": f"表情 #{item.id} 已在本群禁用"}
+        if self._state_entry("automation", f"refuse:{int(user_id or 0)}:{item.sha256}"):
+            return {"success": False, "message": f"你已拒绝自动接收表情 #{item.id}"}
+        try:
+            await self._send_library_item(item)
+        except Exception as exc:
+            return {"success": False, "message": f"发送表情失败：{exc}"}
+        self._record_item_use(user_id, item, "成员明确索取")
+        return {
+            "success": True,
+            "message": f"已发送本群表情 #{item.id}",
+            "data": {
+                "id": item.id,
+                "category": item.category,
+                "caption": item.caption,
+            },
+        }
 
     @ai_tool(
         name="generate_meme",
@@ -101,6 +556,7 @@ class MemeService(BaseService):
                     text=f"已生成表情包：{meme.info.keywords[0] if meme.info.keywords else meme.key}",
                     image_bytes_list=[result],
                     message_result=receipt,
+                    self_id=getattr(self, "self_id", None) or getattr(getattr(self, "group", None), "self_id", None),
                 )
                 return {"success": True, "message": f"已生成表情包「{meme.info.keywords[0]}」", "data": {"meme_key": meme.key, "keyword": keyword}}
             error_msg = self._handle_meme_error(result)
@@ -210,6 +666,154 @@ class MemeService(BaseService):
         await self.group.send_msg(msg)
 
     @service_action(
+        cmd="表情库",
+        desc="查看本群表情库统计",
+    )
+    @check_enabled
+    async def meme_library(self, event: GroupMessageEvent):
+        stats = self.library.stats()
+        categories = self.library.categories()
+        lines = [
+            "📚 本群表情库",
+            f"共 {stats['items']} 张，占用 {self._format_file_size(stats['bytes'])}",
+        ]
+        if categories:
+            lines.append(
+                "分类："
+                + "；".join(f"{name} {count}" for name, count in categories[:12])
+            )
+        lines.extend(
+            [
+                "",
+                "添加：回复图片后发送 /表情库添加 分类 标签",
+                "搜索：/表情库搜索 关键词",
+                "发送：/表情库发送 编号",
+            ]
+        )
+        await self.group.send_msg("\n".join(lines))
+
+    @service_action(
+        cmd="表情库搜索",
+        need_arg=True,
+        desc="搜索本群表情库",
+    )
+    @check_enabled
+    async def search_stored_memes(self, event: GroupMessageEvent, arg: Message):
+        query = arg.extract_plain_text().strip()
+        if not query:
+            await self.group.send_msg("请输入要搜索的情绪、动作或用途")
+            return
+        results = self.library.search(query, limit=8)
+        if not results:
+            await self.group.send_msg(f"本群表情库没有找到「{query}」")
+            return
+        lines = [f"🔎 表情库搜索：{query}"]
+        lines.extend(
+            self._format_library_item(item, score)
+            for item, score in results
+        )
+        lines.append("\n发送：/表情库发送 编号")
+        await self.group.send_msg("\n\n".join(lines))
+
+    @service_action(
+        cmd="表情库添加",
+        need_arg=True,
+        desc="添加一张图片或表情包到本群表情库（收藏/保存当前、引用或刚刚发送的表情），格式：分类 标签",
+        require_admin=True,
+        record_ai_context=True,
+        ai_context_label="添加表情库图片",
+        ai_context_include_arg=True,
+    )
+    @check_enabled
+    async def add_stored_meme(
+        self,
+        event: GroupMessageEvent,
+        arg: Message,
+        bot: Bot,
+    ):
+        await self.group.send_msg("正在识别并加入本群表情库…")
+        try:
+            item, created, labeled = await self._save_library_image(
+                event=event,
+                arg=arg,
+                bot=bot,
+            )
+        except ImageSourceError as exc:
+            await self.group.send_msg(f"❌ {exc}")
+            return
+        if not created:
+            self._record_item_use(event.user_id, item, "管理员表情库添加")
+            await self.group.send_msg(
+                f"这张图已在本群表情库 #{item.id}，无需重复添加。"
+            )
+            return
+        self._record_item_use(event.user_id, item, "管理员表情库添加")
+        lines = [
+            f"✅ 已加入本群表情库 #{item.id}",
+            self._format_library_item(item),
+        ]
+        if not labeled:
+            lines.append("视觉标注暂不可用，之后可删除重加或手动按分类搜索。")
+        await self.group.send_msg("\n".join(lines))
+
+    @service_action(
+        cmd="表情库删除",
+        need_arg=True,
+        desc="按编号删除本群表情库图片",
+        require_admin=True,
+        record_ai_context=True,
+        ai_context_label="删除表情库图片",
+        ai_context_include_arg=True,
+    )
+    @check_enabled
+    async def delete_stored_meme(self, event: GroupMessageEvent, arg: Message):
+        try:
+            item_id = parse_target_id(arg.extract_plain_text())
+        except ValueError as exc:
+            await self.group.send_msg(f"❌ {exc}")
+            return
+        item = self.library.get(item_id)
+        if not item or not self.library.delete(item_id):
+            await self.group.send_msg(f"本群表情库没有 #{item_id}")
+            return
+        self.put_state_entry('blocked_digest', item.sha256, True)
+        await self.group.send_msg(f"✅ 已从本群表情库删除 #{item_id}")
+
+    @service_action(
+        cmd="表情库发送",
+        need_arg=True,
+        desc="按编号发送本群表情库图片",
+    )
+    @check_enabled
+    async def send_stored_meme(self, event: GroupMessageEvent, arg: Message):
+        try:
+            item_id = parse_target_id(arg.extract_plain_text())
+        except ValueError as exc:
+            await self.group.send_msg(f"❌ {exc}")
+            return
+        item = self.library.get(item_id)
+        if item is None:
+            await self.group.send_msg(f"本群表情库没有 #{item_id}")
+            return
+        if self._state_entry("blocked_digest", item.sha256):
+            await self.group.send_msg(f"表情 #{item.id} 已在本群禁用")
+            return
+        if self._state_entry("automation", f"refuse:{int(event.user_id or 0)}:{item.sha256}"):
+            await self.group.send_msg(f"你已拒绝自动接收表情 #{item.id}")
+            return
+        try:
+            receipt = await self._send_library_item(item)
+        except Exception as exc:
+            await self.group.send_msg(f"发送表情失败：{exc}")
+            return
+        self._record_item_use(event.user_id, item, "成员按编号索取")
+        return {
+            "success": True,
+            "delivered": True,
+            "message": f"已发送本群表情 #{item.id}",
+        }
+
+    @service_action(
         cmd="表情包",
         need_arg=True,
         desc="生成表情包",
@@ -296,6 +900,7 @@ class MemeService(BaseService):
                     text=f"随机表情包：{keyword}",
                     image_bytes_list=[result],
                     message_result=receipt,
+                    self_id=event.self_id,
                 )
                 return
             error_msg = self._handle_meme_error(result)

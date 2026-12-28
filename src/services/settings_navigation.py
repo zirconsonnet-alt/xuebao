@@ -47,6 +47,10 @@ async def _edit_option(group, origin, service, option, path, cleanup=None):
     valid, value, error = service.parse_config_option_input(option, raw)
     if not valid:
         return error
+    from src.support.authorization import confirm
+    from .operations import admin
+    if not await confirm(group, selected, "修改群设置", f"{option.title} → {value}") or not await admin(group, selected):
+        return "未修改。"
     try:
         service.apply_config_option_value(option.key, value)
     except Exception as exc:

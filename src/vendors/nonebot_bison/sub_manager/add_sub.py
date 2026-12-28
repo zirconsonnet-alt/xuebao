@@ -145,6 +145,10 @@ def do_add_sub(add_sub: type[Matcher]):
 
     @add_sub.handle()
     async def add_sub_process(state: T_State, user: PlatformTarget = Arg("target_user_info")):
+        from .utils import confirm_subscription
+        await confirm_subscription(add_sub, user, "添加订阅",
+            f"{state['platform']} · {state['name']} ({state['id']})\n"
+            f"分类 {state.get('cats') or '全部'} · 标签 {state.get('tags') or '全部'}")
         try:
             await config.add_subscribe(
                 user=user,

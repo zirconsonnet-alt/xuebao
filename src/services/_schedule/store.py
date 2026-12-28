@@ -30,7 +30,8 @@ class ScheduleTaskStore:
         group = self.group
 
         async def send_message_callback():
-            await group.send_msg(f"⏰ 定时提醒：\n{message}")
+            from .policy import deliver_reminder
+            await deliver_reminder(group, callback_id, message)
 
         register_runtime_callback(callback_id, send_message_callback)
 
@@ -107,6 +108,8 @@ class ScheduleTaskStore:
         enabled: bool,
         description: str,
         message: str,
+        creator_user_id: int = 0,
+        task_name: str = "",
     ) -> ScheduleTaskState:
         payload = self.build_task_state(
             task_id=task_id,
@@ -117,7 +120,9 @@ class ScheduleTaskStore:
             description=description,
             message=message,
         )
-        self.service.put_state_entry(SCHEDULE_STATE_SCOPE, task_id, payload)
+        existing = self.service.get_state_entry(SCHEDULE_STATE_SCOPE, task_id) or {}
+        payload["creator_user_id"] = existing.get("creator_user_id", creator_user_id)
+        payload["task_name"] = task_name or existing.get("task_name") or description.split(":", 1)[0]
         upsert_runtime_task(
             task_id=task_id,
             task_type=task_type,
@@ -128,6 +133,7 @@ class ScheduleTaskStore:
             description=description,
             message=message,
         )
+        self.service.put_state_entry(SCHEDULE_STATE_SCOPE, task_id, payload)
         return payload
 
     def remove_task(self, task_id: str) -> bool:

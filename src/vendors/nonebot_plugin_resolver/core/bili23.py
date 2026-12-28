@@ -1,4 +1,5 @@
 import asyncio
+import os
 import platform
 import subprocess
 
@@ -43,24 +44,104 @@ async def is_ffmpeg_installed():
 
     return False
 
+def _content_range_total(value) -> int:
+    try:
+        _, _, total = str(value or "").partition("/")
+        return int(total) if total.isdigit() else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 async def download_b_file(url, full_file_name, progress_callback):
     """
-        下载视频文件和音频文件
-    :param url:
+        下载视频文件和音频文件。支持同一媒体的多个备用源和断点续传。
+    :param url: 单个 URL，或按优先级排列的 URL 列表
     :param full_file_name:
     :param progress_callback:
     :return:
     """
-    async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0")) as client:
-        async with client.stream("GET", url, headers=BILIBILI_HEADER) as resp:
-            current_len = 0
-            total_len = int(resp.headers.get('content-length', 0))
-            print(total_len)
-            async with aiofiles.open(full_file_name, "wb") as f:
-                async for chunk in resp.aiter_bytes():
-                    current_len += len(chunk)
-                    await f.write(chunk)
-                    progress_callback(f'下载进度：{round(current_len / total_len, 3)}')
+    urls = [url] if isinstance(url, str) else list(url or [])
+    urls = list(dict.fromkeys(str(item).strip() for item in urls if str(item).strip()))
+    if not urls:
+        raise RuntimeError("B站媒体下载失败: 没有可用下载地址")
+
+    last_error = None
+    for source_index, source_url in enumerate(urls):
+        for attempt in range(3):
+            resume_offset = 0
+            try:
+                if os.path.exists(full_file_name):
+                    resume_offset = os.path.getsize(full_file_name)
+                headers = dict(BILIBILI_HEADER)
+                headers["Accept-Encoding"] = "identity"
+                if resume_offset > 0:
+                    headers["Range"] = f"bytes={resume_offset}-"
+
+                async with httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"),
+                    follow_redirects=True,
+                    timeout=httpx.Timeout(60.0, connect=20.0),
+                ) as client:
+                    async with client.stream(
+                        "GET",
+                        source_url,
+                        headers=headers,
+                    ) as resp:
+                        if resp.status_code == 416 and resume_offset > 0:
+                            raise IOError("服务器拒绝了断点续传范围")
+                        resp.raise_for_status()
+                        if resp.status_code == 206:
+                            content_length = int(
+                                resp.headers.get("content-length", 0) or 0
+                            )
+                            total_len = _content_range_total(
+                                resp.headers.get("content-range")
+                            ) or (resume_offset + content_length)
+                            write_mode = "ab"
+                            current_len = resume_offset
+                        else:
+                            resume_offset = 0
+                            total_len = int(
+                                resp.headers.get("content-length", 0) or 0
+                            )
+                            write_mode = "wb"
+                            current_len = 0
+                        if total_len <= 0:
+                            raise IOError("响应缺少媒体文件长度信息")
+
+                        async with aiofiles.open(full_file_name, write_mode) as f:
+                            async for chunk in resp.aiter_bytes():
+                                current_len += len(chunk)
+                                await f.write(chunk)
+                                if total_len > 0:
+                                    progress_callback(
+                                        "下载进度："
+                                        f"{round(min(current_len / total_len, 1.0), 3)}"
+                                    )
+                        final_len = os.path.getsize(full_file_name)
+                        if total_len > 0 and final_len != total_len:
+                            raise IOError(
+                                f"下载长度不完整: {final_len}/{total_len}"
+                            )
+                        return full_file_name
+            except Exception as exc:
+                last_error = exc
+                if attempt < 2:
+                    progress_callback(
+                        f"下载中断，尝试断点续传（{attempt + 2}/3）"
+                    )
+                    continue
+                try:
+                    os.remove(full_file_name)
+                except OSError:
+                    pass
+        if source_index + 1 < len(urls):
+            progress_callback(
+                f"媒体源 {source_index + 1}/{len(urls)} 不可用，切换备用源"
+            )
+    raise RuntimeError(
+        f"B站媒体下载失败，已尝试 {len(urls)} 个媒体源: {last_error}"
+    ) from last_error
 
 
 async def merge_file_to_mp4(v_full_file_name: str, a_full_file_name: str, output_file_name: str, log_output: bool = False):
@@ -77,7 +158,7 @@ async def merge_file_to_mp4(v_full_file_name: str, a_full_file_name: str, output
     # 检查 ffmpeg 是否安装
     if not await is_ffmpeg_installed():
         logger.error('ffmpeg 未安装，请先安装 ffmpeg 并配置环境变量。可参考插件主页说明。')
-        return
+        return False
 
     # 构建 ffmpeg 命令
     command = f'ffmpeg -y -i "{v_full_file_name}" -i "{a_full_file_name}" -c copy "{output_file_name}"'
@@ -87,7 +168,7 @@ async def merge_file_to_mp4(v_full_file_name: str, a_full_file_name: str, output
     if platform.system() == "Windows":
         # Windows 下使用 run_in_executor
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(
+        return_code = await loop.run_in_executor(
             None,
             lambda: subprocess.call(command, shell=True, stdout=stdout, stderr=stderr)
         )
@@ -99,7 +180,37 @@ async def merge_file_to_mp4(v_full_file_name: str, a_full_file_name: str, output
             stdout=stdout,
             stderr=stderr
         )
-        await process.communicate()
+        return_code = await process.wait()
+    return return_code == 0
+
+
+async def convert_file_to_mp4(video_file_name: str, output_file_name: str) -> bool:
+    if not await is_ffmpeg_installed():
+        return False
+    command = (
+        f'ffmpeg -y -i "{video_file_name}" '
+        f'-c copy "{output_file_name}"'
+    )
+    if platform.system() == "Windows":
+        loop = asyncio.get_event_loop()
+        return_code = await loop.run_in_executor(
+            None,
+            lambda: subprocess.call(
+                command,
+                shell=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ),
+        )
+    else:
+        process = await asyncio.create_subprocess_shell(
+            command,
+            shell=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return_code = await process.wait()
+    return return_code == 0
 
 
 def extra_bili_info(video_info):

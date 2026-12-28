@@ -17,7 +17,13 @@ from src.support.ai import (
 from src.support.core import TTSType
 from src.support.db import AIAssistantStateDatabase
 
-from .common import Character, DEFAULT_CHARACTERS, _get_assistant_config_db
+from .common import (
+    Character,
+    CHARACTER_SWITCHING_ENABLED,
+    DEFAULT_CHARACTERS,
+    LOCKED_CHARACTER_NAME,
+    _get_assistant_config_db,
+)
 
 
 TEXT_REPLY_DEFAULTS_KEY = '_text_reply_defaults_v1'
@@ -25,6 +31,8 @@ TEXT_REPLY_DEFAULTS_KEY = '_text_reply_defaults_v1'
 
 def use_text_reply_defaults(config: dict) -> dict:
     config = dict(config)
+    for obsolete in ("tool_orchestrator", "tool_max_rounds"):
+        config.pop(obsolete, None)
     if not config.get(TEXT_REPLY_DEFAULTS_KEY):
         config.update(voice_enable=False)
         config[TEXT_REPLY_DEFAULTS_KEY] = True
@@ -160,7 +168,7 @@ class AIAssistantConfigRuntimeMixin:
             "tarot_enable": True,
             "memes_enable": False,
             "rate_limit_enable": True,
-            "thinking_enable": False,
+            "thinking_enable": "auto",
             "model": config.model,
             "temperature": config.default_temperature,
             "black_list": [],
@@ -298,8 +306,8 @@ class AIAssistantConfigRuntimeMixin:
         self._save_config()
 
     @property
-    def thinking_enable(self) -> bool:
-        return self._config.get("thinking_enable", False)
+    def thinking_enable(self) -> bool | str:
+        return self._config.get("thinking_enable", "auto")
 
     @thinking_enable.setter
     def thinking_enable(self, value: bool):
@@ -340,9 +348,13 @@ class AIAssistantConfigRuntimeMixin:
             return None
 
     def get_character_names(self) -> List[str]:
+        if not CHARACTER_SWITCHING_ENABLED:
+            return [LOCKED_CHARACTER_NAME]
         return list(self.character_dict.keys())
 
     def add_custom_character(self, character: Character) -> bool:
+        if not CHARACTER_SWITCHING_ENABLED:
+            return False
         if character.name in self.character_dict:
             return False
         self.character_dict[character.name] = character
@@ -353,6 +365,8 @@ class AIAssistantConfigRuntimeMixin:
         return True
 
     def remove_custom_character(self, name: str) -> bool:
+        if not CHARACTER_SWITCHING_ENABLED:
+            return False
         if name not in self.character_dict:
             return False
         character = self.character_dict[name]
@@ -365,6 +379,8 @@ class AIAssistantConfigRuntimeMixin:
         return True
 
     def get_custom_characters(self) -> List[Character]:
+        if not CHARACTER_SWITCHING_ENABLED:
+            return []
         return [character for character in self.character_dict.values() if character.is_custom]
 
 

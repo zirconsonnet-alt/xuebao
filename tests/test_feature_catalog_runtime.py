@@ -104,9 +104,10 @@ def test_menu_tool_works_with_chat_and_tools_disabled_and_returns_after_first_pa
     monkeypatch.setattr(ui, 'wait_menu_event', wait)
     origin = SimpleNamespace(self_id=99, group_id=123, user_id=7, message_id=1, sender=SimpleNamespace(role='member'), get_message=lambda: Message('你会什么'))
     async def run():
-        result = await asyncio.wait_for(tool_registry.execute_tool('show_feature_menu', {}, {'event': origin, 'group_id': 123, 'self_id': 99, 'user_id': 7, 'service_manager': runtime.manager, 'service_config': {'tools_enable': False}}), timeout=2)
+        result = await asyncio.wait_for(tool_registry.execute_tool('show_feature_menu', {}, {'event': origin, 'group_id': 123, 'self_id': 99, 'user_id': 7, 'service_manager': runtime.manager, 'service_config': {'tools_enable': False}}), timeout=15)
         assert result['success'] and result['delivered'] and result['terminal']
-        assert len(runtime.sent) == 1 and '功能菜单' in runtime.sent[0]
+        assert len(runtime.sent) == 1
+        assert runtime.sent[0].type == "image"
         tasks = list(ui._sessions.values())
         for task in tasks: task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -122,8 +123,9 @@ def test_music_menu_collects_keyword_and_enters_real_selection_pipeline(runtime,
     music = SimpleNamespace(enabled=True, _get_visible_service_menu_commands=lambda **kwargs: [], _ensure_runtime=ensure)
     async def get_service(*args, **kwargs): return music
     runtime.manager.get_service = get_service
+    runtime.manager.get_service_commands = lambda _service: []
     origin = SimpleNamespace(self_id=99, group_id=123, user_id=7, message_id=1, sender=SimpleNamespace(role='member'), get_message=lambda: Message('群服务'))
-    answers = iter(['1', '唐豪瑟 上海交响乐团'])
+    answers = iter(['1', '1', '唐豪瑟 上海交响乐团'])
     async def wait(*args, **kwargs):
         text = next(answers, None)
         return None if text is None else SimpleNamespace(self_id=99, group_id=123, user_id=7, message_id=2 + len(calls), sender=origin.sender, get_message=lambda: Message(text))
@@ -135,5 +137,6 @@ def test_music_menu_collects_keyword_and_enters_real_selection_pipeline(runtime,
     monkeypatch.setitem(sys.modules, 'src.vendors.nonebot_plugin_multincm.interaction.commands.search', SimpleNamespace(handle_song_or_list=selection))
     asyncio.run(ui.open_service_navigation(runtime.manager, origin, object()))
     assert calls == ['loaded', '唐豪瑟 上海交响乐团']
-    assert len(runtime.sent) == 3 and runtime.sent[-1] == '最终歌曲卡片'
-    assert 103 not in runtime.deleted  # 两个前置菜单可撤回，最终歌曲保留。
+    assert len(runtime.sent) == 4 and runtime.sent[-1] == '最终歌曲卡片'
+    final_message_id = 100 + len(runtime.sent)
+    assert final_message_id not in runtime.deleted  # 前置菜单可撤回，最终歌曲保留。

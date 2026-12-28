@@ -1,3 +1,5 @@
+FROM xuebao-bot:browser-base AS browser_cache
+
 FROM python:3.12-slim-bookworm AS dependencies
 
 ARG PIP_INDEX_URL=https://pypi.org/simple
@@ -14,7 +16,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
     && apt-get install -y --no-install-recommends build-essential libffi-dev \
-    && python -m pip install --no-cache-dir "poetry==${POETRY_VERSION}" \
+    && python -m pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" "poetry==${POETRY_VERSION}" \
     && python -m venv /opt/venv \
     && rm -rf /var/lib/apt/lists/*
 
@@ -44,8 +46,9 @@ RUN sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/
 
 COPY --from=dependencies /opt/venv /opt/venv
 ARG PLAYWRIGHT_CHROMIUM_DOWNLOAD_HOST
-RUN python -m playwright install --with-deps chromium \
+RUN python -m playwright install-deps chromium \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=browser_cache /root/.cache/ms-playwright /root/.cache/ms-playwright
 
 COPY bot.py ./
 COPY pyproject.toml poetry.lock ./

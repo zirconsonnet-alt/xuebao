@@ -94,7 +94,7 @@ def test_old_voice_settings_reset_once_and_later_manual_enable_survives(tmp_path
 
 
 @pytest.mark.parametrize('command,expected', [('开启语音', True), ('关闭语音', False), ('语音开关', True)])
-def test_private_voice_commands_change_only_current_user(command, expected):
+def test_private_voice_commands_change_only_current_user(command, expected, monkeypatch):
     import ast
     from nonebot.adapters.onebot.v11 import PrivateMessageEvent
     source = ast.parse((Path(__file__).resolve().parents[1] / 'src/app.py').read_text(encoding='utf-8'))
@@ -104,12 +104,30 @@ def test_private_voice_commands_change_only_current_user(command, expected):
     assistant = SimpleNamespace(voice_enable=False, black_list=[])
     sent = []
     async def send(text): sent.append(text)
-    namespace = dict(PrivateMessageEvent=PrivateMessageEvent, Command=lambda: None,
-                     get_private_ai_manager=lambda: SimpleNamespace(get_private_server=lambda uid: assistant),
+    namespace = dict(PrivateMessageEvent=PrivateMessageEvent, Bot=object, Command=lambda: None,
+                     get_private_ai_manager=lambda: SimpleNamespace(
+                         get_private_server=lambda uid, self_id=None: assistant,
+                     ),
                      ai_private_voice=SimpleNamespace(send=send))
     exec(compile(ast.fix_missing_locations(ast.Module(body=[handler], type_ignores=[])), 'private_voice', 'exec'), namespace)
-    asyncio.run(namespace['_'](SimpleNamespace(user_id=7), (command,)))
-    assert assistant.voice_enable is expected and len(sent) == 1
+    from src.support import authorization
+    from operation_helpers import source
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(authorization, "_seen", {})
+    monkeypatch.setattr(authorization, "_pending", {})
+    bot = SimpleNamespace(send_private_msg=AsyncMock(return_value={"message_id": 478}), delete_msg=AsyncMock())
+    async def run():
+        event = source(command, user_id=7)
+        event.group_id = None
+        await namespace['_'](bot, event, (command,))
+        assert assistant.voice_enable is False
+        if expected:
+            reply = source("确认", user_id=7, message_id=11)
+            reply.group_id = None
+            assert await authorization.respond(reply)
+        assert assistant.voice_enable is expected
+        assert bot.send_private_msg.await_count == (2 if expected else 1)
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize('scope', ['group', 'private'])

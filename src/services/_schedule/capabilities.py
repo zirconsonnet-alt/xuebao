@@ -4,7 +4,7 @@ from src.support.core import Services, ToolDefinition
 
 
 DEFAULT_TOOL_SCHEDULE_CAPABILITY = {
-    "enabled": True,
+    "enabled": False,
     "mode": "direct",
     "delivery_mode": "render_message",
     "risk_level": "normal",
@@ -76,6 +76,7 @@ def get_tool_schedule_capability(
     capability = dict(DEFAULT_TOOL_SCHEDULE_CAPABILITY)
     tool_override = dict(_TOOL_SCHEDULE_CAPABILITIES.get(str(tool_name), {}))
     capability.update(tool_override)
+    capability["enabled"] = str(tool_name) in ALLOWED
     capability["mode"] = _infer_schedule_mode(tool_override, tool=tool)
     if tool and (tool.require_admin or tool.require_owner):
         capability["risk_level"] = "protected"
@@ -93,7 +94,9 @@ async def _prepare_multincm_schedule_arguments(
 
     from src.services.registry import service_manager
 
-    service = await service_manager.get_service(group_id, Services.Multincm)
+    service = await service_manager.get_service(
+        group_id, Services.Multincm, self_id=context.get("self_id"),
+    )
     return await service.prepare_schedule_tool_args(
         tool_name=tool_name,
         tool_args=tool_args,
@@ -113,7 +116,7 @@ async def prepare_tool_arguments_for_schedule(
     capability = get_tool_schedule_capability(tool_name, tool=tool)
 
     if not capability.get("enabled", True):
-        return None, f"工具 {tool_name} 暂不支持递归定时调用"
+        return None, f"工具 {tool_name} 不允许定时调用"
 
     mode = str(capability.get("mode") or "direct").strip().lower()
     if mode == "event_only":
@@ -156,3 +159,41 @@ async def prepare_tool_arguments_for_schedule(
         return None, f"工具 {tool_name} 需要先固化上下文参数，当前暂不支持直接定时"
 
     return args, ""
+
+
+ALLOWED = {
+    "multincm_get_song_url", "tarot_fortune", "generate_image", "dialectlist_rank",
+    "dialectlist_kkb", "get_group_honor",
+} | {prefix + period for prefix in ("wordcloud_wordcloud_", "dialectlist_rank_")
+     for period in ("today", "yesterday", "this_week", "last_week", "this_month", "last_month", "year", "history")}
+
+
+def paid_terms(args):
+    from datetime import datetime
+    from src.support.points import IMAGE_GENERATION_POINTS_COST
+    from src.support.timezone import BOT_TIMEZONE
+    try:
+        price = int(args["price"])
+        count, budget = int(args["max_runs"]), int(args["budget"])
+        until = datetime.strptime(args["expires"], "%Y-%m-%d %H:%M").replace(tzinfo=BOT_TIMEZONE)
+    except (KeyError, ValueError, TypeError):
+        return None
+    if price != IMAGE_GENERATION_POINTS_COST or count < 1 or budget < price or until <= datetime.now(BOT_TIMEZONE):
+        return None
+    return dict(price=price, max_runs=count, budget=budget, expires=args["expires"])
+
+
+def reserve_run(db, job, context):
+    """先保留额度。结果未知或重复回调不能再次消耗同一授权。"""
+    terms = paid_terms((job.get("context_snapshot") or {}).get("authorization") or {})
+    if not terms:
+        return False
+    key = str(job["job_id"])
+    scope = (Services.Schedule.value, "paid_runs", key)
+    used = db.get_service_state_entry(*scope) or {}
+    run = context["_scheduled_run_key"]
+    if run in used or len(used) >= terms["max_runs"] or sum(used.values()) + terms["price"] > terms["budget"]:
+        return False
+    db.upsert_service_state_entry(*scope, {**used, run: terms["price"]})
+    context["_authorized_cost"] = terms["price"]
+    return True

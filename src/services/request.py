@@ -1,9 +1,10 @@
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import nonebot
 from nonebot.adapters.onebot.v11 import (
     GroupIncreaseNoticeEvent,
+    GroupMessageEvent,
     GroupRequestEvent,
     Message,
     MessageSegment,
@@ -21,6 +22,7 @@ from .base import (
     service_notice,
     service_request,
 )
+from .join_review import send_join_review_notification
 
 
 def _normalize_answer_patterns(raw: Any) -> List[str]:
@@ -77,6 +79,24 @@ class RequestService(BaseService):
     welcome_nodes = config_property("welcome_nodes")
     answer_enabled = config_property("answer_enabled")
     answer = config_property("answer")
+
+    async def toggle_service(
+        self,
+        enable: bool,
+        service_name: Optional[str] = None,
+        check_admin: bool = True,
+        notify: bool = True,
+    ):
+        if not enable:
+            if notify:
+                await self.group.send_msg("入群治理属于核心功能，不能关闭。")
+            return False
+        return await super().toggle_service(
+            enable,
+            service_name=service_name,
+            check_admin=check_admin,
+            notify=notify,
+        )
 
     @service_action(cmd="入群管理服务")
     @check_enabled
@@ -245,47 +265,87 @@ class RequestService(BaseService):
     async def check(self, event: GroupRequestEvent):
         if not self.enabled:
             return
+        if not getattr(event, "flag", None):
+            return
         if event.user_id == event.self_id:
             return
-        res = await nonebot.get_bot().get_stranger_info(user_id=event.user_id)
-        name = res["nickname"]
+        try:
+            res = await nonebot.get_bot().get_stranger_info(
+                user_id=event.user_id
+            )
+            name = str(res.get("nickname") or f"QQ {event.user_id}")
+        except Exception:
+            name = f"QQ {event.user_id}"
         if event.sub_type == "invite":
             await self.group.send_msg(f"✅ 用户{name}被邀请入群。")
             await self.group.set_group_add(event, True)
             return
         if not self.answer_enabled:
-            await self.group.send_msg(f"ℹ️ 用户{name}申请入群，当前未开启自动问答审核，请管理员手动处理。")
+            await send_join_review_notification(
+                self,
+                event,
+                display_name=name,
+                answer_status="当前未开启入群答案自动审核",
+            )
             return
-        raw_answer = event.comment.strip().upper()
+        raw_answer = str(event.comment or "").strip().upper()
         correct_patterns = self._get_answer_patterns()
         if not correct_patterns:
-            await self.group.send_msg(f"ℹ️ 用户{name}申请入群，但当前未配置自动审核答案，请管理员手动处理。")
+            await send_join_review_notification(
+                self,
+                event,
+                display_name=name,
+                answer_status="已开启问答审核但尚未配置答案",
+            )
             return
         answer_match = re.search(r"答案：\s*(\S+)", raw_answer, re.IGNORECASE)
         if answer_match:
             raw_answer = answer_match.group(1)
         raw_answer = raw_answer.strip().upper()
         if raw_answer in correct_patterns:
-            await self.group.send_msg(f"✅ 用户{name}回答{raw_answer}并加入了群聊。")
-            await self.group.set_group_add(event, True)
+            try:
+                await self.group.set_group_add(event, True)
+            except Exception as exc:
+                print(f"[入群审核] 自动审批失败: {exc}")
             return
-        await self.group.send_msg(f"❌ 用户{name}回答{raw_answer}并被拒绝入群。")
-        await self.group.set_group_add(event, False, reason="❌ 请正确回答入群问题(群助手自动审核)")
+        await send_join_review_notification(
+            self,
+            event,
+            display_name=name,
+            answer_status=f"入群答案未匹配：{raw_answer or '未填写'}",
+        )
 
     @service_action(cmd="设置欢迎内容", desc="新成员入群时，会发送欢迎内容。")
     @check_enabled
-    async def set_welcome_nodes(self):
+    async def set_welcome_nodes(self, event: GroupMessageEvent):
         await self.group.send_msg("⚡ 请输入每条欢迎消息内容，输入完成后发送 '完成'，输入 '退出' 可取消设置")
+        from src.support.group import wait_for_event
+        from src.support.authorization import confirm
+        from .operations import admin
         nodes = []
+        summary = []
         while True:
-            response = await wait_for(60)
-            if not response or response.strip().lower() == "退出":
-                await self.group.send_msg("❌ 欢迎内容设置已取消")
+            selected = await wait_for_event(60)
+            if not selected:
                 return
-            if response.strip().lower() == "完成":
+            if any(getattr(selected, k, None) != getattr(event, k) for k in ("group_id", "self_id", "user_id")):
+                continue
+            msg = selected.get_message()
+            text = msg.extract_plain_text().strip()
+            if text in {"取消", "退出", "算了"}:
+                return
+            if text in {"完成", "就这些", "就这样", "好了"}:
                 break
-            nodes.append({"user_id": self.group.self_id, "nickname": "欢迎助手", "content": response.strip()})
-            await self.group.send_msg("✅ 已添加该欢迎内容，继续输入下一条或发送 '完成'")
+            content = Message(seg for seg in msg if seg.type in {"text", "image"})
+            if not content:
+                continue
+            summary.append(text + " [图片]" * sum(seg.type == "image" for seg in content))
+            nodes.append({"user_id": self.group.self_id, "nickname": "欢迎助手", "content": str(content)})
+            await self.group.send_msg("继续发送，或说“完成”。")
+        if not await confirm(self.group, event, "设置欢迎内容", "\n".join(summary) or "清空欢迎内容"):
+            return
+        if not await admin(self.group, event):
+            return
         config_nodes = self._get_welcome_nodes_map()
         config_nodes[str(self.group.group_id)] = nodes
         self.welcome_nodes = config_nodes

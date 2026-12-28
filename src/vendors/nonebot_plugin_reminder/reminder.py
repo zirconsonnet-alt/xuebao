@@ -8,7 +8,8 @@ from nonebot.log import logger
 from nonebot.adapters.onebot.v11 import Message
 from src.support.scheduled_tasks import upsert_scheduler_state_entry
 from .exception import SystemExitException
-from .tools import wait_for_plus
+from .tools import wait_for_plus, confirm_learning_write
+from src.services.menu_navigation import menu_choice
 
 
 BEIJING_TIMEZONE = timezone(timedelta(hours=8))
@@ -214,6 +215,15 @@ class ReminderSystem:
             raise SystemExitException("用户输入为空，退出系统")
         return response
 
+    async def _approve(self, name, change):
+        snapshot = dict(self.tasks.get(name) or {})
+        if not await confirm_learning_write("edit_reminder_tasks", "修改学习日志", f"{name} · {change}"):
+            return False
+        if (self.tasks.get(name) or {}) != snapshot:
+            await self.send("任务已变化，未保存。")
+            return False
+        return True
+
     async def edit_mode(self):
         try:
             while True:
@@ -225,8 +235,10 @@ class ReminderSystem:
                       "5. 编辑任务内容\n" \
                       "0. 退出\n" \
                       "请选择操作: "
-                choice = await self.handle_input(30, msg)
-                if choice == "0":
+                raw = await self.handle_input(30, msg)
+                labels = ["添加新任务", "删除任务", "切换任务状态", "查看所有任务", "编辑任务内容"]
+                choice = {"添加任务": "1", "查看任务": "4", "修改内容": "5"}.get(raw) or menu_choice(raw, labels)
+                if choice in {"0", "退出", "返回"}:
                     await self.send("已退出编辑模式")
                     return
                 elif choice == "1":
@@ -275,6 +287,7 @@ class ReminderSystem:
                 30,
                 "请选择任务类型:\n1. 每天重复\n2. 每周重复\n3. 一次性提醒\n请选择(1-3): "
             )
+            type_choice = {"每天": "1", "每日": "1", "每周": "2", "一次": "3", "一次性": "3"}.get(type_choice, type_choice)
             if type_choice == "1":
                 task_type = "daily"
             elif type_choice == "2":
@@ -297,6 +310,11 @@ class ReminderSystem:
             if not message:
                 await self.send("提醒内容不能为空!")
                 return
+            if name in self.tasks:
+                await self.send("该任务名称已存在。")
+                return
+            if not await self._approve(name, f"新增 · {task_type} · {schedule} · {message}"):
+                return
             if self.add_task(name, task_type, schedule, message):
                 await self.send(f"✅ 任务 '{name}' 添加成功!")
             else:
@@ -315,12 +333,15 @@ class ReminderSystem:
                 30,
                 "请输入要删除的任务编号 (输入0取消): "
             )
-            if choice == "0":
+            choice = menu_choice(choice, [item["name"] for item in tasks])
+            if choice in {"0", "退出", "返回"}:
                 return
             if not choice.isdigit() or int(choice) < 1 or int(choice) > len(tasks):
                 await self.send("无效的任务编号!")
                 return
             task_name = tasks[int(choice) - 1]["name"]
+            if not await self._approve(task_name, f"删除 · {self.tasks[task_name]['message']}"):
+                return
             if self.remove_task(task_name):
                 await self.send(f"✅ 任务 '{task_name}' 已删除")
             else:
@@ -339,7 +360,8 @@ class ReminderSystem:
                 30,
                 "请输入要切换状态的任务编号 (输入0取消): "
             )
-            if choice == "0":
+            choice = menu_choice(choice, [item["name"] for item in tasks])
+            if choice in {"0", "退出", "返回"}:
                 return
             if not choice.isdigit() or int(choice) < 1 or int(choice) > len(tasks):
                 await self.send("无效的任务编号!")
@@ -347,6 +369,8 @@ class ReminderSystem:
             task_name = tasks[int(choice) - 1]["name"]
             current_status = self.tasks[task_name]["enabled"]
             new_status = not current_status
+            if not await self._approve(task_name, "启用" if new_status else "停用"):
+                return
             if self.update_task(task_name, enabled=new_status):
                 status_text = "启用" if new_status else "禁用"
                 await self.send(f"✅ 任务 '{task_name}' 已{status_text}")
@@ -366,7 +390,8 @@ class ReminderSystem:
                 30,
                 "请输入要编辑的任务编号 (输入0取消): "
             )
-            if choice == "0":
+            choice = menu_choice(choice, [item["name"] for item in tasks])
+            if choice in {"0", "退出", "返回"}:
                 return
             if not choice.isdigit() or int(choice) < 1 or int(choice) > len(tasks):
                 await self.send("无效的任务编号!")
@@ -380,6 +405,8 @@ class ReminderSystem:
             new_message = await self.handle_input(30, "请输入新的提醒内容: ")
             if not new_message:
                 await self.send("提醒内容不能为空!")
+                return
+            if not await self._approve(task_name, f"{task['message']} → {new_message}"):
                 return
             if self.update_task(task_name, message=new_message):
                 await self.send(f"✅ 任务 '{task_name}' 内容已更新!")

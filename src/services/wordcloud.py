@@ -37,6 +37,20 @@ except Exception:
 if not _WORDCLOUD_AVAILABLE:
     raise ImportError("wordcloud 依赖不可用")
 
+
+def _mask_key_for_group_target(target) -> str:
+    try:
+        return get_mask_key(target)
+    except AttributeError:
+        platform_name = getattr(
+            getattr(target, 'platform_type', None),
+            'name',
+            'qq',
+        )
+        group_id = getattr(target, 'group_id', 0)
+        return f'{platform_name}-group_id={group_id}'
+
+
 def _strip_command_start(text: str) -> str:
     for prefix in global_config.command_start:
         if prefix and text.startswith(prefix):
@@ -109,11 +123,12 @@ def _get_full_history_range(now: datetime) -> Tuple[datetime, datetime]:
 
 
 async def _download_onebot_image_bytes(event: GroupMessageEvent) -> Optional[bytes]:
-    images = [seg for seg in event.get_message() if getattr(seg, "type", "") == "image"]
-    if not images:
+    from .natural_commands import message_image
+    image, _ = message_image(event)
+    if not image:
         return None
-    file_id = images[0].data.get("file")
-    url = images[0].data.get("url")
+    file_id = image.data.get("file")
+    url = image.data.get("url")
     if not url and file_id:
         try:
             info = await nonebot.get_bot().get_image(file=file_id)
@@ -151,7 +166,7 @@ class WordcloudService(BaseService):
 
         saa.enable_auto_select_bot()
         target = saa.TargetQQGroup(group_id=self.group.group_id)
-        mask_key = get_mask_key(target=target)
+        mask_key = _mask_key_for_group_target(target)
         kwargs = {
             "target": target,
             "types": ["message"],
@@ -178,6 +193,7 @@ class WordcloudService(BaseService):
                 text=f"已发送{scope_label}词云图片",
                 image_bytes_list=[image],
                 message_result=receipt,
+                self_id=getattr(self.group, "self_id", None),
             )
             return
         await self.group.send_msg("今天没有足够的数据生成词云")
@@ -317,6 +333,9 @@ class WordcloudService(BaseService):
     @service_action(cmd="设置词云形状", permission=admin_permission(), desc="设置本群词云形状（发送一张图片）")
     @check_enabled
     async def set_mask(self, event: GroupMessageEvent):
+        from src.support.authorization import confirm, scope
+        from .operations import admin
+        selected = event
         image_bytes = await _download_onebot_image_bytes(event)
         if not image_bytes:
             await self.group.send_msg("请发送一张图片作为词云形状（30 秒内）")
@@ -324,16 +343,27 @@ class WordcloudService(BaseService):
             if not evt or not isinstance(evt, GroupMessageEvent):
                 await self.group.send_msg("❌ 超时，已取消")
                 return
+            if scope(evt) != scope(event):
+                return
+            selected = evt
             image_bytes = await _download_onebot_image_bytes(evt)
         if not image_bytes:
             await self.group.send_msg("❌ 未检测到图片")
+            return
+        from .natural_commands import message_image
+        _, image_id = message_image(selected)
+        if not await confirm(self.group, selected, "设置词云形状",
+                             f"用消息 {image_id or selected.message_id} 的图片替换群 {event.group_id} 的词云形状"):
+            return
+        if not self.enabled or not self.is_feature_enabled("set_mask") or not await admin(self.group, event):
+            await self.group.send_msg("权限或功能状态已变化，未修改。")
             return
 
         require("nonebot_plugin_saa")
         import nonebot_plugin_saa as saa
 
         target = saa.TargetQQGroup(group_id=self.group.group_id)
-        mask_key = get_mask_key(target=target)
+        mask_key = _mask_key_for_group_target(target)
         mask = Image.open(BytesIO(image_bytes))
         path = plugin_config.get_mask_path(mask_key)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -347,7 +377,7 @@ class WordcloudService(BaseService):
         import nonebot_plugin_saa as saa
 
         target = saa.TargetQQGroup(group_id=self.group.group_id)
-        mask_key = get_mask_key(target=target)
+        mask_key = _mask_key_for_group_target(target)
         plugin_config.get_mask_path(mask_key).unlink(missing_ok=True)
         await self.group.send_msg("✅ 词云形状已删除")
 

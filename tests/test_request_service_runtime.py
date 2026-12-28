@@ -14,12 +14,30 @@ from src.services.request import RequestService, _normalize_answer_patterns, _no
 class FakeDB:
     def __init__(self):
         self.data = None
+        self.join_reviews = {}
 
     def get_service_config(self, service_name: str):
         return self.data
 
     def upsert_service_config(self, service_name: str, config):
         self.data = config
+
+    def create_join_review_request(self, **kwargs):
+        request_id = len(self.join_reviews) + 1
+        review = {
+            "request_id": request_id,
+            "status": "pending",
+            "notification_message_id": None,
+            "notification_expires_at": 1_000_000_000,
+            **kwargs,
+        }
+        self.join_reviews[request_id] = review
+        return review
+
+    def attach_join_review_notification(self, request_id, notification_message_id):
+        self.join_reviews[request_id]["notification_message_id"] = (
+            notification_message_id
+        )
 
 
 class FakeGroup:
@@ -34,6 +52,7 @@ class FakeGroup:
 
     async def send_msg(self, msg):
         self.sent.append(str(msg))
+        return {"message_id": len(self.sent)}
 
     async def send_forward_msg(self, nodes):
         self.forwarded.append(nodes)
@@ -75,6 +94,18 @@ def test_request_service_enable_answer_requires_configured_answers(tmp_path: Pat
     assert group.sent[-1] == "⚠️ 请先设置入群答案，再开启入群问答审核"
 
 
+def test_request_service_governance_cannot_be_disabled(tmp_path: Path) -> None:
+    group = FakeGroup(tmp_path)
+    service = RequestService(group)
+    service.enabled = True
+
+    changed = asyncio.run(service.toggle_service(False))
+
+    assert changed is False
+    assert service.enabled is True
+    assert group.sent[-1] == "入群治理属于核心功能，不能关闭。"
+
+
 def test_request_service_manual_review_when_answer_audit_disabled(tmp_path: Path, monkeypatch) -> None:
     group = FakeGroup(tmp_path)
     service = RequestService(group)
@@ -88,11 +119,87 @@ def test_request_service_manual_review_when_answer_audit_disabled(tmp_path: Path
         group_id=123,
         sub_type="add",
         comment="答案：北京",
+        flag="join-1",
     )
     asyncio.run(service.check(event))
 
     assert group.approvals == []
-    assert any("手动处理" in msg for msg in group.sent)
+    assert any("处理入群" in msg for msg in group.sent)
+
+
+def test_request_service_manual_review_accepts_empty_comment(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    group = FakeGroup(tmp_path)
+    service = RequestService(group)
+    service.enabled = True
+    service.answer_enabled = False
+    monkeypatch.setattr(request_module.nonebot, "get_bot", lambda: FakeBot())
+    event = SimpleNamespace(
+        user_id=1001,
+        self_id=999,
+        group_id=123,
+        sub_type="add",
+        comment=None,
+        flag="join-empty-comment",
+    )
+
+    asyncio.run(service.check(event))
+
+    assert group.approvals == []
+    assert any("申请说明：无" in msg for msg in group.sent)
+
+
+def test_request_service_auto_approves_matching_answer_without_group_notice(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    group = FakeGroup(tmp_path)
+    service = RequestService(group)
+    service.enabled = True
+    service.answer_enabled = True
+    service.answer = ["北京"]
+    monkeypatch.setattr(request_module.nonebot, "get_bot", lambda: FakeBot())
+    event = SimpleNamespace(
+        user_id=1001,
+        self_id=999,
+        group_id=123,
+        sub_type="add",
+        comment="答案：北京",
+        flag="join-correct",
+    )
+
+    asyncio.run(service.check(event))
+
+    assert group.approvals == [(True, None)]
+    assert group.sent == []
+
+
+def test_request_service_wrong_answer_gets_review_notice_instead_of_reject(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    group = FakeGroup(tmp_path)
+    service = RequestService(group)
+    service.enabled = True
+    service.answer_enabled = True
+    service.answer = ["北京"]
+    monkeypatch.setattr(request_module.nonebot, "get_bot", lambda: FakeBot())
+    event = SimpleNamespace(
+        user_id=1001,
+        self_id=999,
+        group_id=123,
+        sub_type="add",
+        comment="答案：上海",
+        flag="join-wrong",
+    )
+
+    asyncio.run(service.check(event))
+
+    assert group.approvals == []
+    assert any("未匹配" in msg for msg in group.sent)
+    assert any("24 小时" in msg for msg in group.sent)
 
 
 def test_request_service_welcome_only_for_current_group_nodes(tmp_path: Path) -> None:

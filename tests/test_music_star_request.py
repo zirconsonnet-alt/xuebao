@@ -48,7 +48,8 @@ async def test_direct_command_records_real_music_delivery_without_a_model(comman
     assert task['delivered'] and task['response_id']==101
     assert '音乐卡片：slay Funk' in task['reply']
     assert 'hidden' not in str(task)
-    assert state.active_window() is None
+    assert state.active_window() is not None
+    assert state.active_window()['root_id'] == 1
     restored=ConversationState(db,99)
     assert restored.tasks[-1]['tools'][0]['result']['operations'][0]['message_id']==101
 

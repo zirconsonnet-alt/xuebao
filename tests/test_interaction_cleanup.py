@@ -47,21 +47,34 @@ class Group:
 def test_only_scoped_steps_are_recalled_and_actual_results_are_kept(monkeypatch, role):
     import src.services.registry as registry
     group = Group(role)
-    sequence = iter([event("3", 2), event("1", 3)])
+    sequence = iter([event("3", 2), event("2", 3), event("1", 4)])
     async def wait(*args, **kwargs): return next(sequence, None)
     monkeypatch.setattr(menu, "wait_menu_event", wait)
-    service = SimpleNamespace(enabled=True, draw=lambda: None, _get_visible_service_menu_commands=lambda **kwargs: [SimpleNamespace(cmd="抽牌", desc="", handler_name="draw", permission=None)])
+    command = SimpleNamespace(
+        cmd="抽牌",
+        desc="",
+        handler_name="draw",
+        permission=None,
+        need_arg=False,
+        rule=None,
+    )
+    service = SimpleNamespace(enabled=True, draw=lambda: None)
     class Manager:
         _service_classes = {Services.Tarot: object}
         def get_group(self, *args, **kwargs): return group
         async def get_service(self, *args, **kwargs): return service
+        def get_service_commands(self, *args, **kwargs): return [command]
     async def run_service(**kwargs): await group.send_msg("最终牌面图片")
     monkeypatch.setattr(registry, "run_service", run_service)
     asyncio.run(menu.open_service_navigation(Manager(), event(), object()))
-    assert group.sent[102] == "最终牌面图片"
-    assert 102 not in group.deleted
-    assert {100, 101}.issubset(group.deleted)
-    assert set(group.deleted) == ({100, 101} if role == "member" else {1, 2, 3, 100, 101})
+    assert group.sent[103] == "最终牌面图片"
+    assert 103 not in group.deleted
+    assert {100, 101, 102}.issubset(group.deleted)
+    assert set(group.deleted) == (
+        {100, 101, 102}
+        if role == "member"
+        else {1, 2, 3, 4, 100, 101, 102}
+    )
 
 
 def test_cleanup_ignores_other_users_groups_and_bot_accounts():
@@ -104,7 +117,10 @@ def test_menu_timeout_or_cancellation_clears_own_menu(monkeypatch, cancel):
 
 
 def test_settings_keep_one_final_confirmation_and_remove_selection_steps(monkeypatch):
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr("src.support.authorization.confirm", AsyncMock(return_value=True))
     group = Group("owner")
+    group.get_group_member_info = AsyncMock(return_value={"role": "owner"})
     saved = {}
     group.db.upsert_service_state_entry = lambda *args: saved.__setitem__(args[:-1], args[-1])
     choices = iter([event("3", 2), event("4", 3), event("1", 4), event("0", 5), event("0", 6), event("0", 7)])
@@ -147,7 +163,6 @@ def test_real_music_selection_handler_retracts_steps_but_keeps_song(role, monkey
     async def send_song(*args): await group.send_msg("最终歌曲卡片")
     async def wait(self, **kwargs):
         selected = event("1", 2)
-        await self.consume(selected)
         return selected
     monkeypatch.setattr(InteractionCleanup, "wait_event", wait)
     namespace = dict(InteractionCleanup=InteractionCleanup, current_event=current_event, current_bot=current_bot, RecallContext=lambda **kwargs: object(), config=SimpleNamespace(delete_msg_delay=(0, 0), delete_msg=True), GeneralSongOrList=object, GeneralSongList=object, GeneralSongListPage=object, GeneralGetPageReturn=object, BaseSong=Song, BaseSongListPage=Page, BasePlaylist=type("Playlist", (), {}), UniMessage=Uni, render_list_resp=render, send_song=send_song, EXIT_COMMAND=("0",), PREVIOUS_COMMAND=("p",), NEXT_COMMAND=("n",), JUMP_PAGE_PREFIX=("page",))

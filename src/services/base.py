@@ -99,6 +99,8 @@ def service_action(
     visible: bool = True,
     tool_callable: bool = False,
     tool_name: Optional[str] = None,
+    tool_arg_description: str = "",
+    tool_parameter_descriptions: Optional[dict[str, str]] = None,
     require_admin: bool = False,
     require_owner: bool = False,
     allow_when_disabled: bool = False,
@@ -127,6 +129,10 @@ def service_action(
                 "trigger_type": "command",
                 "tool_callable": tool_callable,
                 "tool_name": tool_name,
+                "tool_arg_description": tool_arg_description,
+                "tool_parameter_descriptions": (
+                    tool_parameter_descriptions or {}
+                ),
                 "require_admin": require_admin,
                 "require_owner": require_owner,
                 "allow_when_disabled": allow_when_disabled,
@@ -469,7 +475,13 @@ class BaseService(ABC):
         from .feature_catalog import feature_for_action
         feature = feature_for_action(self.service_type, handler_name)
         if feature is not None:
-            value = self.group.db.get_service_state_entry(self.service_type.value, 'features', feature.key)
+            db = getattr(self.group, 'db', None)
+            get_state_entry = getattr(db, 'get_service_state_entry', None)
+            value = (
+                get_state_entry(self.service_type.value, 'features', feature.key)
+                if callable(get_state_entry)
+                else None
+            )
             if isinstance(value, bool):
                 return bool(value and self.enabled)
         flags = self._get_feature_flags()
@@ -679,17 +691,23 @@ class BaseService(ABC):
         changed = await self.toggle_service(True, check_admin=self.enable_requires_bot_admin)
         if changed:
             from .feature_catalog import FEATURES
+            upsert_state = getattr(self.group.db, 'upsert_service_state_entry', None)
+            if not callable(upsert_state):
+                return
             for feature in FEATURES:
                 if feature.service == self.service_type:
-                    self.group.db.upsert_service_state_entry(self.service_type.value, 'features', feature.key, True)
+                    upsert_state(self.service_type.value, 'features', feature.key, True)
 
     async def disable_service(self):
         changed = await self.toggle_service(False, check_admin=self.disable_requires_bot_admin)
         if changed:
             from .feature_catalog import FEATURES
+            upsert_state = getattr(self.group.db, 'upsert_service_state_entry', None)
+            if not callable(upsert_state):
+                return
             for feature in FEATURES:
                 if feature.service == self.service_type:
-                    self.group.db.upsert_service_state_entry(self.service_type.value, 'features', feature.key, False)
+                    upsert_state(self.service_type.value, 'features', feature.key, False)
 
 
 def check_enabled(func):
@@ -702,7 +720,7 @@ def check_enabled(func):
                 f"🕹️ 回复『1』即可开启该服务\n"
                 f"📝 或使用指令『{self.get_enable_command_name()}』\n"
                 f"⚙️ 管理开关：『/设置』\n"
-                f"📋 功能菜单：『/服务』"
+                f"📋 功能菜单：『/菜单』"
             )
             try:
                 from src.support.group import wait_for

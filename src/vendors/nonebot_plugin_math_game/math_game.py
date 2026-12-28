@@ -1,11 +1,14 @@
+import ast
 import re
 import time
 import random
+import uuid
 import sqlite3
 import asyncio
 import traceback
 import nonebot
 from enum import Enum
+from operator import add, sub, mul, truediv
 from typing import List
 from pathlib import Path
 from datetime import date
@@ -13,6 +16,12 @@ from nonebot.internal.rule import Rule
 from nonebot import on_fullmatch, on_message
 from nonebot.adapters.onebot.v11 import MessageEvent, ActionFailed, GroupMessageEvent, MessageSegment
 from .tools import get_name, wait_for
+from src.support.achievements import (
+    format_new_achievements,
+    record_game_result,
+    record_specific_achievement,
+)
+from src.support.economy_rewards import award_game_win
 
 
 class LeaderboardType(Enum):
@@ -238,6 +247,9 @@ class TwentyFourGame:
         self.group_id = group_id
         self.times = 3
         self.last_message_time = 0
+        self.started_at = time.time()
+        self.last_attempt = None
+        self.reward_event_id = f'math24:{group_id}:{uuid.uuid4().hex}'
 
     def generate_numbers(self):
         self.numbers = self._find_solution_numbers()
@@ -304,14 +316,59 @@ class TwentyFourGame:
 
         return expression
 
+    @staticmethod
+    def is_expression_candidate(expression):
+        normalized = TwentyFourGame.replace_chinese_symbols(
+            str(expression or "").strip()
+        )
+        if not normalized:
+            return False
+        if not re.fullmatch(r"[0-9+\-*/()\s]+", normalized):
+            return False
+        return bool(
+            re.search(r"\d", normalized)
+            and re.search(r"[+\-*/]", normalized)
+        )
+
+    @staticmethod
+    def _evaluate_expression(expression):
+        tree = ast.parse(expression, mode="eval")
+        operations = {
+            ast.Add: add,
+            ast.Sub: sub,
+            ast.Mult: mul,
+            ast.Div: truediv,
+        }
+        numbers = []
+
+        def visit(node):
+            if isinstance(node, ast.Expression):
+                return visit(node.body)
+            if isinstance(node, ast.Constant):
+                if type(node.value) is not int:
+                    raise ValueError("only integer constants are allowed")
+                numbers.append(node.value)
+                return node.value
+            if isinstance(node, ast.BinOp) and type(node.op) in operations:
+                return operations[type(node.op)](
+                    visit(node.left),
+                    visit(node.right),
+                )
+            if isinstance(node, ast.UnaryOp) and isinstance(
+                node.op,
+                (ast.UAdd, ast.USub),
+            ):
+                value = visit(node.operand)
+                return value if isinstance(node.op, ast.UAdd) else -value
+            raise ValueError("unsupported expression")
+
+        result = visit(tree)
+        return result, numbers
+
     def is_valid_expression(self, expression):
         try:
             expression = TwentyFourGame.replace_chinese_symbols(expression)
-            # 先计算结果
-            result = eval(expression)
-            # 拆分表达式为单个元素
-            numbers_used = [int(num) for num in re.findall(r'\d+', expression)]
-            # 确保使用的数字包含所有生成的数字，且每个数字只用一次
+            result, numbers_used = self._evaluate_expression(expression)
             all_numbers = list(self.numbers)
             return result, sorted(numbers_used) == sorted(all_numbers) and len(numbers_used) == len(all_numbers)
         except Exception as e:
@@ -323,15 +380,45 @@ class TwentyFourGame:
             return event.user_id == self.player_id and event.group_id == self.group_id
         return Rule(_)
 
+    def expression_checker(self):
+        def _(event: GroupMessageEvent):
+            if event.group_id != self.group_id:
+                return False
+            text = re.sub(r"^(?:我的答案是|答案是|我算的是|我提交)[：: ]*", "", event.get_message().extract_plain_text().strip()).rstrip("。！!")
+            return self.is_expression_candidate(text)
+        return Rule(_)
+
+    def other_in_this_group_checker(self):
+        def _(event: GroupMessageEvent):
+            return (
+                event.group_id == self.group_id
+                and event.user_id != self.player_id
+            )
+        return Rule(_)
+
     async def start_game(self):
+        PlayerManager().register_game(self)
+        self.started_at = time.time()
+        self.last_attempt = None
         self.generate_numbers()
         self.game_is_running = True
-        matcher = on_message(rule=self.in_this_game_checker(), priority=2, block=True)
+        matcher = on_message(
+            rule=self.in_this_game_checker() & self.expression_checker(),
+            priority=2,
+            block=True,
+        )
         matcher.append_handler(self.player_handler())
 
-        matcher2 = on_message(rule=not_in_game_checker(), priority=2, block=False)
+        matcher2 = on_message(
+            rule=(
+                self.other_in_this_group_checker()
+                & self.expression_checker()
+            ),
+            priority=2,
+            block=False,
+        )
         matcher2.append_handler(self.others_handler())
-        close_game = on_fullmatch('退出', rule=self.in_this_game_checker(), priority=1, block=True)
+        close_game = on_fullmatch(('退出', '退出这局', '退出连战'), rule=self.in_this_game_checker(), priority=1, block=True)
         close_game.append_handler(self.close_game_handler)
         await self.send(
             f"欢迎来到 24 点游戏！请在60秒内，用这四个数字 {self.numbers} 通过加、减、乘、除和括号使结果等于 24，您共有3次机会！")
@@ -366,6 +453,8 @@ class TwentyFourGame:
         finally:
             player_manager = PlayerManager()
             player_manager.remove_player(self.group_id, self.player_id)
+            self._award_winner()
+            await self._settle_achievements()
             player_database = PlayerDatabase(self.group_id)
             try:
                 await player_database.store_game_info(self.player_id, self.winner, elapsed_time)
@@ -387,6 +476,17 @@ class TwentyFourGame:
                 return
             if i == num-1:
                 await self.send(f'恭喜您完成10轮挑战！您已获得24点之👑称号！')
+                unlock = record_specific_achievement(
+                    self.player_id,
+                    'math24_marathon',
+                    game_id=self.reward_event_id,
+                    group_id=self.group_id,
+                )
+                if unlock is not None:
+                    await self.send(format_new_achievements(
+                        [unlock],
+                        {self.player_id: str(MessageSegment.at(self.player_id))},
+                    ))
                 await nonebot.get_bot().set_group_special_title(
                     group_id=self.group_id,
                     user_id=self.player_id,
@@ -395,7 +495,7 @@ class TwentyFourGame:
                 return
             await self.send(f'输入1继续游戏，还剩{9-i}轮！')
             resp = await wait_for(10)
-            if not resp == '1':
+            if resp not in {'1', '下一题', '继续', '再来一题'}:
                 await self.send("游戏已提前结束。")
                 return
 
@@ -405,7 +505,46 @@ class TwentyFourGame:
         self.winner = None
         self.game_is_running = True
         self.times = 3
+        self.started_at = time.time()
+        self.reward_event_id = f'math24:{self.group_id}:{uuid.uuid4().hex}'
         self.generate_numbers()
+
+    def _award_winner(self):
+        if self.winner is None:
+            return
+        try:
+            bot_id = str(getattr(nonebot.get_bot(), 'self_id', 'default'))
+        except Exception:
+            bot_id = 'default'
+        return award_game_win(
+            bot_id=bot_id,
+            group_id=self.group_id,
+            user_id=int(self.winner),
+            game='math24',
+            event_id=self.reward_event_id,
+        )
+
+    async def _settle_achievements(self):
+        achievement_unlocks = []
+        participants = {int(self.player_id)}
+        if self.winner is not None:
+            participants.add(int(self.winner))
+        for user_id in participants:
+            achievement_unlocks.extend(record_game_result(
+                user_id,
+                'math24',
+                won=user_id == self.winner,
+                game_id=self.reward_event_id,
+                group_id=self.group_id,
+            ))
+        if achievement_unlocks:
+            await self.send(format_new_achievements(
+                achievement_unlocks,
+                {
+                    user_id: str(MessageSegment.at(user_id))
+                    for user_id in participants
+                },
+            ))
 
     async def send(self, msg, user_id=None):
         current_time = time.time()
@@ -427,14 +566,32 @@ class TwentyFourGame:
 
     def player_handler(self):
         async def _(event: GroupMessageEvent):
-            user_input = event.get_message().extract_plain_text().strip()
+            user_input = re.sub(r"^(?:我的答案是|答案是|我算的是|我提交)[：: ]*", "", event.get_message().extract_plain_text().strip()).rstrip("。！!")
             result, valid = self.is_valid_expression(user_input)
-            if not result:
+            if result is None:
+                self.last_attempt = {
+                    "user_id": int(event.user_id),
+                    "expression": user_input,
+                    "result": None,
+                    "valid_expression": False,
+                }
                 await self.send("您的表达式不合法，如需退出，请发送消息 退出。", event.user_id)
                 return
             if not valid:
+                self.last_attempt = {
+                    "user_id": int(event.user_id),
+                    "expression": user_input,
+                    "result": result,
+                    "valid_expression": False,
+                }
                 await self.send(f"请确保只使用给出的数字：{'，'.join([str(number) for number in self.numbers])}。", event.user_id)
                 return
+            self.last_attempt = {
+                "user_id": int(event.user_id),
+                "expression": user_input,
+                "result": result,
+                "valid_expression": True,
+            }
             if result == 24:
                 self.winner = self.player_id
             else:
@@ -447,10 +604,16 @@ class TwentyFourGame:
 
     def others_handler(self):
         async def _(event: GroupMessageEvent):
-            user_input = event.get_message().extract_plain_text().strip()
+            user_input = re.sub(r"^(?:我的答案是|答案是|我算的是|我提交)[：: ]*", "", event.get_message().extract_plain_text().strip()).rstrip("。！!")
             result, valid = self.is_valid_expression(user_input)
             if not valid:
                 return
+            self.last_attempt = {
+                "user_id": int(event.user_id),
+                "expression": user_input,
+                "result": result,
+                "valid_expression": True,
+            }
             if result == 24:
                 self.winner = event.user_id
             else:
@@ -468,7 +631,18 @@ class PlayerManager:
         if cls._instance is None:
             cls._instance = super(PlayerManager, cls).__new__(cls)
             cls._instance.games_info = {}
+            cls._instance.active_games = {}
         return cls._instance
+
+    def register_game(self, game):
+        if not hasattr(self, "active_games"):
+            self.active_games = {}
+        self.active_games[int(game.group_id)] = game
+
+    def get_game(self, group_id):
+        if not hasattr(self, "active_games"):
+            return None
+        return self.active_games.get(int(group_id))
 
     def add_group(self, group_id):
         if group_id not in self.games_info:
@@ -483,6 +657,8 @@ class PlayerManager:
         return False
 
     def remove_player(self, group_id: int, player_id: int) -> bool:
+        if hasattr(self, "active_games"):
+            self.active_games.pop(int(group_id), None)
         if group_id in self.games_info and player_id in self.games_info[group_id]:
             del self.games_info[group_id]
             return True
@@ -496,6 +672,23 @@ class PlayerManager:
 
     def is_group_in_game(self, group: int) -> bool:
         return group in self.games_info.keys()
+
+
+def get_math24_game_context(group_id):
+    game = PlayerManager().get_game(group_id)
+    if game is None or not getattr(game, "game_is_running", False):
+        return None
+    elapsed = max(0.0, time.time() - float(game.started_at))
+    return {
+        "status": "running",
+        "numbers": list(game.numbers),
+        "remaining_tries": int(game.times),
+        "remaining_seconds": max(0, int(round(60 - elapsed))),
+        "runner_user_id": int(game.player_id),
+        "last_attempt": dict(game.last_attempt) if game.last_attempt else None,
+        "rule": "只用四个数字各一次，通过加减乘除和括号得到24",
+        "answer_policy": "可以判断思路和表达式，但不要主动公布完整答案",
+    }
 
 
 def in_game_checker():

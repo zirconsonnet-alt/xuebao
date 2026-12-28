@@ -50,7 +50,7 @@ class DummyManager:
     def __init__(self, assistant):
         self.assistant = assistant
 
-    def get_group_server(self, group_id: int):
+    def get_group_server(self, group_id: int, self_id=None):
         return self.assistant
 
 

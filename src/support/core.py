@@ -168,6 +168,10 @@ class Services(Enum):
     Resolver = "resolver"
     Audio2Midi = "audio2midi"
     Suno = "suno"
+    Farm = "farm"
+    WhoIsSpy = "who_is_spy"
+    LogicBingo = "logic_bingo"
+    Wordle = "wordle"
 
     @property
     def chinese_name(self) -> str:
@@ -200,6 +204,10 @@ class Services(Enum):
             Services.Resolver: "链接解析服务",
             Services.Audio2Midi: "扒谱服务",
             Services.Suno: "Suno音乐服务",
+            Services.Farm: "农场服务",
+            Services.WhoIsSpy: "谁是卧底服务",
+            Services.LogicBingo: "逻辑 Bingo 服务",
+            Services.Wordle: "文字猜词服务",
         }
         return chinese_names.get(self, self.value)
 
@@ -546,12 +554,33 @@ class ToolDefinition:
     points_cost: int = 0
     points_reason: str = ""
     points_insufficient_message: str = ""
+    read_only: bool = False
+
+
+# 逻辑上只读、可安全重试或并发的工具；不再拿业务 category == "query" 误判。
+READ_ONLY_TOOL_NAMES = frozenset({
+    "find_messages", "search_chat_history", "search_long_term_memory",
+    "inspect_message_media", "get_image_generation_progress",
+    "multincm_search_song", "suno_get_limit",
+    "list_memes", "search_memes",
+    "search_game_knowledge", "get_game_settlement_record",
+    "list_reminders", "get_group_info", "get_group_member_list", "get_user_info",
+    "get_group_honor", "query_law_docs", "discover_operations",
+})
 
 
 class ToolRegistry:
     def __init__(self):
         self.tools: Dict[str, ToolDefinition] = {}
         self._initialized = False
+
+    def is_read_only(self, tool: Optional[ToolDefinition]) -> bool:
+        if tool is None:
+            return False
+        if getattr(tool, "read_only", False) or getattr(tool, "name", "") in READ_ONLY_TOOL_NAMES:
+            return True
+        # 兼容只提供旧式 category 的测试替身或外部工具定义。
+        return not hasattr(tool, "name") and getattr(tool, "category", None) == "query"
 
     def register(self, tool: ToolDefinition):
         self.tools[tool.name] = tool
@@ -585,7 +614,9 @@ class ToolRegistry:
                     None,
                 )
                 if service_type:
-                    service = await service_manager.get_service(group_id, service_type)
+                    service = await service_manager.get_service(
+                        group_id, service_type, self_id=context.get("self_id")
+                    )
                     group = getattr(service, "group", None)
                     group_db = getattr(group, "db", None)
                     if group_db is not None:
@@ -596,7 +627,7 @@ class ToolRegistry:
         get_group = getattr(service_manager, "get_group", None)
         if callable(get_group):
             try:
-                group = get_group(group_id)
+                group = get_group(group_id, self_id=context.get("self_id"))
                 return getattr(group, "db", None)
             except Exception:
                 return None
@@ -610,6 +641,9 @@ class ToolRegistry:
     ) -> str:
         group_id = int(context.get("group_id") or 0)
         user_id = int(context.get("user_id") or 0)
+        if tool_name == "generate_image" and context.get("event") is not None:
+            event = context["event"]
+            return f"image:{event.self_id}:{group_id}:{user_id}:{event.message_id}:{context.get('_image_index', 0)}"
         tool_call_id = str(context.get("_tool_call_id") or "").strip()
         if tool_call_id:
             return f"tool_points:{group_id}:{user_id}:{tool_name}:tool_call:{tool_call_id}"
@@ -704,7 +738,7 @@ class ToolRegistry:
         bot = context.get('bot')
         if bot is None:
             bots = nonebot.get_bots()
-            bot = bots.get(str(context.get('self_id'))) or next(iter(bots.values()), None)
+            bot = bots.get(str(context.get('self_id'))) if context.get("self_id") else next(iter(bots.values()), None)
         if bot is not None and group_id and user_id:
             try:
                 info = await bot.get_group_member_info(group_id=group_id, user_id=user_id, no_cache=True)
@@ -721,12 +755,16 @@ class ToolRegistry:
             role = str(member_role).lower()
             if tool.require_owner and role != "owner":
                 return False, "此操作需要群主权限"
-            if tool.require_admin and role == "member":
+            if tool.require_admin and role not in {"admin", "owner"}:
                 return False, "此操作需要管理员权限"
             return True, ""
 
-        if not group_id or not user_id:
+        if not user_id:
             return False, "无法获取用户信息"
+        if not group_id:
+            if tool.require_admin or tool.require_owner:
+                return False, "该操作只能在群聊中执行"
+            return True, ""
 
         try:
             bot = context.get("bot")
@@ -743,7 +781,7 @@ class ToolRegistry:
             role = member_info.get("role", "member")
             if tool.require_owner and role != "owner":
                 return False, "此操作需要群主权限"
-            if tool.require_admin and role == "member":
+            if tool.require_admin and role not in {"admin", "owner"}:
                 return False, "此操作需要管理员权限"
             return True, ""
         except Exception as exc:
@@ -769,6 +807,7 @@ class ToolRegistry:
         name: str,
         arguments: Dict[str, Any],
         context: Dict[str, Any] = None,
+        *, _approved=False,
     ) -> Dict[str, Any]:
         tool = self.get_tool(name)
         context = context or {}
@@ -781,7 +820,17 @@ class ToolRegistry:
             if manager is not None and group_id:
                 from src.services.feature_catalog import feature_for_tool, feature_enabled
                 feature = feature_for_tool(tool)
-                if feature is not None and not feature_enabled(manager.get_group(group_id, self_id=context.get('self_id')), feature, manager):
+                get_group = getattr(manager, 'get_group', None)
+                group = (
+                    get_group(group_id, self_id=context.get('self_id'))
+                    if callable(get_group)
+                    else None
+                )
+                if (
+                    feature is not None
+                    and group is not None
+                    and not feature_enabled(group, feature, manager)
+                ):
                     return {'success': False, 'message': f'{feature.title}未开启，请联系管理员在机器人设置中开启。'}
 
         has_permission, error_msg = await self.check_permission(tool, context)
@@ -794,20 +843,44 @@ class ToolRegistry:
             group_id = context.get("group_id")
             if service_manager and group_id:
                 try:
-                    service = await service_manager.get_service(group_id, cfg["service_type"])
+                    service = await service_manager.get_service(
+                        group_id, cfg["service_type"], self_id=context.get("self_id")
+                    )
                     if not getattr(service, "enabled", False):
                         return {"success": False, "message": cfg["disabled_msg"]}
                 except Exception:
                     pass
 
+        from src.services.operations import guard_tool
+        guarded = await guard_tool(self, tool, arguments, context, approved=_approved)
+        if guarded is not None:
+            return guarded
         has_points, points_error = await self._check_points_cost(tool, context)
         if not has_points:
             return {"success": False, "message": points_error}
 
         try:
             from .tool_delivery import capture_delivery
-            with capture_delivery() as deliveries:
-                result = await tool.handler(arguments, context)
+            from src.services._ai.model_requests import (
+                begin_cost_scope,
+                begin_task_scope,
+                end_cost_scope,
+                end_task_scope,
+            )
+            cost_token = begin_cost_scope(
+                bot_id=context.get("self_id"),
+                group_id=context.get("group_id"),
+                user_id=context.get("user_id"),
+            )
+            task_token = begin_task_scope(context.get("_task_id")) if context.get("_task_id") else None
+            try:
+                with capture_delivery() as deliveries:
+                    result = await tool.handler(arguments, context)
+            finally:
+                end_task_scope(task_token)
+                end_cost_scope(cost_token)
+            if result is None:
+                result = {"success": False, "message": "业务未返回完成状态，请以实际结果为准。"}
             if isinstance(result, dict):
                 if "success" in result:
                     if "data" not in result:
@@ -833,20 +906,35 @@ class ToolRegistry:
             result = {
                 "success": False,
                 "message": f"执行失败: {exc}",
+                "retryable": isinstance(exc, (TimeoutError, ConnectionError)),
                 "data": {"tool": name, "exception": str(exc)},
             }
         if not result.get("success", False):
             await self._refund_failed_tool_cost(tool, context, result)
-        elif deliveries:
+        if deliveries:
             result["delivered"] = True
             result["delivery"] = deliveries
         manager, group_id = context.get('service_manager'), context.get('group_id')
         if manager is not None and group_id:
             from src.services.feature_catalog import feature_for_tool, record_feature_health
             feature = feature_for_tool(tool)
-            if feature is not None:
-                record_feature_health(manager.get_group(group_id, self_id=context.get('self_id')), feature,
-                                      success=bool(result.get('success')), error=result.get('message', ''))
+            get_group = getattr(manager, 'get_group', None)
+            group = (
+                get_group(group_id, self_id=context.get('self_id'))
+                if callable(get_group)
+                else None
+            )
+            if (feature is not None and group is not None and not result.get("pending")
+                    and hasattr(getattr(group, "db", None), "upsert_service_state_entry")):
+                if not context.get("_scheduled_job_id") and context.get("event"):
+                    from src.services._memory.runtime import record_feature
+                    record_feature(group, feature, context["event"], result)
+                record_feature_health(
+                    group,
+                    feature,
+                    success=bool(result.get('success')),
+                    error=result.get('message', ''),
+                )
         return result
 
     def get_tools_prompt(
@@ -872,6 +960,36 @@ class ToolRegistry:
 tool_registry = ToolRegistry()
 
 
+def tool_parameters_from_model(model_cls: Optional[type]) -> Optional[Dict[str, Any]]:
+    """未显式提供 parameters 时，把 input_model 暴露为真实的 JSON Schema。"""
+    if model_cls is None:
+        return None
+    try:
+        if hasattr(model_cls, "model_json_schema"):
+            schema = model_cls.model_json_schema()
+        elif hasattr(model_cls, "schema"):
+            schema = model_cls.schema()
+        else:
+            return None
+    except Exception:
+        return None
+    if not isinstance(schema, dict):
+        return None
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        properties = {}
+    required = schema.get("required")
+    result: Dict[str, Any] = {
+        "type": "object",
+        "properties": properties,
+        "required": [str(name) for name in required] if isinstance(required, list) else [],
+    }
+    definitions = schema.get("$defs") or schema.get("definitions")
+    if definitions:
+        result["$defs"] = definitions
+    return result
+
+
 def ai_tool(
     name: str,
     desc: str,
@@ -887,10 +1005,13 @@ def ai_tool(
     points_insufficient_message: str = "",
 ):
     def decorator(func):
+        tool_parameters = parameters
+        if tool_parameters is None and input_model is not None:
+            tool_parameters = tool_parameters_from_model(input_model)
         func.__ai_tool__ = {
             "name": name,
             "desc": desc,
-            "parameters": parameters or {"type": "object", "properties": {}, "required": []},
+            "parameters": tool_parameters or {"type": "object", "properties": {}, "required": []},
             "input_model": input_model,
             "gate": gate,
             "require_admin": require_admin,
@@ -1081,25 +1202,43 @@ class ServiceBridge:
         group_id = context.get("group_id")
         if not group_id:
             return {"success": False, "message": "无法获取群ID"}
-        if not self._service_manager:
+        service_manager = context.get("service_manager") or self._service_manager
+        if not service_manager:
             return {"success": False, "message": "服务管理器未初始化"}
 
         try:
             service_type = next((service for service in Services if service.value == meta.service_type), None)
             if not service_type:
                 return {"success": False, "message": f"未找到服务类型: {meta.service_type}"}
-            service = await self._service_manager.get_service(group_id, service_type)
+            get_service = service_manager.get_service
+            options = {"self_id": context.get("self_id")} if "self_id" in inspect.signature(get_service).parameters else {}
+            service = await get_service(group_id, service_type, **options)
             if hasattr(service, "enabled") and not bool(getattr(service, "enabled", False)):
                 return self._build_service_disabled_result(service)
             method = getattr(service, meta.method_name, None)
             if not method:
                 return {"success": False, "message": f"服务方法不存在: {meta.method_name}"}
 
+            from src.services.operations import unsafe_arguments
+            if tool_name in {"plan_farm", "query_farm", "start_turtle_soup"}:
+                args = {k: v for k, v in args.items() if not unsafe_arguments(tool_name, {k: v})}
+            if unsafe_arguments(tool_name, args or {}):
+                return {
+                    "success": False,
+                    "message": "工具参数包含受保护字段。",
+                    "not_submitted": True,
+                    "parameter_error": True,
+                }
             validated_args = args or {}
             if meta.input_model:
                 validated_args, err = self._validate_tool_args(meta.input_model, args or {})
                 if err:
-                    return {"success": False, "message": f"参数校验失败: {err}"}
+                    return {
+                        "success": False,
+                        "message": f"参数校验失败: {err}",
+                        "not_submitted": True,
+                        "parameter_error": True,
+                    }
 
             call_kwargs = {
                 "user_id": context.get("user_id"),
@@ -1108,23 +1247,43 @@ class ServiceBridge:
                 "video_registry": context.get("video_registry", {}),
                 "ai_assistant": context.get("ai_assistant"),
                 "message": context.get("message", ""),
-                "message_id": context.get("message_id", 0),
                 "self_id": context.get("self_id", 0),
                 "reply_text": context.get("reply_text", ""),
                 "reply_message_id": context.get("reply_message_id"),
                 "reply_message_obj": context.get("reply_message_obj"),
             }
+            if tool_name not in {"get_image_generation_progress", "suno_get_generation_progress"}:
+                # 进度查询的 message_id 指原请求消息，不能被当前追问消息覆盖。
+                call_kwargs["message_id"] = context.get("message_id", 0)
+            try:
+                method_signature = inspect.signature(method)
+            except (TypeError, ValueError):
+                method_signature = None
             if validated_args:
                 for key, value in validated_args.items():
-                    if value is None and key in call_kwargs:
+                    if key == "user_id" and tool_name in {"describe_user_avatar", "get_user_info"}:
+                        effective_key = "target_user_id"
+                    else:
+                        effective_key = key
+                    if value is None and method_signature is not None and effective_key in method_signature.parameters:
+                        default = method_signature.parameters[effective_key].default
+                        if default is not inspect.Parameter.empty and default is not None:
+                            # 模型未填的可选字段不要用 None 覆盖业务方法自己的默认值。
+                            continue
+                    if key in call_kwargs and (value is None or unsafe_arguments(tool_name, {key: value})):
                         continue
-                    call_kwargs[key] = value
+                    call_kwargs[effective_key] = value
 
-            if tool_name in {'generate_image', 'start_turtle_soup', 'play_turtle_soup'}:
+            if tool_name in {'start_logic_bingo', 'start_who_is_spy', 'start_werewolf_game', 'start_math24_game', 'start_chinese_wordle', 'start_english_wordle', 'generate_image', 'schedule_tool_call', 'manage_reminder', 'create_reminder', 'list_reminders', 'cancel_scheduled_tool_job', 'get_image_generation_progress', 'suno_generate_music', 'start_turtle_soup', 'play_turtle_soup', 'plan_farm', 'query_farm', 'save_meme'}:
                 call_kwargs['_tool_context'] = context
 
             result = await method(**call_kwargs)
+            if result is None:
+                return {"success": False, "message": "未收到业务结果，不能确认完成。"}
             if isinstance(result, dict) and "success" in result:
+                if tool_name == "update_long_term_memory" and isinstance(result.get("data"), dict):
+                    # 旧版本正文只用于内部审计，不必再暴露给模型上下文。
+                    result["data"] = {k: v for k, v in result["data"].items() if k != "previous_contents"}
                 return result
             return {
                 "success": True,
@@ -1181,25 +1340,15 @@ class ServiceBridge:
         if "arg" in sig.parameters:
             properties["arg_text"] = {
                 "type": "string",
-                "description": "命令参数文本",
+                "description": (
+                    (meta or {}).get("tool_arg_description")
+                    or "命令参数文本"
+                ),
             }
-            if meta and meta.get("need_arg", False):
+            if meta and meta.get("need_arg", False) and not str(meta.get("cmd", "")).endswith(("榜", "词云")):
                 required.append("arg_text")
-        if "event" in sig.parameters:
-            properties["message"] = {
-                "type": "string",
-                "description": "原始消息文本，可选",
-            }
-            properties["reply_text"] = {
-                "type": "string",
-                "description": "被回复消息的文本，可选",
-            }
-            properties["reply_message_id"] = {
-                "type": "integer",
-                "description": "被回复消息的消息 ID，可选",
-            }
         for param_name, param in sig.parameters.items():
-            if param_name in ("self", "event", "arg", "matcher"):
+            if param_name in ("self", "event", "arg", "matcher", "bot", "expected") or param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
                 continue
 
             param_type = "string"
@@ -1210,7 +1359,16 @@ class ServiceBridge:
                     param_type = "boolean"
                 elif param.annotation == float:
                     param_type = "number"
-            properties[param_name] = {"type": param_type, "description": f"参数 {param_name}"}
+            descriptions = (meta or {}).get(
+                "tool_parameter_descriptions"
+            ) or {}
+            properties[param_name] = {
+                "type": param_type,
+                "description": descriptions.get(
+                    param_name,
+                    f"参数 {param_name}",
+                ),
+            }
             if param.default == inspect.Parameter.empty:
                 required.append(param_name)
         return {"type": "object", "properties": properties, "required": required}
@@ -1247,7 +1405,8 @@ class ServiceBridge:
         group_id = context.get("group_id")
         if not group_id:
             return {"success": False, "message": "无法获取群ID"}
-        if not self._service_manager:
+        service_manager = context.get("service_manager") or self._service_manager
+        if not service_manager:
             return {"success": False, "message": "服务管理器未初始化"}
 
         try:
@@ -1255,36 +1414,10 @@ class ServiceBridge:
             if not service_type:
                 return {"success": False, "message": f"未找到服务类型: {meta.service_type}"}
 
-            service = await self._service_manager.get_service(group_id, service_type)
-            if (
-                hasattr(service, "enabled")
-                and not bool(getattr(service, "enabled", False))
-                and meta.method_name not in ("enable_service", "disable_service")
-            ):
-                return self._build_service_disabled_result(service)
-            method = getattr(service, meta.method_name, None)
-            if not method:
-                return {"success": False, "message": f"服务方法不存在: {meta.method_name}"}
-
-            call_kwargs: Dict[str, Any] = {}
-            method_signature = self._get_unwrapped_signature(method)
-            if "event" in method_signature.parameters:
-                call_kwargs["event"] = self._create_mock_event(context, args)
-            if "arg" in method_signature.parameters:
-                call_kwargs["arg"] = self._create_mock_arg(args, context)
-
-            for param_name in method_signature.parameters:
-                if param_name == "self":
-                    continue
-                if param_name in ("event", "arg", "matcher"):
-                    continue
-                elif param_name in args:
-                    call_kwargs[param_name] = args[param_name]
-
-            result = await method(**call_kwargs)
-            if isinstance(result, dict) and "success" in result:
-                return result
-            return {"success": True, "message": f"已执行: {meta.cmd}", "data": result}
+            from src.services.operations import invoke_command, unsafe_arguments
+            if unsafe_arguments(tool_name, args or {}):
+                return {"success": False, "message": "工具参数包含受保护字段。"}
+            return await invoke_command(service_manager, service_type, meta.method_name, args, context)
         except Exception as exc:
             traceback.print_exc()
             return {"success": False, "message": f"执行失败: {exc}"}
@@ -1530,7 +1663,7 @@ class GenerateImageInput(BaseDTO):
 class CreateReminderInput(BaseDTO):
     message: str
     time: str
-    task_type: Literal["daily", "once"] = "once"
+    task_type: Literal["daily", "weekly", "once"] = "once"
     task_name: Optional[str] = None
 
 

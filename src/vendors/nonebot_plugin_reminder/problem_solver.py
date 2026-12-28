@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Union, Optional
 from graphviz import Digraph
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
-from .tools import wait_for_plus
+from .tools import wait_for_plus, confirm_learning_write
 from .exception import SystemExitException
 
 
@@ -90,6 +90,16 @@ class ProblemSolverSystem:
         self.config_file = str(config_file or (Path("data") / "problem_tree.json"))
         self.root = self.load_config()
         self.current_node = self.root
+
+    async def _approve(self, change):
+        node = self.current_node
+        snapshot = self.tree_to_dict(self.root)
+        if not await confirm_learning_write("solve_problem", "修改问题树", f"{node.title} · {change}"):
+            return False
+        if self.current_node is not node or snapshot != self.tree_to_dict(self.root):
+            await self.send("节点已变化，未修改。")
+            return False
+        return True
 
     async def wait_for(self, timeout: int):
         event = await wait_for_plus(self.user_id, self.group_id, timeout)
@@ -176,6 +186,8 @@ class ProblemSolverSystem:
             await self.send("请输入新标题: ")
             new_title = await self.wait_for(30)
             if new_title:
+                if not await self._approve(f"新标题 → {new_title}"):
+                    return
                 self.current_node.title = new_title
                 await self.send("标题已更新!")
                 await self.save_config()
@@ -186,6 +198,8 @@ class ProblemSolverSystem:
                 await self.send("请输入新解决方案: ")
                 new_solution = await self.wait_for(30)
                 if new_solution:
+                    if not await self._approve(f"新解决方案 → {new_solution}"):
+                        return
                     self.current_node.solution = new_solution
                     await self.send("解决方案已更新!")
                     await self.save_config()
@@ -197,9 +211,7 @@ class ProblemSolverSystem:
             if self.current_node == self.root:
                 await self.send("不能删除根节点!")
                 return
-            await self.send("确定要删除此节点及其所有子节点吗? (y/n): ")
-            confirm = await self.wait_for(30)
-            if confirm == 'y':
+            if await self._approve("删除该节点及全部子节点"):
                 parent = self.find_parent(self.root, self.current_node)
                 if parent:
                     for key, child in parent.children.items():
@@ -237,6 +249,8 @@ class ProblemSolverSystem:
                     return
         if self.is_descendant(new_parent, self.current_node):
             await self.send("不能将节点移动到自己的子树中!")
+            return
+        if not await self._approve(f"移动到 {new_path} · {new_parent.title}"):
             return
         old_parent = self.find_parent(self.root, self.current_node)
         for key, child in list(old_parent.children.items()):
@@ -320,6 +334,8 @@ class ProblemSolverSystem:
             if not solution:
                 await self.send("解决方案不能为空!")
                 return
+        if not await self._approve(f"新增子节点 {title} · {solution}"):
+            return
         self.current_node.children[new_key] = TreeNode(
             title=title,
             is_leaf=is_leaf,
@@ -366,6 +382,14 @@ class ProblemSolverSystem:
                 choice = await self.handle_input(30, prompt)
             except SystemExitException:
                 return None
+            from src.services.menu_navigation import menu_choice
+            aliases = {"退出": "q", "结束": "q", "重置": "r", "回到最开始": "r", "看看问题树": "v",
+                       "查看问题树": "v", "编辑": "e", "编辑当前节点": "e", "跳转": "j"}
+            titles = [child.title for child in self.current_node.children.values()]
+            selected = menu_choice(choice, titles)
+            if selected.isdigit() and 1 <= int(selected) <= len(choices):
+                return choices[int(selected)-1]
+            choice = aliases.get(choice, choice)
             if choice.lower() == 'j':
                 return 'jump'
             if choice.lower() == 'e':

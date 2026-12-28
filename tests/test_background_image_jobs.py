@@ -44,6 +44,27 @@ async def drain():
 def rows(system): return system.db.list_service_state_entries('vision', 'image_jobs')
 
 
+def test_cache_failure_does_not_break_request_result_link(system, monkeypatch):
+    from src.services._ai import conversation_state, message_bridge
+    monkeypatch.setattr(conversation_state, '_states', {})
+    state = conversation_state.get_conversation_state(system.group, 99)
+    def fail_cache(*args, **kwargs):
+        raise RuntimeError('cache')
+    monkeypatch.setattr(message_bridge, 'record_group_media_output', fail_cache)
+    async def generate(prompt):
+        return True, 'https://example.invalid/image'
+    async def run():
+        await jobs.submit_image_job(system.group, user_id=7, self_id=99, message_id=42,
+            prompt='two portraits', request_text='画两个人的分镜', charge_key='linked', generate=generate)
+        await drain()
+    asyncio.run(run())
+    assert state.active_window()['root_id'] == 42
+    assert state.tasks[-1]['request_text'] == '画两个人的分镜'
+    assert state.tasks[-1]['response_id'] == 102
+    assert state.tasks[-1]['media_kind'] == '绘画'
+    assert rows(system)[0]['value']['request_text'] == ''
+
+
 @pytest.mark.parametrize('entry', ['command', 'tool'])
 @pytest.mark.parametrize('failure', [None, 'provider', 'download', 'delivery', 'cache'])
 def test_real_entry_acknowledges_then_delivers_or_refunds(system, monkeypatch, entry, failure):
@@ -67,14 +88,19 @@ def test_real_entry_acknowledges_then_delivers_or_refunds(system, monkeypatch, e
     system.group.send_msg = send
     service._generate_image_api = generate
     async def run():
+        from operation_helpers import authorized_tool
         if entry == 'command':
+            from unittest.mock import AsyncMock
+            monkeypatch.setattr("src.support.authorization.payment", AsyncMock(return_value=True))
+            service.enabled = True
+            service.is_feature_enabled = lambda *args, **kwargs: True
             result = await service.generate_image_cmd(SimpleNamespace(user_id=7, self_id=99, message_id=42), Message('雨后的走廊'))
         else:
             registry = ToolRegistry()
             async def handler(args, context):
                 return await service.generate_image_core(user_id=7, group_id=123, self_id=99, message_id=42, _tool_context=context, **args)
             registry.register(ToolDefinition(name='generate_image', description='画图', parameters={}, handler=handler, points_cost=1))
-            result = await registry.execute_tool('generate_image', {'prompt': '雨后的走廊'}, {'group_id': 123, 'user_id': 7, 'message_id': 42, 'group_db': system.db})
+            result = await authorized_tool(registry, 'generate_image', {'prompt': '雨后的走廊'}, {'group_id': 123, 'user_id': 7, 'message_id': 42, 'group_db': system.db})
         assert result['success'] and result['pending'] and len(system.sent) == 1
         assert system.db.get_balance(user_id=7, currency='points') == 4
         await drain()
@@ -203,9 +229,19 @@ def test_duplicate_calls_do_not_multiply_jobs_and_requested_two_images_share_ack
     monkeypatch.setattr(execution, 'tool_registry', registry)
     calls = [SimpleNamespace(id=str(i), function=SimpleNamespace(name='generate_image', arguments=json.dumps({'prompt': str(i)}))) for i in range(3)]
     async def run():
+        from operation_helpers import source
+        from src.support.authorization import respond
+        from unittest.mock import AsyncMock
+        monkeypatch.setattr("src.support.authorization._seen", {})
+        preview = AsyncMock(return_value={"message_id": 201})
+        group = SimpleNamespace(db=system.db, send_msg=preview, delete_msg=AsyncMock(), get_group_member_info=AsyncMock(return_value={"role": "admin"}))
+        manager = SimpleNamespace(get_group=lambda *args, **kwargs: group)
         result = await Runtime()._execute_tool_calls(SimpleNamespace(tool_calls=calls, content=''),
-            {'group_id': 123, 'user_id': 7, 'group_db': system.db, 'message_id': 42, 'message': text})
-        assert result['delivery_complete'] and len(system.sent) == 1
+            {'group_id': 123, 'user_id': 7, 'group_db': system.db, 'message_id': 42, 'message': text,
+             'event': source(text, user_id=7, message_id=42), 'self_id': 99, 'service_manager': manager})
+        assert not system.sent and preview.await_count == 1
+        assert await respond(source("确认", user_id=7, message_id=43))
+        assert len(system.sent) == 1
         await drain()
     asyncio.run(run())
     assert len(rows(system)) == expected and len(system.sent) == expected + 1

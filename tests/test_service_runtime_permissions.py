@@ -115,7 +115,7 @@ def test_base_service_collects_builtin_toggle_commands() -> None:
     assert "disable_service" in handler_names
 
 
-def test_disabled_service_can_be_enabled_via_base_toggle(monkeypatch) -> None:
+def test_disabled_service_cannot_be_enabled_without_actor(monkeypatch) -> None:
     group = DummyGroup()
     group.db = DummyDb()
 
@@ -134,6 +134,5 @@ def test_disabled_service_can_be_enabled_via_base_toggle(monkeypatch) -> None:
         )
     )
 
-    assert result is None
-    assert service.enabled is True
-    assert group.sent == ["✅ 本群基础信息服务开启成功！"]
+    assert result["error"] == "permission_denied"
+    assert service.enabled is False

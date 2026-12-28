@@ -73,6 +73,7 @@ class TarotService(BaseService):
                 text=reply_text,
                 image_bytes_list=[image_bytes] if image_bytes else [],
                 message_result=message_result,
+                self_id=getattr(bot, "self_id", None),
             )
             return message_result
         return await bot.send_private_msg(user_id=user_id, message=message)
@@ -154,7 +155,7 @@ class TarotService(BaseService):
     async def reading_core(self, user_id: int, group_id: int, card_name: str = "", **kwargs) -> Dict[str, Any]:
         try:
             cards_dict, tarot_urls = load_tarot_data()
-            card_name_input = card_name.strip()
+            card_name_input = str(card_name or "").strip()
             if card_name_input:
                 specific_card_key = next((key for key, card in cards_dict.items() if card["name_cn"].lower() == card_name_input.lower()), None)
                 if not specific_card_key:
@@ -258,11 +259,13 @@ class TarotService(BaseService):
             nodes.append({"type": "node", "data": {"name": "塔罗占卜", "uin": str(event.self_id), "content": card_message}})
         try:
             message_result = await bot.send_group_forward_msg(group_id=event.group_id, messages=nodes)
-            record_group_output(event.group_id, nodes, message_result=message_result)
+            record_group_output(
+                event.group_id, nodes, message_result=message_result, self_id=event.self_id,
+            )
         except Exception:
             await self.group.send_msg("消息合并发送失败，逐条发送中…")
             for node in nodes:
                 await bot.send(event, node["data"]["content"])
-            record_group_output(event.group_id, nodes)
+            record_group_output(event.group_id, nodes, self_id=event.self_id)
 
 __all__ = ["TarotService"]

@@ -1,17 +1,22 @@
 """支持文字与图片的群服务分类导航。"""
 
 import asyncio
+from contextvars import ContextVar
 from pathlib import Path
+import re
 
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message
 
 from src.support.core import Services
 from src.support.group import render_card_message
 from src.support.interaction_cleanup import InteractionCleanup
+from src.support.waiter_session import remember_prompt
 
 
 PAGE_SIZE = 7
 _sessions = {}
+_FORCE_IMAGE_MENU = ContextVar("force_image_menu", default=False)
+_DEFAULT_MENU_MODE = ContextVar("default_menu_mode", default="image")
 _MODE_STATE = (Services.AI.value, "menu_navigation", "output_mode")
 _TEXT_ICONS = {
     "群服务": "🐾", "群设置": "⚙️", "音乐创作": "🎵", "聊天图像": "💬",
@@ -29,9 +34,54 @@ _TEXT_STATUSES = {
 }
 
 
+def cancel_active_menu(*, self_id, group_id, user_id):
+    key = (self_id, group_id, user_id)
+    task = _sessions.get(key)
+    current = asyncio.current_task()
+    if task is None or task is current or task.done():
+        return False
+    _sessions.pop(key, None)
+    task.cancel()
+    return True
+
+
+def claim_menu_session(*, self_id, group_id, user_id):
+    cancel_active_menu(
+        self_id=self_id,
+        group_id=group_id,
+        user_id=user_id,
+    )
+    task = asyncio.current_task()
+    if task is not None:
+        _sessions[(self_id, group_id, user_id)] = task
+    return task
+
+
+def release_menu_session(*, self_id, group_id, user_id, task):
+    key = (self_id, group_id, user_id)
+    if task is not None and _sessions.get(key) is task:
+        _sessions.pop(key, None)
+
+
+def summon_menu_window(group, event):
+    from src.services._ai.conversation_state import get_conversation_state
+
+    if getattr(group, "group_id", None) is None:
+        return None
+    state = get_conversation_state(group, event.self_id)
+    state.summon(
+        event.user_id,
+        int(getattr(event, "message_id", 0) or 0),
+        direct=False,
+    )
+    return state
+
+
 def get_menu_output_mode(group):
+    if _FORCE_IMAGE_MENU.get():
+        return "image"
     mode = group.db.get_service_state_entry(*_MODE_STATE)
-    return mode if mode in ("text", "image") else "text"
+    return mode if mode in ("text", "image") else _DEFAULT_MENU_MODE.get()
 
 
 def _is_menu_admin(event):
@@ -64,7 +114,7 @@ def format_menu_text(card):
     if card.get("text"):
         lines.append(str(card["text"]))
     for item in card.get("items", []):
-        item_icon = _TEXT_ICONS.get(item["title"], "")
+        item_icon = item.get("icon") or _TEXT_ICONS.get(item["title"], "")
         label = f"{item_icon} {item['title']}" if item_icon else item["title"]
         line = f"{item['index']}. {label}"
         if item.get("status"):
@@ -92,7 +142,8 @@ def build_page(title, path, entries, page=0, notice="", *, root_title="群服务
         controls.append("8 上一页")
     if page + 1 < pages:
         controls.append("9 下一页")
-    controls.append("退出 结束")
+    if path:
+        controls.append("退出 结束")
     return {
         "template": "service_tree", "title": title,
         "subtitle": " / ".join([root_title, *path]) if path else "",
@@ -103,21 +154,77 @@ def build_page(title, path, entries, page=0, notice="", *, root_title="群服务
     }, page
 
 
-async def wait_menu_event(origin, *, arguments=False):
+def menu_choice(text, titles=(), *, arguments=False):
+    value = str(text or "").strip()
+    if not value or value.startswith(("/", "／")):
+        return ""
+    if arguments:
+        if re.match(r"^(?:我在路上|我先去|哈哈|你们|等一下|稍等|帮我查|看看|雪豹|刚才|今天真)", value):
+            return ""
+        return value
+    value = re.sub(r"^(?:雪豹[，, ]*)?(?:能不能|请|我想|我要|给我|帮我|想|再)*(?:看看|看下|看一下|看|选|打开|进入|进|来个)?", "", value)
+    value = re.sub(r"(?:吧|呀|啊|呢|了|一下|可以吗|[？?！!。])+$", "", value)
+    aliases = {"推出": "退出", "还有吗": "下一页", "还有么": "下一页", "下一批": "下一页", "翻页": "下一页",
+               "回刚才那页": "返回", "回上一级": "返回", "回到最开始": "首页", "回首页": "首页",
+               "不看": "退出", "不看了": "退出", "算": "退出", "取消": "退出"}
+    value = aliases.get(value, value)
+    if value in {"首页", "返回", "退出", "下一页", "上一页"}:
+        return value
+    if value == "扣1":
+        return ""  # 交给积分继承入口
+    help_text = re.search(r"(?:是干什么的|干什么的|怎么玩|有什么用|怎么用|的说明|帮助|help)$", value, re.I)
+    if help_text:
+        value = value[:help_text.start()].strip()
+    suffix = "help" if help_text else ""
+    if re.fullmatch(r"\d+(开启|关闭)", value):
+        return value
+    match = re.fullmatch(r"(倒数|最后)?(?:扣|第)?([一二两三四五六七八九十零\d]+)?(?:个|项|条|首|张)?", value)
+    if match and (match[1] or match[2]):
+        number = match[2] or "一"
+        if number.isascii() and number.isdigit() and len(number) <= 5:
+            index = int(number)
+        elif len(number) == 1 and number in "零一二三四五六七八九十两":
+            index = "零一二三四五六七八九十".index(number.replace("两", "二"))
+        else:
+            return ""
+        if match[1]:
+            if not titles or not 1 <= index <= len(titles):
+                return ""
+            index = len(titles) + 1 - index
+        return str(index) + suffix
+    label = value.removesuffix("菜单")
+    matches = [i for i, title in enumerate(titles, 1) if label and (title == label or title.startswith(label))]
+    if len(matches) == 1:
+        return str(matches[0]) + suffix
+    return ""
+
+
+def is_menu_response(text, *, arguments=False):
+    return bool(menu_choice(text, arguments=arguments) or re.fullmatch(
+        r"(?:给我|我想|想)?看看.{1,10}菜单", str(text or "").strip()))
+
+
+async def wait_menu_event(origin, *, arguments=False, timeout=60, titles=(), pages=None, command=None):
     from nonebot_plugin_waiter import waiter
 
     @waiter(waits=["message"], keep_session=True, block=True)
     async def receive(event: GroupMessageEvent):
         if (event.self_id, event.group_id, event.user_id) != (origin.self_id, origin.group_id, origin.user_id):
             return None
+        if arguments and command:
+            from .command_arguments import followup_argument
+            return event if followup_argument(command, event) is not None else None
         text = event.get_message().extract_plain_text().strip()
-        if text.startswith(("/", "／")):
+        choice = menu_choice(text, titles, arguments=arguments)
+        if not choice:
             return None
-        if arguments or text.isdigit() or text in {"退出", "返回", "上一页", "下一页"}:
-            return event
-        return None
+        if titles and pages and (idx := re.match(r"^(\d+)", choice)):
+            number = int(idx[1])
+            if number > len(titles) and not (number == 8 and pages[0] or number == 9 and pages[0]+1 < pages[1]):
+                return None
+        return event
 
-    return await receive.wait(timeout=120, default=None)
+    return await receive.wait(timeout=timeout, default=None)
 
 
 async def _send_page(group, card, cleanup=None):
@@ -126,6 +233,7 @@ async def _send_page(group, card, cleanup=None):
         receipt = await group.send_msg(format_menu_text(card))
         if cleanup is not None:
             cleanup.track(receipt)
+            remember_prompt(cleanup.origin, receipt)
             ready = getattr(cleanup, 'ready', None)
             if ready is not None and not ready.done():
                 ready.set_result(True)
@@ -139,6 +247,7 @@ async def _send_page(group, card, cleanup=None):
     receipt = await group.send_msg(image)
     if cleanup is not None:
         cleanup.track(receipt)
+        remember_prompt(cleanup.origin, receipt)
         ready = getattr(cleanup, 'ready', None)
         if ready is not None and not ready.done():
             ready.set_result(True)
@@ -151,24 +260,46 @@ async def _navigate(manager, group, event, matcher, initial_service=None, cleanu
     return await navigate(manager, group, event, matcher, initial_service, cleanup)
 
 
-async def open_service_navigation(manager, event, matcher, initial_service=None, *, settings=False, detach=False, _ready=None):
+async def open_service_navigation(
+    manager,
+    event,
+    matcher,
+    initial_service=None,
+    *,
+    settings=False,
+    detach=False,
+    force_image=False,
+    _ready=None,
+):
     if detach:
         ready = asyncio.get_running_loop().create_future()
-        task = asyncio.create_task(open_service_navigation(manager, event, matcher, initial_service, settings=settings, _ready=ready))
+        task = asyncio.create_task(open_service_navigation(
+            manager,
+            event,
+            matcher,
+            initial_service,
+            settings=settings,
+            force_image=force_image,
+            _ready=ready,
+        ))
         def finished(task):
             if not task.cancelled() and task.exception() is not None:
                 print(f'[服务导航] 会话结束异常: {task.exception()}')
         task.add_done_callback(finished)
         return await ready
-    key = (event.self_id, event.group_id, event.user_id)
-    task = asyncio.current_task()
-    previous = _sessions.get(key)
-    if previous is not None and previous is not task:
-        previous.cancel()
-    _sessions[key] = task
+    task = claim_menu_session(
+        self_id=event.self_id,
+        group_id=event.group_id,
+        user_id=event.user_id,
+    )
     cleanup = None
+    force_token = None
+    default_mode_token = _DEFAULT_MENU_MODE.set("text" if settings else "image")
+    if force_image:
+        force_token = _FORCE_IMAGE_MENU.set(True)
     try:
         group = manager.get_group(event.group_id, self_id=event.self_id)
+        summon_menu_window(group, event)
         cleanup = InteractionCleanup(group, event)
         cleanup.ready = _ready
         await cleanup.consume(event)
@@ -189,5 +320,12 @@ async def open_service_navigation(manager, event, matcher, initial_service=None,
             if cleanup is not None:
                 await cleanup.finish()
         finally:
-            if _sessions.get(key) is task:
-                _sessions.pop(key, None)
+            if force_token is not None:
+                _FORCE_IMAGE_MENU.reset(force_token)
+            _DEFAULT_MENU_MODE.reset(default_mode_token)
+            release_menu_session(
+                self_id=event.self_id,
+                group_id=event.group_id,
+                user_id=event.user_id,
+                task=task,
+            )

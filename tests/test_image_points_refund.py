@@ -9,6 +9,7 @@ from nonebot.adapters.onebot.v11 import Message
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from operation_helpers import authorized_tool
 from src.support.core import Services, ToolDefinition, ToolRegistry
 from src.support.db import GroupDatabase
 from src.services._vision.commands import VisionCommandMixin
@@ -43,12 +44,12 @@ def test_failed_tool_refunds_exactly_once_and_cannot_replay_for_free(db, failure
     registry.register(ToolDefinition(name="generate_image", description="画图", parameters={}, handler=handler, points_cost=1, points_reason="vision_generate_image"))
     context = {"group_id": 123, "user_id": 7, "message_id": 42, "group_db": db}
     if failure == "cancel":
-        with pytest.raises(asyncio.CancelledError): asyncio.run(registry.execute_tool("generate_image", {}, context))
+        with pytest.raises(asyncio.CancelledError): asyncio.run(authorized_tool(registry, "generate_image", {"prompt": "山"}, context))
     else:
-        result = asyncio.run(registry.execute_tool("generate_image", {}, context))
+        result = asyncio.run(authorized_tool(registry, "generate_image", {"prompt": "山"}, context))
         assert result["points_refunded"] == 1
     assert db.get_balance(user_id=7, currency="points") == 3
-    again = asyncio.run(registry.execute_tool("generate_image", {}, context))
+    again = asyncio.run(authorized_tool(registry, "generate_image", {"prompt": "山"}, context))
     assert not again["success"] and "重新" in again["message"]
     assert len(calls) == 1
     assert db.conn.execute("SELECT COUNT(*) FROM points_ledger WHERE ref_type='points_refund'").fetchone()[0] == 1
@@ -58,7 +59,7 @@ def test_successful_tool_keeps_single_point_charge(db):
     async def handler(*args): return {"success": True}
     registry = ToolRegistry()
     registry.register(ToolDefinition(name="generate_image", description="画图", parameters={}, handler=handler, points_cost=1))
-    result = asyncio.run(registry.execute_tool("generate_image", {}, {"group_id": 123, "user_id": 7, "message_id": 42, "group_db": db}))
+    result = asyncio.run(authorized_tool(registry, "generate_image", {"prompt": "山"}, {"group_id": 123, "user_id": 7, "message_id": 42, "group_db": db}))
     assert result["success"]
     assert db.get_balance(user_id=7, currency="points") == 2
 
@@ -87,7 +88,7 @@ def test_failed_refund_is_reported_without_claiming_money_returned(db, monkeypat
     monkeypatch.setattr(db, "refund_points_cost", broken)
     registry = ToolRegistry()
     registry.register(ToolDefinition(name="generate_image", description="画图", parameters={}, handler=handler, points_cost=1))
-    result = asyncio.run(registry.execute_tool("generate_image", {}, {"group_id": 123, "user_id": 7, "message_id": 42, "group_db": db}))
+    result = asyncio.run(authorized_tool(registry, "generate_image", {"prompt": "山"}, {"group_id": 123, "user_id": 7, "message_id": 42, "group_db": db}))
     assert result["refund_failed"]
     assert not result.get("points_refunded")
     assert db.get_balance(user_id=7, currency="points") == 2
@@ -98,7 +99,7 @@ def test_insufficient_points_never_executes_or_refunds(db):
     async def handler(*args): pytest.fail("积分不足不得执行")
     registry = ToolRegistry()
     registry.register(ToolDefinition(name="generate_image", description="画图", parameters={}, handler=handler, points_cost=1))
-    result = asyncio.run(registry.execute_tool("generate_image", {}, {"group_id": 123, "user_id": 7, "message_id": 42, "group_db": db}))
+    result = asyncio.run(authorized_tool(registry, "generate_image", {"prompt": "山"}, {"group_id": 123, "user_id": 7, "message_id": 42, "group_db": db}))
     assert not result["success"] and "积分不足" in result["message"]
     assert not result.get("points_refunded")
     assert db.get_balance(user_id=7, currency="points") == 0

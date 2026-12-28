@@ -114,7 +114,7 @@ class LoopRuntime(AIAssistantDialogRuntimeMixin, AIAssistantApiRuntimeMixin, AIA
 @pytest.mark.parametrize("backend", ["internal", "langgraph"])
 @pytest.mark.parametrize("success", [True, False])
 @pytest.mark.parametrize("max_rounds", [1, 6])
-def test_both_backends_record_valid_results_and_stop_consistently(monkeypatch, backend, success, max_rounds):
+def test_legacy_config_cannot_switch_graph_or_break_atomic_history(monkeypatch, backend, success, max_rounds):
     runtime = LoopRuntime()
     executed = []
     requested = []
@@ -126,7 +126,7 @@ def test_both_backends_record_valid_results_and_stop_consistently(monkeypatch, b
     def create(**kwargs):
         assert_valid_tool_history(kwargs["messages"])
         requested.append(kwargs)
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="完成" if success else "这次操作失败，请稍后再试。", tool_calls=None))])
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="完成" if success else "这次没办成，得管理员来操作才行。", tool_calls=None))])
 
     monkeypatch.setattr(tool_execution_module.tool_registry, "execute_tool", execute)
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
@@ -138,10 +138,41 @@ def test_both_backends_record_valid_results_and_stop_consistently(monkeypatch, b
     assert executed == ["probe"]
     assert len(requested) == 1
     assert runtime.feedback == []
-    assert result == ("完成" if success else "这次操作失败，请稍后再试。")
-    if not success:
-        assert "tools" not in requested[0]
+    assert result == ("完成" if success else "这次没办成，得管理员来操作才行。")
+    guidance = [str(item.get("content") or "") for item in requested[0]["messages"] if item.get("role") == "system"]
+    if success:
+        assert not any("上一轮工具调用没有成功" in text for text in guidance)
+    else:
+        assert any("上一轮工具调用没有成功" in text and "权限不足" in text for text in guidance)
     assert_valid_tool_history(runtime.msg_list)
+
+
+def test_tool_loop_has_no_hardcoded_failure_fallback():
+    from src.services._ai.tool_backends import FAILURE_REPLY_RULE, ToolBackendMixin
+    assert not hasattr(ToolBackendMixin, "_tool_failure_fallback")
+    assert not hasattr(ToolBackendMixin, "_tool_failure_short_circuit")
+    assert "不要声称" in FAILURE_REPLY_RULE and "权限不足" in FAILURE_REPLY_RULE
+
+
+@pytest.mark.parametrize("backend", ["internal", "langgraph"])
+def test_failed_tool_with_empty_model_reply_stays_silent_instead_of_hardcoded_fallback(monkeypatch, backend):
+    runtime = LoopRuntime()
+
+    async def execute(*args):
+        return {"success": False, "message": "权限不足: 此操作需要管理员权限"}
+
+    def create(**kwargs):
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=None))])
+
+    monkeypatch.setattr(tool_execution_module.tool_registry, "execute_tool", execute)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    result = asyncio.run(runtime._run_tool_loop(
+        first_message=make_tool_message("probe", "one"),
+        context={"service_config": {"tool_orchestrator": backend}}, model="deepseek-flash", client=client,
+        temperature=1.0, exclude_categories=[], tools_enable=True, thinking_enable=False,
+    ))
+    assert result == ""
+    assert "权限" not in result and "暂时" not in result
 
 
 @pytest.mark.parametrize("backend", ["internal", "langgraph"])
@@ -282,19 +313,18 @@ def test_graph_runtime_error_does_not_restart_tool_execution(monkeypatch):
         pytest.fail("运行阶段异常不允许重跑另一套工具后端")
 
     monkeypatch.setattr(runtime, "_run_tool_loop_langgraph", fail)
-    monkeypatch.setattr(runtime, "_run_tool_loop_internal", forbidden)
+    assert not hasattr(runtime, "_run_tool_loop_internal")
     with pytest.raises(RuntimeError, match="模型阶段失败"):
         asyncio.run(runtime._run_tool_loop(first_message=make_tool_message("probe", "one"), context={"service_config": {"tool_orchestrator": "langgraph"}}, model="deepseek-flash", client=None, temperature=1.0, exclude_categories=[], tools_enable=True, thinking_enable=False))
 
 
 def test_all_registered_tool_names_survive_repeated_long_history(monkeypatch):
+    import bot  # 与实际启动保持同一插件加载顺序，防止供应商先行加载 datastore。
     from src.services import load_internal_services
     from src.support.core import service_bridge, tool_registry
-    from src.services._ai.tool_schema import ToolSchemaMixin
-
     load_internal_services()
     service_bridge.init_service_tools()
-    schemas = ToolSchemaMixin()._get_openai_tools_schema(exclude_categories=[], tools_enable=True, context={})
+    schemas = tool_registry.get_openai_tools_schema()
     assert len(schemas) >= 62
     runtime = LoopRuntime()
     monkeypatch.setattr(config, "max_msg_count", 40)

@@ -74,6 +74,9 @@ driver = nonebot.get_driver()
 driver.config.command_start = set(driver.config.command_start) | {"*", "/"}
 driver.register_adapter(OneBotV11Adapter)
 nonebot.load_from_toml("pyproject.toml")
+from src.support.waiter_session import install_waiter_arbitration
+
+install_waiter_arbitration()
 import src.app  # noqa: F401
 app = nonebot.get_asgi()
 

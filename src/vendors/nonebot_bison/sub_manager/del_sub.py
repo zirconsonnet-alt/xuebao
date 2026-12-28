@@ -47,9 +47,16 @@ def do_del_sub(del_sub: type[Matcher]):
         index_str: str = EventPlainText(),
         user_info: PlatformTarget = Arg("target_user_info"),
     ):
+        from src.services.menu_navigation import menu_choice
+        from .utils import confirm_subscription
+        choice = menu_choice(index_str, [item["target"] for item in state["sub_table"].values()])
+        entry = state["sub_table"].get(int(choice)) if choice.isdigit() else None
+        if not entry:
+            await del_sub.reject("请选择列表中的订阅。")
+        await confirm_subscription(del_sub, user_info, "取消订阅",
+                                   f"{entry['platform_name']} · {entry['target']}")
         try:
-            index = int(index_str)
-            await config.del_subscribe(user_info, **state["sub_table"][index])
+            await config.del_subscribe(user_info, **entry)
         except Exception:
             await del_sub.reject("删除错误")
         else:

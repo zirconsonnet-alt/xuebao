@@ -43,7 +43,10 @@ def test_service_bridge_rescans_lazily_loaded_service_classes() -> None:
         bridge._service_tools.pop(tool_name, None)
 
 
-def test_service_bridge_builds_mock_event_arg_and_reply_for_service_tools() -> None:
+from operation_helpers import authorized_tool, command_context
+
+
+def test_service_bridge_preserves_real_event_and_reply(monkeypatch) -> None:
     bridge = ServiceBridge()
     bridge.init_service_tools()
 
@@ -51,14 +54,14 @@ def test_service_bridge_builds_mock_event_arg_and_reply_for_service_tools() -> N
     tool_name = f"{Services.Info.value}_{method_name}"
 
     async def _bridge_echo(self, event, arg):
-        return {
+        return {"success": True, "data": {
             "group_id": event.group_id,
             "user_id": event.user_id,
             "message_text": event.get_message().extract_plain_text(),
             "arg_text": arg.extract_plain_text(),
             "reply_text": event.reply.message.extract_plain_text() if event.reply else "",
             "reply_message_id": event.reply.message_id if event.reply else 0,
-        }
+        }}
 
     _bridge_echo.__name__ = method_name
     decorated = service_action(cmd="桥接回显", tool_callable=True, need_arg=True)(_bridge_echo)
@@ -84,25 +87,15 @@ def test_service_bridge_builds_mock_event_arg_and_reply_for_service_tools() -> N
         tool = tool_registry.get_tool(tool_name)
         assert tool is not None
         assert "arg_text" in tool.parameters["properties"]
-        assert "reply_text" in tool.parameters["properties"]
+        assert "reply_text" not in tool.parameters["properties"]
+        service._config = {"enabled": True}
 
-        result = asyncio.run(
-            tool_registry.execute_tool(
-                tool_name,
-                {
-                    "arg_text": "桥接参数",
-                    "reply_text": "被回复内容",
-                    "reply_message_id": 321,
-                },
-                {
-                    "group_id": 123,
-                    "user_id": 456,
-                    "message": "原始消息",
-                    "member_role": "admin",
-                },
-            )
-        )
-        assert result["success"] is True
+        from src.services.operations import QUERY
+        monkeypatch.setattr("src.services.operations.QUERY", QUERY | {"桥接回显"})
+        reply = SimpleNamespace(message_id=321, message=Message("被回复内容"))
+        result = asyncio.run(tool_registry.execute_tool(
+            tool_name, {"arg_text": "桥接参数"}, command_context(bridge, service, "原始消息", reply)))
+        assert result["success"] is True, result
         assert result["data"] == {
             "group_id": 123,
             "user_id": 456,
@@ -117,7 +110,7 @@ def test_service_bridge_builds_mock_event_arg_and_reply_for_service_tools() -> N
         bridge._service_tools.pop(tool_name, None)
 
 
-def test_service_bridge_unwraps_check_enabled_service_tool_signature() -> None:
+def test_service_bridge_unwraps_check_enabled_service_tool_signature(monkeypatch) -> None:
     bridge = ServiceBridge()
     bridge.init_service_tools()
 
@@ -160,21 +153,11 @@ def test_service_bridge_unwraps_check_enabled_service_tool_signature() -> None:
         assert "args" not in tool.parameters["properties"]
         assert "kwargs" not in tool.parameters["properties"]
 
-        result = asyncio.run(
-            tool_registry.execute_tool(
-                tool_name,
-                {
-                    "arg_text": "今天",
-                },
-                {
-                    "group_id": 123,
-                    "user_id": 456,
-                    "message": "今日词云",
-                    "member_role": "admin",
-                },
-            )
-        )
-
+        from src.services.operations import QUERY
+        monkeypatch.setattr("src.services.operations.QUERY", QUERY | {"包装桥接"})
+        reply = SimpleNamespace(message_id=321, message=Message("被回复内容"))
+        result = asyncio.run(tool_registry.execute_tool(
+            tool_name, {"arg_text": "今天"}, command_context(bridge, service, "今日词云", reply)))
         assert result["success"] is True
         assert captured == {"message_text": "今日词云", "arg_text": "今天"}
     finally:
@@ -780,7 +763,7 @@ def test_service_bridge_bison_ai_tool_tolerates_extra_context(monkeypatch) -> No
     bridge.set_service_manager(DummyManager())
 
     result = asyncio.run(
-        tool_registry.execute_tool(
+        authorized_tool(tool_registry,
             "bison_subscribe",
             {"platform": "bilibili", "target": "12345"},
             {
@@ -890,7 +873,7 @@ def test_service_bridge_bison_ai_tool_initializes_scheduler_when_missing(monkeyp
     bridge.set_service_manager(DummyManager())
 
     result = asyncio.run(
-        tool_registry.execute_tool(
+        authorized_tool(tool_registry,
             "bison_subscribe",
             {"platform": "bilibili", "target": "1084470248"},
             {
@@ -981,7 +964,7 @@ def test_service_bridge_bison_ai_tool_unsubscribes_existing_target(monkeypatch) 
     bridge.set_service_manager(DummyManager())
 
     result = asyncio.run(
-        tool_registry.execute_tool(
+        authorized_tool(tool_registry,
             "bison_unsubscribe",
             {"platform": "bilibili", "target": "12345"},
             {
@@ -1070,7 +1053,7 @@ def test_service_bridge_bison_ai_tool_unsubscribe_returns_not_found(monkeypatch)
     bridge.set_service_manager(DummyManager())
 
     result = asyncio.run(
-        tool_registry.execute_tool(
+        authorized_tool(tool_registry,
             "bison_unsubscribe",
             {"platform": "bilibili", "target": "12345"},
             {
@@ -1518,12 +1501,7 @@ def test_service_bridge_wordcloud_history_defaults_to_full_history_when_arg_is_e
         tool_registry.execute_tool(
             "wordcloud_wordcloud_history",
             {"arg_text": ""},
-            {
-                "group_id": 123,
-                "user_id": 456,
-                "message": "历史词云",
-                "service_manager": bridge._service_manager,
-            },
+            command_context(bridge, service, "历史词云"),
         )
     )
 
@@ -1563,12 +1541,7 @@ def test_service_bridge_wordcloud_history_returns_failure_for_invalid_range(monk
         tool_registry.execute_tool(
             "wordcloud_wordcloud_history",
             {"arg_text": "not-a-date"},
-            {
-                "group_id": 123,
-                "user_id": 456,
-                "message": "历史词云",
-                "service_manager": bridge._service_manager,
-            },
+            command_context(bridge, service, "历史词云"),
         )
     )
 

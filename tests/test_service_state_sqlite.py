@@ -200,6 +200,8 @@ def test_schedule_service_syncs_task_state_and_message(tmp_path: Path, monkeypat
             "message": "记得每隔一小时喝水",
         }
         assert service.get_state_entry("scheduler", "schedule_msg_123_喝水") == {
+            "creator_user_id": 0,
+            "task_name": "喝水提醒",
             "task_id": "schedule_msg_123_喝水",
             "task_type": "daily",
             "schedule": "08:30",

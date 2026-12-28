@@ -445,11 +445,8 @@ class MultiNCMService(BaseService):
     async def _upload_song_to_group_file(self, info: Any) -> str:
         file_path = await self._resolve_upload_source_path(info)
         bot = self.group.gateway._bot() if hasattr(self.group.gateway, "_bot") else nonebot.get_bot()
-        await bot.upload_group_file(
-            group_id=self.group.group_id,
-            file=file_path,
-            name=info.display_filename,
-        )
+        from src.support.group import upload_group_attachment
+        await upload_group_attachment(bot, self.group.group_id, file_path, info.display_filename)
         return file_path
 
     @service_action(
@@ -480,12 +477,12 @@ class MultiNCMService(BaseService):
             await self.group.send_msg(f"已上传到群文件：{info.display_filename}")
         except (IndexError, ValueError):
             await self.group.send_msg("未找到对应歌曲")
-        except Exception as exc:
-            await self.group.send_msg(f"上传歌曲失败：{exc}")
+        except Exception:
+            await self.group.send_msg("没能核实群文件上传结果，请先查看群文件，避免重复上传。")
 
     @ai_tool(
         name="multincm_search_song",
-        desc="搜索点歌，返回歌曲列表（包含标题/歌手/时长/封面）",
+        desc="用完整作品名及本轮和上文限定的作曲家、乐章、版本等搜索歌曲。无匹配可换原文名或作品编号。只搜索，不发送。",
         parameters={
             "type": "object",
             "properties": {
@@ -543,6 +540,7 @@ class MultiNCMService(BaseService):
                             "id": raw_song.id,
                             "title": card.title,
                             "alias": card.alias,
+                            "album": getattr(getattr(raw_song, "al", None), "name", "") or "",
                             "extras": card.extras,
                             "small_extras": card.small_extras,
                         }
@@ -554,7 +552,7 @@ class MultiNCMService(BaseService):
 
     @ai_tool(
         name="multincm_get_song_url",
-        desc="发送音乐卡片并返回歌曲直链（用于播放或查看链接，不上传群文件）",
+        desc="核对真实搜索结果的作品和版本后发音乐卡片。不要用改编曲、同作者其他作品替代。成功后不再确认，不上传群文件。",
         parameters={
             "type": "object",
             "properties": {
@@ -585,7 +583,7 @@ class MultiNCMService(BaseService):
                 card_sent = False
                 await self._send_song_text_fallback(info)
 
-            return {
+            result = {
                 "success": True,
                 "message": "已发送音乐卡片" if card_sent else "音乐卡片发送失败，已改为发送文本链接",
                 "delivered": True,
@@ -600,6 +598,10 @@ class MultiNCMService(BaseService):
                     "card_sent": card_sent,
                 },
             }
+            if not card_sent:
+                # 降级文本链接不是完整卡片交付，不能据此提前终止“点歌后继续扒谱”等后续目标。
+                result["answered"] = False
+            return result
         except (IndexError, ValueError):
             return {"success": False, "message": f"未找到歌曲 ID：{song_id}"}
         except Exception as exc:
@@ -631,7 +633,7 @@ class MultiNCMService(BaseService):
         await self._ensure_runtime()
         try:
             _, info = await self._get_song_and_info(song_id)
-            file_path = await self._upload_song_to_group_file(info)
+            await self._upload_song_to_group_file(info)
             return {
                 "success": True,
                 "message": "歌曲已上传到群文件",
@@ -642,15 +644,13 @@ class MultiNCMService(BaseService):
                     "artists": info.display_artists,
                     "duration": info.display_duration,
                     "file_name": info.display_filename,
-                    "source_path": file_path,
                     "page_url": info.url,
-                    "url": info.playable_url,
                 },
             }
         except (IndexError, ValueError):
             return {"success": False, "message": f"未找到歌曲 ID：{song_id}"}
-        except Exception as exc:
-            return {"success": False, "message": f"上传歌曲失败: {exc}"}
+        except Exception:
+            return {"success": False, "message": "没能核实群文件上传结果，请先查看群文件，避免重复上传。"}
 
 
 __all__ = [

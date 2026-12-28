@@ -14,9 +14,11 @@ from pathlib import Path
 from threading import RLock
 from types import ModuleType
 from typing import Any, cast
+from urllib.parse import urlparse
 
 import httpx
 from nonebot import get_bot, require
+from nonebot.adapters.onebot.v11 import Message
 from nonebot.log import logger
 from nonebot.plugin import get_plugin, load_plugin
 
@@ -70,6 +72,7 @@ _RUNTIME_PATCHED = False
 _BISON_STATE_FILE_LOCK = RLock()
 
 BISON_DELIVERY_STATE_PATH = Path("data") / "bison_delivery_state.json"
+BISON_RUNTIME_CONFIG_PATH = Path("data") / "bison_runtime.json"
 BISON_BOOTSTRAP_BACKFILL_HOURS = 24
 BISON_BOOTSTRAP_BACKFILL_LIMIT = 1
 BISON_RECENT_POST_CACHE_LIMIT = 200
@@ -92,6 +95,7 @@ BISON_BILIBILI_STREAM_HEADERS = {
 
 _BISON_AUDIO_FILE_LOCKS: dict[str, asyncio.Lock] = {}
 _BISON_AUDIO_UPLOAD_LOCKS: dict[str, asyncio.Lock] = {}
+_BISON_DEFAULT_PROXIES: dict[str, str | None] = {}
 
 
 def _normalize_bison_seen_state(raw_state: Any) -> dict[str, Any]:
@@ -147,6 +151,88 @@ def _read_bison_delivery_state() -> dict[str, dict[str, Any]]:
         str(target_key): _normalize_bison_seen_state(target_state)
         for target_key, target_state in payload.items()
     }
+
+
+def _bison_proxy_modules() -> tuple[list[ModuleType], list[ModuleType]]:
+    plugin_modules = [
+        module
+        for name in (
+            "src.vendors.nonebot_bison.plugin_config",
+            "nonebot_bison.plugin_config",
+        )
+        if (module := sys.modules.get(name)) is not None
+    ]
+    http_modules = [
+        module
+        for name in (
+            "src.vendors.nonebot_bison.utils.http",
+            "nonebot_bison.utils.http",
+        )
+        if (module := sys.modules.get(name)) is not None
+    ]
+    return plugin_modules, http_modules
+
+
+def _remember_default_bison_proxy() -> None:
+    plugin_modules, http_modules = _bison_proxy_modules()
+    for module in plugin_modules:
+        key = f"plugin:{getattr(module, '__name__', id(module))}"
+        if key not in _BISON_DEFAULT_PROXIES:
+            _BISON_DEFAULT_PROXIES[key] = getattr(
+                getattr(module, "plugin_config", None),
+                "bison_proxy",
+                None,
+            )
+    for module in http_modules:
+        key = f"http:{getattr(module, '__name__', id(module))}"
+        if key not in _BISON_DEFAULT_PROXIES:
+            _BISON_DEFAULT_PROXIES[key] = (
+                getattr(module, "http_args", None) or {}
+            ).get("proxy")
+
+
+def _apply_bison_proxy(proxy: str | None) -> None:
+    plugin_modules, http_modules = _bison_proxy_modules()
+    for module in plugin_modules:
+        plugin_config = getattr(module, "plugin_config", None)
+        if plugin_config is not None:
+            setattr(plugin_config, "bison_proxy", proxy)
+    for module in http_modules:
+        http_args = getattr(module, "http_args", None)
+        if isinstance(http_args, dict):
+            http_args["proxy"] = proxy
+
+
+def _load_saved_bison_proxy() -> str | None:
+    if not BISON_RUNTIME_CONFIG_PATH.exists():
+        return None
+    try:
+        payload = json.loads(BISON_RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning(f"读取 Bison 运行配置失败：{exc}")
+        return None
+    proxy = str(payload.get("proxy") or "").strip() if isinstance(payload, dict) else ""
+    return proxy or None
+
+
+def _restore_default_bison_proxy() -> None:
+    plugin_modules, http_modules = _bison_proxy_modules()
+    for module in plugin_modules:
+        plugin_config = getattr(module, "plugin_config", None)
+        if plugin_config is not None:
+            setattr(
+                plugin_config,
+                "bison_proxy",
+                _BISON_DEFAULT_PROXIES.get(
+                    f"plugin:{getattr(module, '__name__', id(module))}"
+                ),
+            )
+    for module in http_modules:
+        http_args = getattr(module, "http_args", None)
+        if isinstance(http_args, dict):
+            http_args["proxy"] = _BISON_DEFAULT_PROXIES.get(
+                f"http:{getattr(module, '__name__', id(module))}"
+            )
 
 
 def _write_bison_delivery_state(state: dict[str, dict[str, Any]]) -> None:
@@ -1214,7 +1300,11 @@ class BisonService(BaseService):
     music_card_cache_group_id = config_property("music_card_cache_group_id")
 
     async def _ensure_runtime(self) -> None:
+        _remember_default_bison_proxy()
         ensure_bison_runtime_loaded()
+        saved_proxy = _load_saved_bison_proxy()
+        if saved_proxy:
+            _apply_bison_proxy(saved_proxy)
 
     async def _ensure_scheduler_ready(self, platform: str) -> None:
         from src.vendors.nonebot_bison.platform import platform_manager
@@ -1336,6 +1426,94 @@ class BisonService(BaseService):
 
         message = payload.get("message") or payload.get("msg") or "未知错误"
         return f"Cookie 已保存，但检测接口返回 code={code}：{message}"
+
+    @service_action(
+        cmd="设置Bison代理",
+        desc="设置 Bison 网络请求代理并持久化",
+        need_arg=True,
+        require_admin=True,
+        allow_when_disabled=True,
+    )
+    async def set_bison_proxy(self, arg: Message):
+        proxy = (
+            arg.extract_plain_text()
+            if hasattr(arg, "extract_plain_text")
+            else str(arg)
+        ).strip()
+        parsed = urlparse(proxy)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            await self.group.send_msg(
+                "代理地址格式无效，请使用如 http://127.0.0.1:7890 的完整地址"
+            )
+            return
+
+        _remember_default_bison_proxy()
+        BISON_RUNTIME_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        BISON_RUNTIME_CONFIG_PATH.write_text(
+            json.dumps({"proxy": proxy}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        _apply_bison_proxy(proxy)
+        await self.group.send_msg(f"已设置 Bison 代理：{proxy}")
+
+    @service_action(
+        cmd="查看Bison代理",
+        desc="查看 Bison 当前网络请求代理",
+        allow_when_disabled=True,
+    )
+    async def show_bison_proxy(self):
+        proxy = _load_saved_bison_proxy()
+        if not proxy:
+            plugin_modules, _ = _bison_proxy_modules()
+            proxy = next(
+                (
+                    getattr(
+                        getattr(module, "plugin_config", None),
+                        "bison_proxy",
+                        None,
+                    )
+                    for module in plugin_modules
+                    if getattr(
+                        getattr(module, "plugin_config", None),
+                        "bison_proxy",
+                        None,
+                    )
+                ),
+                None,
+            )
+        await self.group.send_msg(
+            f"当前 Bison 代理：{proxy}" if proxy else "当前未设置 Bison 代理"
+        )
+
+    @service_action(
+        cmd="清除Bison代理",
+        desc="清除 Bison 持久化网络请求代理",
+        require_admin=True,
+        allow_when_disabled=True,
+    )
+    async def clear_bison_proxy(self):
+        if BISON_RUNTIME_CONFIG_PATH.exists():
+            BISON_RUNTIME_CONFIG_PATH.unlink()
+        _restore_default_bison_proxy()
+        await self.group.send_msg("已清除 Bison 代理")
+
+    @ai_tool(
+        name="bison_list_subscriptions", desc="查看当前群的真实动态订阅、平台、分类和标签",
+        parameters={"type": "object", "properties": {}, "required": []}, category="bison",
+        triggers=["查看订阅", "查询订阅"],
+    )
+    async def list_subscriptions(self, group_id: int, **kwargs):
+        await self._ensure_runtime()
+        from nonebot_plugin_saa import TargetQQGroup
+        from src.vendors.nonebot_bison.config import config as bison_config, NoSuchUserException
+        try:
+            rows = await bison_config.list_subscribe(TargetQQGroup(group_id=group_id))
+        except NoSuchUserException:
+            rows = []
+        data = [{"平台": sub.target.platform_name, "目标": str(sub.target.target),
+                 "名称": sub.target.target_name, "分类": list(sub.categories or []),
+                 "标签": list(sub.tags or [])} for sub in rows]
+        return {"success": True, "message": f"本群共 {len(data)} 个订阅。", "data": data}
 
     @ai_tool(
         name="bison_subscribe",
@@ -1459,7 +1637,11 @@ class BisonService(BaseService):
         allow_when_disabled=True,
     )
     async def set_bison_cookie(self):
-        await self._ensure_runtime()
+        try:
+            await self._ensure_runtime()
+        except Exception as exc:
+            await self.group.send_msg(f"Bison 运行时初始化失败：{exc}")
+            return
 
         platform = await self._prompt_bison_cookie_platform()
         if not platform:
@@ -1512,6 +1694,7 @@ __all__ = [
     "BISON_DEPENDENCY_PLUGINS",
     "BISON_ENTRY_MODULES",
     "BISON_OWNER",
+    "BISON_RUNTIME_CONFIG_PATH",
     "BISON_SUPPORT_MODULES",
     "BISON_VENDOR_CONTEXT_MODULES",
     "BISON_VENDOR_ALIAS",

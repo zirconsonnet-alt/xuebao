@@ -48,6 +48,8 @@ def runtime(tmp_path):
 
 
 def install(monkeypatch, choices, role="admin"):
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr("src.support.authorization.confirm", AsyncMock(return_value=True))
     choices = iter(choices)
     cards = []
     async def wait(*args, **kwargs):
@@ -148,7 +150,7 @@ def test_settings_display_switch_controls_both_entries(runtime, monkeypatch):
 def test_master_toggle_preserves_bot_admin_requirement(runtime, monkeypatch):
     runtime.service.enabled = False
     runtime.service.enable_requires_bot_admin = True
-    async def member(user_id): return {"role": "member"}
+    async def member(user_id): return {"role": "admin" if user_id == 7 else "member"}
     runtime.group.get_group_member_info = member
     install(monkeypatch, ["2", "2", "1", "退出"])
     run(runtime)

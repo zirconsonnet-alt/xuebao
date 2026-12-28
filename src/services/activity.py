@@ -218,6 +218,10 @@ class Activity:
         file = await self.group.get_resent_file(event.user_id)
         if not file:
             await self.group.send_msg("⛔ 未检测到您发送的文件！")
+            return
+        from src.support.authorization import confirm
+        if not await confirm(self.group, event, "上传活动文件", f"{self.activity_name} · {file['file_name']}"):
+            return
         file_path = await self.group.download_file(file)
         print(file_path)
         print(file['file_name'])
@@ -435,7 +439,7 @@ class ActivityService(BaseService):
             return None
 
     @service_action(cmd="创建活动申请", desc="申请创建一个新活动")
-    async def create_application(self, event: GroupMessageEvent):
+    async def create_application(self, event: GroupMessageEvent, fields=None):
         try:
             steps = [
                 ("活动名称", "请输入活动名称（30秒）："),
@@ -446,8 +450,10 @@ class ActivityService(BaseService):
             ]
             responses = {}
             for field, prompt in steps:
-                await self.group.send_msg(MessageSegment.at(event.user_id) + prompt)
-                response = await wait_for(60)
+                response = (fields or {}).get(field)
+                if not response:
+                    await self.group.send_msg(MessageSegment.at(event.user_id) + prompt)
+                    response = await wait_for(60)
                 if not response or response.lower() == '退出':
                     await self.group.send_msg("❌ 活动创建已取消")
                     return
@@ -456,6 +462,10 @@ class ActivityService(BaseService):
                         await self.group.send_msg("⛔ 无效的时长格式")
                         return
                 responses[field] = response
+            from src.support.authorization import confirm
+            summary = "\n".join(f"{key} · {value}" for key, value in responses.items())
+            if not await confirm(self.group, event, "提交活动申请", summary) or not self.enabled:
+                return
             application_id = add_activity_application(self.group.db, {
                 'creator_id': event.user_id,
                 'activity_name': responses["活动名称"],
@@ -530,8 +540,8 @@ class ActivityService(BaseService):
             await self.group.send_msg("⚠️ 参与活动失败，请稍后重试")
 
     @service_action(cmd="发起活动", desc="发起一个活动（创建活动申请）")
-    async def start_activity(self, event: GroupMessageEvent):
-        await self.create_application(event)
+    async def start_activity(self, event: GroupMessageEvent, fields=None):
+        await self.create_application(event, fields)
 
     @service_action(cmd="通过活动", need_arg=True, desc="通过活动申请（审批活动）")
     async def approve_activity(self, arg: Message):
@@ -551,114 +561,71 @@ class ActivityService(BaseService):
             self.activities[new_id] = Activity(self.group, new_id)
 
     @service_action(cmd="我的活动", desc="查看我参与的活动")
-    async def get_activity(self, event: GroupMessageEvent, arg: Message) -> Optional[Activity]:
+    async def get_activity(self, event: GroupMessageEvent, arg: Message = None) -> Optional[Activity]:
         aid = self.group.db.get_activities_by_uid(event.user_id)
-        if not aid:
-            return
-        activity = self.activities[aid]
+        activity = self.activities.get(aid) if aid else None
         if not activity:
             await self.group.send_msg("您未参加正在进行的活动。")
             return
-        if not (user_input := arg.extract_plain_text().strip()):
-            data = {
-                '标题': '欢迎使用活动系统！',
-                '文字': (
-                    '@活动全体成员，请发送1；\n'
-                    '上传活动文件，请发送2；\n'
-                    '退出活动，请发送3；\n'
-                    '解散活动，请发送4.\n'
-                    '修改活动，请发送5。'
-                ),
-                '图片': 'background.png',
-            }
-            await self.group.send_msg(CardMaker(data).create_card())
+        from src.support.authorization import confirm
+        operations = {"1": "通知", "2": "上传", "3": "退出", "4": "解散", "5": "修改",
+                      "@全体": "通知", "通知全体成员": "通知", "上传文件": "上传",
+                      "退出活动": "退出", "解散活动": "解散", "修改活动": "修改"}
+        response = arg.extract_plain_text().strip() if arg else ""
+        if not response:
             await self.group.send_msg(Message(await activity.to_text()))
-            resp = await wait_for(60)
-            if not resp or resp not in ['1', '2', '3', '4', '5']:
-                await self.group.send_msg("❌ 输入无效，系统已自动退出")
+            await self.group.send_msg("1 通知成员 · 2 上传文件 · 3 退出活动 · 4 解散活动 · 5 修改活动")
+            response = await wait_for(60)
+        if not response:
+            return
+        action = operations.get(response, response)
+        label = f"活动 {aid} · {activity.activity_name}"
+        if action in {"通知", "解散", "修改"} and event.user_id != activity.creator_id:
+            await self.group.send_msg("只有活动发起者可以执行该操作。")
+            return
+        if action == "上传":
+            return await activity.submit(event)
+        if action == "退出" and event.user_id == activity.creator_id:
+            action = "解散"
+        if action in {"通知", "退出", "解散"}:
+            members = tuple(activity.participants)
+            if not await confirm(self.group, event, action + "活动", f"{label} · 涉及 {len(members)} 名成员"):
                 return
-            if resp == '1':
-                await activity.at_all()
-                return
-            elif resp == '2':
-                await activity.submit(event)
-                return
-            elif resp == '3':
-                await activity.quit(event)
-                return
-            elif resp == '4':
-                await activity.end(event)
-                return
-            elif resp == '5':
-                if event.user_id != activity.creator_id:
-                    await self.group.send_msg(MessageSegment.at(event.user_id) + " ⛔ 只有活动发起者可以修改信息")
-                    return
-                option_msg = (
-                    "请选择要修改的内容：\n"
-                    "1. 活动名称\n"
-                    "2. 参与要求\n"
-                    "3. 活动内容\n"
-                    "4. 活动奖励\n"
-                    "5. 延长活动时间"
-                )
-                await self.group.send_msg(option_msg)
-                choice = await wait_for(60)
-                if not choice or choice not in ['1', '2', '3', '4', '5']:
-                    await self.group.send_msg("❌ 输入无效，修改已取消")
-                    return
-                if choice == '1':
-                    await self.group.send_msg("请输入新的活动名称：")
-                    new_name = await wait_for(60)
-                    if not new_name:
-                        return
-                    activity.activity_name = new_name
-                    await self.group.send_msg("✅ 活动名称已更新！")
-                elif choice == '2':
-                    await self.group.send_msg("请输入新的参与要求：")
-                    new_req = await wait_for(60)
-                    if not new_req:
-                        return
-                    activity.requirement = new_req
-                    await self.group.send_msg("✅ 参与要求已更新！")
-                elif choice == '3':
-                    await self.group.send_msg("请输入新的活动内容：")
-                    new_content = await wait_for(60)
-                    if not new_content:
-                        return
-                    activity.content = new_content
-                    await self.group.send_msg("✅ 活动内容已更新！")
-                elif choice == '4':
-                    await self.group.send_msg("请输入新的活动奖励：")
-                    new_reward = await wait_for(60)
-                    if not new_reward:
-                        return
-                    activity.reward = new_reward
-                    await self.group.send_msg("✅ 活动奖励已更新！")
-                elif choice == '5':
-                    await self.group.send_msg("请输入要延长的时间（例如1d或12h）：")
-                    duration_input = await wait_for(60)
-                    if not duration_input:
-                        return
-                    duration = self._parse_duration(duration_input)
-                    if not duration or duration.total_seconds() <= 0:
-                        await self.group.send_msg("⛔ 无效时长格式，请使用类似3d或12h的格式")
-                        return
-                    new_end_time = activity.end_time + duration
-                    activity.end_time = new_end_time
-                    await self.group.send_msg(
-                        f"✅ 活动结束时间已延长至 {new_end_time.strftime('%Y-%m-%d %H:%M')}\n"
-                        f"当前状态：{activity.status}"
-                    )
-        elif user_input == '@全体':
-            await activity.at_all()
-        elif user_input == '上传':
-            await activity.submit(event)
-        elif user_input == '退出':
-            await activity.quit(event)
-        elif user_input == '解散':
-            await activity.end(event)
-        elif user_input == '修改':
-            await activity.end(event)
+            if tuple(activity.participants) != members or not self.enabled:
+                return await self.group.send_msg("活动状态已改变，请重新操作。")
+            if action == "通知":
+                return await activity.at_all()
+            if action == "退出":
+                return await activity.quit(event)
+            return await activity.end(event)
+        if action != "修改":
+            return
+        fields = {"活动名称": "activity_name", "参与要求": "requirement", "活动内容": "content",
+                  "活动奖励": "reward", "延长活动时间": "end_time"}
+        await self.group.send_msg(" · ".join(f"{i} {name}" for i, name in enumerate(fields, 1)))
+        field = await wait_for(60)
+        if field in {"1", "2", "3", "4", "5"}:
+            field = list(fields)[int(field)-1]
+        if field not in fields:
+            return
+        await self.group.send_msg("请输入" + field)
+        value = await wait_for(60)
+        if not value or value in {"取消", "退出"}:
+            return
+        key = fields[field]
+        old = getattr(activity, key)
+        if key == "end_time":
+            duration = self._parse_duration(value)
+            if not duration or duration.total_seconds() <= 0:
+                return await self.group.send_msg("时间无效。")
+            value = old + duration
+        if not await confirm(self.group, event, "修改活动", f"{label} · {field} · {old} → {value}"):
+            return
+        if self.enabled and event.user_id == activity.creator_id and getattr(activity, key) == old:
+            setattr(activity, key, value)
+            await self.group.send_msg(f"{field}已更新。")
+        else:
+            await self.group.send_msg("活动状态已变化，未修改。")
 
     @service_action(cmd="活动服务")
     async def activity_service_menu(self):

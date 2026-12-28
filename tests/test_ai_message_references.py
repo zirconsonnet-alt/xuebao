@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
@@ -11,6 +12,7 @@ from nonebot.adapters.onebot.v11 import Message, MessageSegment
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.services._ai import conversation_runtime
+from src.services._ai import conversation_state as conversation_state_module
 from src.services._ai.conversation_state import ConversationState
 from src.services._ai.dialog_runtime import AIAssistantDialogRuntimeMixin
 from src.services._ai.group_reply import GroupReplyMixin
@@ -127,8 +129,61 @@ class Assistant(GroupReplyMixin, AIAssistantDialogRuntimeMixin):
 
 def config(state, current):
     return {'group_mode': True, 'voice_enable': False,
-            '_conversation_records': state.snapshot(current),
-            '_reference_records': [dict(item) for item in state.recent if item['order'] <= current['order']]}
+            '_conversation_records': state.snapshot(current)}
+
+
+def test_unquoted_recent_picture_is_not_auto_resolved_only_retrieved_on_demand():
+    from unittest.mock import AsyncMock
+    from src.services._ai.context_retrieval import find_messages, inspect_message_media_tool
+    from src.services._ai.message_references import prepare_reference_context
+    state = ConversationState(MemoryDB(), 99)
+    pic = image("https://example.test/old.png")
+    state.observe(event(10, message=pic))
+    state.clear_media(10)
+    data = stored(10, image('https://example.test/new.png'), user=7)
+    bot = Bot({10: data})
+    assistant = Assistant(bot)
+    chat = event(11, "脱离了我的预想了")
+    chat_config = config(state, state.observe(chat))
+    asyncio.run(prepare_reference_context(assistant, chat, chat_config))
+    assert not bot.reads and not assistant._image_registry
+    question = event(12, "雪豹，我刚发的图是什么")
+    current = state.observe(question)
+    result = asyncio.run(prepare_reference_context(assistant, question, config(state, current)))
+    assert not bot.reads and not assistant._image_registry
+    assert '_reference_target_id' not in result and not result['_reference_clarification']
+    found = find_messages(state, current, media_type="image")
+    assert [item["message_id"] for item in found] == [10]
+    assert found[0]["attachments"][0]["handle"] == "msg:10:image"
+    vision = SimpleNamespace(_describe_image_api=AsyncMock(return_value="这是一只猫。"))
+    manager = SimpleNamespace(get_service=AsyncMock(return_value=vision))
+    inspected = asyncio.run(inspect_message_media_tool(
+        {"message_id": 10},
+        {"group_id": 123, "self_id": 99, "event": question, "bot": bot, "service_manager": manager},
+    ))
+    assert inspected["success"] and inspected["message"] == "这是一只猫。"
+    assert bot.reads == [10]
+    assert not state.recent[0]['images']
+
+
+def test_generated_picture_is_distinct_from_requesters_newer_picture():
+    from src.services._ai.context_retrieval import build_retrieval_manifest, find_messages
+    clock = [100.0]
+    state = ConversationState(MemoryDB(), 99, clock=lambda: clock[0], group_id=123)
+    state.complete_media(message_id=1, user_id=7, request="画幅风景", kind="绘画", reply="图片已发送", response_id=9)
+    clock[0] = 101.0
+    state.observe(event(10, message=image('https://example.test/mine.png')))
+    state.clear_media(10)
+    clock[0] = 102.0
+    question = event(12, "雪豹，你刚画的图是什么")
+    current = state.observe(question)
+    generated = find_messages(state, current, media_type="image", sender_id=99)
+    assert [(item["message_id"], item["role"]) for item in generated] == [(9, "assistant")]
+    own = find_messages(state, current, media_type="image", sender_id=7)
+    assert [(item["message_id"], item["role"]) for item in own] == [(10, "user")]
+    media = build_retrieval_manifest(state, current)["recent_media"]
+    assert {item["message_id"] for item in media} == {9, 10}
+    assert all(item["loaded"] is False for item in media)
 
 
 def test_old_quoted_image_is_fetched_after_history_eviction_and_answer_quotes_original():
@@ -148,6 +203,42 @@ def test_old_quoted_image_is_fetched_after_history_eviction_and_answer_quotes_or
     assert bot.sent[-1]['message'][0].type == 'reply'
     assert bot.sent[-1]['message'][0].data['id'] == '10'
     assert '10' in assistant.msg_list[-1]['content']
+
+
+def test_song_receipt_keeps_task_without_extra_chat(monkeypatch):
+    assistant = Assistant(Bot())
+    async def delivered(context):
+        context['_task_tool_results'].append({'name': 'multincm_get_song_url', 'result': {
+            'delivered': True, 'delivery': [{'message_id': 108}], 'data': {'name': 'Don Giovanni'}}})
+        return ''
+    async def unexpected(*args, **kwargs):
+        pytest.fail('点歌已送达，不再调用聊天发送')
+    monkeypatch.setattr(assistant, '_get_response', delivered)
+    monkeypatch.setattr(assistant, 'send', unexpected)
+    result = asyncio.run(assistant.reply(event(10, '我要莫扎特的'), {
+        '_ordinary_chat': True, '_conversation_records': [],
+        '_resolved_task': {'request': '点莫扎特的唐璜', 'source': 9},
+    }))
+    assert result['delivered'] and result['receipt']['message_id'] == 108
+    assert '点莫扎特的唐璜' in assistant.msg_list[-2]['content']
+    assert '我要莫扎特的' in assistant.msg_list[-1]['content']
+
+
+def test_continued_information_search_uses_topic_but_keeps_original_message(monkeypatch):
+    from src.services._ai import group_reply
+    from unittest.mock import AsyncMock
+    assistant = Assistant(Bot())
+    assistant.is_searching = False
+    search = AsyncMock(return_value='https://example.test/search')
+    monkeypatch.setattr(group_reply, 'run_search_spider_and_get_first_result', search)
+    monkeypatch.setattr(group_reply, 'fetch_answers', AsyncMock(return_value='检索内容'))
+    monkeypatch.setattr(assistant, '_sync_recent_assistant_outputs', AsyncMock())
+    result = asyncio.run(assistant.reply_with_zhihu(event(10, '首演呢？？'), {
+        '_resolved_task': {'request': '唐璜什么时候首演', 'query': '莫扎特 唐璜 首演时间', 'source': 9},
+    }))
+    assert result['delivered']
+    search.assert_awaited_once_with('莫扎特 唐璜 首演时间')
+    assert assistant.msg_list[-1]['content'] == '首演呢？？'
 
 
 def test_old_text_quote_preserves_content_and_original_sender_even_when_bot_authored():
@@ -194,56 +285,74 @@ def test_missing_or_foreign_quote_does_not_guess_or_analyse_other_images(failure
     assert '没能取到' in result['text']
 
 
-def test_own_latest_image_is_pinned_even_when_background_selection_omits_it():
-    bot = Bot({10: stored(10, image('https://example.test/mine.png'), user=7)})
-    assistant = Assistant(bot)
-    state = ConversationState(MemoryDB(), 99)
+def test_own_latest_image_is_found_by_sender_even_when_snapshot_omits_it():
+    from src.services._ai.context_retrieval import build_retrieval_manifest, find_messages
+    state = ConversationState(MemoryDB(), 99, group_id=123)
     state.observe(event(10, message=image('https://example.test/mine.png')))
-    for mid in range(11, 20):
+    for mid in [*range(11, 20), *range(22, 40)]:
         state.observe(event(mid, '我的普通聊天', user=7))
     state.observe(event(20, message=image('https://example.test/someone-else.png'), user=8))
-    question = event(21, '雪豹，我刚刚发的图是什么？')
+    question = event(41, '雪豹，我刚刚发的图是什么？')
     current = state.observe(question)
     initial = config(state, current)
     assert not any(item['message_id'] == 10 for item in initial['_conversation_records'])
+    own = find_messages(state, current, sender_id=7, media_type="image")
+    assert [item["message_id"] for item in own] == [10]
+    others = find_messages(state, current, sender_id=8, media_type="image")
+    assert [item["message_id"] for item in others] == [20]
+    manifest = build_retrieval_manifest(state, current)
+    assert manifest["recent_media"] and all(item["loaded"] is False for item in manifest["recent_media"])
+    assert "find_messages" in manifest["available_tools"]
+    assistant = Assistant(Bot({10: stored(10, image('https://example.test/mine.png'), user=7)}))
     result = asyncio.run(assistant.reply(question, initial))
     assert result['delivered']
     background = json.loads(assistant.msg_list[1]['content'].split('\n', 1)[1])
-    original = next(item for item in background['recent_messages'] if item['message_id'] == 10)
-    assert original['image_ids'] and original['media_refs']
-    assert assistant._image_registry[original['image_ids'][0]] == 'https://example.test/mine.png'
-    assert assistant.analysed == ['https://example.test/mine.png']
-    assert list(assistant.context['image_registry'].values()) == ['https://example.test/mine.png']
-    assert bot.sent[-1]['message'][0].data['id'] == '10'
+    assert "retrieval_manifest" in background and "recent_turns" in background
+    assert not assistant._image_registry and not assistant.analysed
     assert '_reference_target_id' not in initial
-    assert not any('image_ids' in item for item in state.recent)
 
 
-def test_two_own_images_select_latest_when_user_says_just_sent():
-    state = ConversationState(MemoryDB(), 99)
+def test_two_own_images_retrieval_returns_order_for_model_to_pick_latest():
+    from src.services._ai.context_retrieval import find_messages, inspect_message_media_tool
+    state = ConversationState(MemoryDB(), 99, group_id=123)
     state.observe(event(10, message=image('https://example.test/first.png')))
     state.observe(event(11, message=image('https://example.test/latest.png')))
     question = event(12, '雪豹，我刚刚发的图片是什么？')
     current = state.observe(question)
+    found = find_messages(state, current, sender_id=7, media_type="image")
+    assert [item["message_id"] for item in found] == [10, 11]
     bot = Bot({11: stored(11, image('https://example.test/latest.png'), user=7)})
-    assistant = Assistant(bot)
-    assert asyncio.run(assistant.reply(question, config(state, current)))['delivered']
-    assert bot.sent[-1]['message'][0].data['id'] == '11'
+    vision = SimpleNamespace(_describe_image_api=AsyncMock(return_value="第二张图。"))
+    manager = SimpleNamespace(get_service=AsyncMock(return_value=vision))
+    result = asyncio.run(inspect_message_media_tool(
+        {"message_id": 11},
+        {"group_id": 123, "self_id": 99, "event": question, "bot": bot, "service_manager": manager},
+    ))
+    assert result["success"] and result["message"] == "第二张图。"
+    assert bot.reads == [11]
+    assert "latest.png" not in str(found)
 
 
 @pytest.mark.parametrize('owner', ['mention', 'name'])
-def test_another_senders_image_is_selected_by_identity(owner):
-    state = ConversationState(MemoryDB(), 99)
+def test_another_senders_image_is_selected_by_sender_filter(owner):
+    from src.services._ai.context_retrieval import find_messages, inspect_message_media_tool
+    state = ConversationState(MemoryDB(), 99, group_id=123)
     state.observe(event(10, message=image('https://example.test/member8.png'), user=8))
     state.observe(event(11, message=image('https://example.test/member9.png'), user=9))
     message = MessageSegment.at(8) + Message('雪豹，他刚刚发的图是什么？') if owner == 'mention' else Message('雪豹，群友8刚刚发的图是什么？')
     question = event(12, message=message)
     current = state.observe(question)
-    bot = Bot({10: stored(10, image('https://example.test/member8.png'))})
-    assistant = Assistant(bot)
-    assert asyncio.run(assistant.reply(question, config(state, current)))['delivered']
-    assert assistant.analysed == ['https://example.test/member8.png']
-    assert bot.sent[-1]['message'][0].data['id'] == '10'
+    found = find_messages(state, current, sender_id=8, media_type="image")
+    assert [item["message_id"] for item in found] == [10]
+    bot = Bot({10: stored(10, image('https://example.test/member8.png'), user=8)})
+    vision = SimpleNamespace(_describe_image_api=AsyncMock(return_value="群友8的图。"))
+    manager = SimpleNamespace(get_service=AsyncMock(return_value=vision))
+    result = asyncio.run(inspect_message_media_tool(
+        {"message_id": 10},
+        {"group_id": 123, "self_id": 99, "event": question, "bot": bot, "service_manager": manager},
+    ))
+    assert result["success"] and result["message"] == "群友8的图。"
+    assert bot.reads == [10]
 
 
 def test_explicit_quote_takes_precedence_over_latest_own_image():
@@ -259,33 +368,105 @@ def test_explicit_quote_takes_precedence_over_latest_own_image():
 
 
 @pytest.mark.parametrize('question_text', ['雪豹，我之前发的图是什么？', '雪豹，那张图是什么？'])
-def test_ambiguous_images_ask_for_quote_without_model_or_vision_call(question_text):
-    state = ConversationState(MemoryDB(), 99)
+def test_unspecified_images_use_retrieval_not_prompt_clarification(question_text):
+    from src.services._ai.context_retrieval import build_retrieval_manifest, find_messages
+    state = ConversationState(MemoryDB(), 99, group_id=123)
     state.observe(event(10, message=image('https://example.test/first.png')))
     state.observe(event(11, message=image('https://example.test/second.png')))
     question = event(12, question_text)
     current = state.observe(question)
+    found = find_messages(state, current, media_type="image")
+    assert [item["message_id"] for item in found] == [10, 11]
+    assert found[-1]["attachments"][0]["handle"] == "msg:11:image"
+    manifest = build_retrieval_manifest(state, current)
+    assert manifest["recent_media"] and all(item["loaded"] is False for item in manifest["recent_media"])
     assistant = Assistant(Bot())
-    result = asyncio.run(assistant.reply(question, config(state, current)))
-    assert result['delivered'] and '有多张图片' in result['text']
-    assert assistant.calls == 0
+    settings = dict(config(state, current), _retrieval_manifest=manifest)
+    result = asyncio.run(assistant.reply(question, settings))
+    assert result['delivered'] and assistant.calls == 1
+    assert not assistant._image_registry and not assistant.analysed
+    background = json.loads(assistant.msg_list[1]['content'].split('\n', 1)[1])
+    assert background["retrieval_manifest"]["recent_media"]
+    assert "second.png" not in json.dumps(background, ensure_ascii=False)
 
 
-def test_unavailable_implicit_image_does_not_claim_to_see_it():
+def test_unavailable_implicit_image_is_reported_by_inspect_tool_not_fabricated():
+    from src.services._ai.context_retrieval import inspect_message_media_tool
+    bot = Bot()
+    question = event(12, '雪豹，我刚刚发的图是什么？')
+    vision = SimpleNamespace(_describe_image_api=AsyncMock())
+    manager = SimpleNamespace(get_service=AsyncMock(return_value=vision))
+    result = asyncio.run(inspect_message_media_tool(
+        {"message_id": 11},
+        {"group_id": 123, "self_id": 99, "event": question, "bot": bot, "service_manager": manager},
+    ))
+    assert result["success"] is False
+    assert "平台读取消息失败" in result["message"] or "不存在" in result["message"]
+    vision._describe_image_api.assert_not_awaited()
+
+
+def test_multiple_images_in_one_message_are_passed_together():
+    message = image('https://example.test/one.png') + image('https://example.test/two.png')
+    question = event(12, message=message)
     assistant = Assistant(Bot())
-    result = asyncio.run(assistant.reply(event(12, '雪豹，我刚刚发的图是什么？'), {'_conversation_records': []}))
-    assert '没找到你指的图片' in result['text'] and assistant.calls == 0
+    result = asyncio.run(assistant.reply(question, {'group_mode': True, '_conversation_records': []}))
+    assert result['delivered']
+    assert set(assistant.context['image_registry'].values()) == {
+        'https://example.test/one.png',
+        'https://example.test/two.png',
+    }
 
 
-def test_help_me_look_at_his_picture_is_not_mistaken_for_my_picture():
-    state = ConversationState(MemoryDB(), 99)
+def test_ordinary_chat_sends_model_generated_message_list_in_order():
+    conversation_state_module.reset_ordinary_rate_limits()
+    state = ConversationState(MemoryDB(), 99, group_id=123)
+    question = event(12, '雪豹，分两点说')
+    current = state.observe(question)
+    bot = Bot({12: stored(12, Message('雪豹，分两点说'), user=7)})
+    assistant = Assistant(bot)
+    assistant._conversation_state = state
+    async def response(_context):
+        return '<msg>第一点。</msg><msg>第二点。</msg>'
+    async def no_wait(_group_id):
+        return None
+    assistant._get_response = response
+    state.wait_ordinary_send_gap = no_wait
+    result = asyncio.run(assistant.reply(question, {
+        'group_mode': True,
+        '_ordinary_chat': True,
+        '_quote_message_id': 12,
+        '_current_conversation_record': current,
+        '_conversation_records': state.snapshot(current),
+    }))
+    assert result['delivered'] and len(result['message_ids']) == 2
+    assert [item['message'][-1].data['text'] for item in bot.sent] == [
+        '第一点。',
+        '第二点。',
+    ]
+    assert all(item['message'][0].type == 'reply' and item['message'][0].data['id'] == '12' for item in bot.sent)
+
+
+def test_ordinary_chat_merges_segments_when_rate_budget_is_low():
+    conversation_state_module.reset_ordinary_rate_limits()
+    state = ConversationState(MemoryDB(), 99, group_id=123)
+    state.record_ordinary_delivery(7, 123)
+    state.record_ordinary_delivery(7, 123)
+    assistant = Assistant(Bot())
+    messages = assistant._split_ordinary_messages('<msg>一。</msg><msg>二。</msg><msg>三。</msg>')
+    capacity = state.ordinary_message_capacity(7, 123, len(messages))
+    assert capacity == 1
+    assert assistant._merge_ordinary_messages(messages, capacity) == ['一。 二。 三。']
+
+
+def test_help_me_look_at_his_picture_uses_sender_filter_not_mine():
+    from src.services._ai.context_retrieval import find_messages
+    state = ConversationState(MemoryDB(), 99, group_id=123)
     state.observe(event(10, message=image('https://example.test/mine.png')))
     state.observe(event(11, message=image('https://example.test/his.png'), user=8))
     question = event(12, '雪豹，帮我看看他刚刚发的图是什么')
     current = state.observe(question)
-    assistant = Assistant(Bot())
-    result = asyncio.run(assistant.reply(question, config(state, current)))
-    assert assistant.calls == 0 and '请引用' in result['text']
+    assert [item["message_id"] for item in find_messages(state, current, sender_id=8, media_type="image")] == [11]
+    assert [item["message_id"] for item in find_messages(state, current, sender_id=7, media_type="image")] == [10]
 
 
 def test_tool_delivery_uses_same_original_quote_as_final_answer():
@@ -359,8 +540,8 @@ def test_command_recommendation_catalog_reaches_chat_request_without_executing_c
     assistant = RequestAssistant(Bot())
     asyncio.run(assistant.reply(event(71, '雪豹，能不能看牌义'), {'_conversation_records': []}))
     instruction = next(item['content'] for item in assistant.request_messages if item['content'].startswith('[本群可用指令]'))
-    assert json.loads(instruction.split('\n', 1)[1]) == catalog
-    assert '没有可用工具' in instruction and '不要声称已经执行' in instruction
+    assert 'open_tool_category' in instruction and 'search_tools' in instruction
+    assert '不得声称完成' in instruction and catalog[0]['command'] not in instruction
 
 
 @pytest.mark.parametrize('ended', [False, True])
@@ -431,36 +612,37 @@ def test_host_facts_and_chat_replies_keep_distinct_sources_in_model_request(tmp_
             assert state['host_bottom'] == game.puzzle.bottom
 
 
-def test_queued_request_keeps_its_image_source_after_later_messages_evict_it(monkeypatch):
-    async def addressed(*_args):
-        return True
-    monkeypatch.setattr(conversation_runtime, '_addressed_to_bot', addressed)
-    state = ConversationState(MemoryDB(), 99)
+def test_evicted_image_is_found_through_platform_history_not_local_cache(monkeypatch):
+    from src.services._ai import context_retrieval
+    from src.services._ai.context_retrieval import find_messages_tool, inspect_message_media_tool
+    state = ConversationState(MemoryDB(), 99, group_id=123)
     state.observe(event(10, message=image('https://example.test/mine.png')))
-    bot = Bot({10: stored(10, image('https://example.test/mine.png'), user=7)})
-    assistant = Assistant(bot)
-    assistant.black_list, assistant.nickname = [], None
-    assistant.character = SimpleNamespace(name='雪豹')
-    assistant._bind_runtime_bot = lambda bot: None
-    service = SimpleNamespace(enabled=True, group=SimpleNamespace(db=state.db, group_id=123),
-                              participation_mode='natural', get_ai_assistant=lambda e: assistant,
-                              voice_enable=False, music_enable=False, tools_enable=True, thinking_enable=False,
-                              rate_limit_enable=False, rate_limit_per_hour=100, _get_trigger_character_name=lambda *a: None)
-    monkeypatch.setattr(conversation_runtime, '_is_other_bot', lambda e: False)
-    monkeypatch.setattr(conversation_runtime, '_is_command', lambda *a: False)
-    monkeypatch.setattr(conversation_runtime, 'get_conversation_state', lambda *a: state)
-    async def exercise():
-        async with state.lock:
-            pending = asyncio.create_task(conversation_runtime.handle_group_message(service, event(11, '雪豹，我刚刚发的图是什么')))
-            await asyncio.sleep(0)
-            assert 11 in state.seen
-            for mid in range(12, 60):
-                state.observe(event(mid, '后续群聊', user=8))
-            assert not any(item['message_id'] == 10 for item in state.recent)
-        await pending
-    asyncio.run(exercise())
-    assert assistant.analysed == ['https://example.test/mine.png']
-    assert bot.sent[-1]['message'][0].data['id'] == '10'
+    question_event = event(11, '雪豹，我刚刚发的图是什么')
+    state.observe(question_event)
+    for mid in range(12, 60):
+        state.observe(event(mid, '后续群聊', user=8))
+    assert not any(item['message_id'] == 10 for item in state.recent)
+    row10 = stored(10, image('https://example.test/mine.png'), user=7)
+    row10["message_seq"] = 10
+
+    class HistoryBot(Bot):
+        async def call_api(self, name, **kwargs):
+            assert name == "get_group_msg_history"
+            return {"messages": [row10]}
+
+    bot = HistoryBot({10: row10})
+    monkeypatch.setattr(context_retrieval, "_tool_state", AsyncMock(return_value=(state, None)))
+    context = {"group_id": 123, "self_id": 99, "message_id": 11, "user_id": 7,
+               "event": question_event, "bot": bot}
+    found = asyncio.run(find_messages_tool({"media_type": "image", "limit": 5}, context))
+    assert found["success"] is True
+    assert [item["message_id"] for item in found["data"]["messages"]] == [10]
+    assert "mine.png" not in str(found)
+    vision = SimpleNamespace(_describe_image_api=AsyncMock(return_value="图里是雪。"))
+    context["service_manager"] = SimpleNamespace(get_service=AsyncMock(return_value=vision))
+    inspected = asyncio.run(inspect_message_media_tool({"message_id": 10}, context))
+    assert inspected["success"] and inspected["message"] == "图里是雪。"
+    assert bot.reads == [10]
 
 
 def test_tool_config_can_be_serialized_without_raw_adapter_reply_objects():
@@ -471,3 +653,199 @@ def test_tool_config_can_be_serialized_without_raw_adapter_reply_objects():
     json.dumps(assistant.context['service_config'])
     assert '_reply_reference' not in assistant.context['service_config']
     assert assistant.context['reply_message_obj']
+
+@pytest.mark.parametrize("bad", ["group", "wrong_id", "missing_history", ""])
+def test_score_detail_media_is_opened_only_through_unified_retrieval(bad):
+    from src.services._ai.context_retrieval import find_messages, inspect_message_media_tool
+    state = ConversationState(MemoryDB(), 99, group_id=123)
+    state.observe(event(101, "左下角缺小节线吗", user=8))
+    state.observe(event(102, message=image("https://example.test/expired.png"), user=8))
+    state.clear_media(102)
+    sticker = image("https://example.test/sticker.png")
+    sticker[0].data["subType"] = "1"
+    state.observe(event(105, message=sticker, user=10))
+    state.clear_media(105)
+    question = event(103, "雪豹，你看看是不是少了一个小节线", user=7)
+    current = state.observe(question)
+    found = find_messages(state, current, media_type="image", sender_id=8)
+    assert [item["message_id"] for item in found] == [102]
+    assert found[0]["attachments"] == [{"type": "image", "count": 1, "handle": "msg:102:image"}]
+    original = stored(999 if bad == "wrong_id" else 102, image("https://example.test/score.png"),
+                      user=8, group_id=124 if bad == "group" else 123)
+    bot = Bot()
+    async def get_msg(*, message_id):
+        bot.reads.append(message_id)
+        raise RuntimeError("expired direct read")
+    bot.get_msg = get_msg
+    async def call_api(name, **kwargs):
+        assert name == "get_group_msg_history" and kwargs["group_id"] == 123
+        return {"messages": [] if bad == "missing_history" else [original]}
+    bot.call_api = call_api
+    vision = SimpleNamespace(_describe_image_api=AsyncMock(return_value="谱子左下角缺小节线。"))
+    manager = SimpleNamespace(get_service=AsyncMock(return_value=vision))
+    result = asyncio.run(inspect_message_media_tool(
+        {"message_id": 102},
+        {"group_id": 123, "self_id": 99, "event": question, "bot": bot, "service_manager": manager},
+    ))
+    assert bot.reads == [102]
+    if bad:
+        assert result["success"] is False and "谱子" not in result["message"]
+        vision._describe_image_api.assert_not_awaited()
+        return
+    assert result["success"] and result["message"] == "谱子左下角缺小节线。"
+    vision._describe_image_api.assert_awaited_once_with("https://example.test/score.png", None)
+
+
+def test_model_request_contains_unified_turns_and_manifest_without_preloaded_media(tmp_path, monkeypatch):
+    from src.services._ai.api_runtime import AIAssistantApiRuntimeMixin
+    from src.services._ai.context_retrieval import build_retrieval_manifest
+    from src.services._memory import runtime as memory_runtime
+    from src.services._memory.sqlite_store import SQLiteLangGraphStore
+    database = memory_runtime.MemoryDatabase(tmp_path / "memory.db")
+    store = SQLiteLangGraphStore(tmp_path / "store.db")
+    monkeypatch.setattr(memory_runtime, "_memory_db", database)
+    monkeypatch.setattr(memory_runtime, "_memory_store", store)
+    try:
+        class RequestAssistant(Assistant, AIAssistantApiRuntimeMixin):
+            server_type = "group"
+
+            async def _get_response(self, context):
+                self.request_messages = self._build_request_messages()
+                self.request_context = context
+                return "收到"
+
+        clock = [102.0]
+        state = ConversationState(MemoryDB(), 99, clock=lambda: clock[0], group_id=123)
+        clock[0] = 99.0
+        state.observe(event(10, message=image("https://example.test/secret.png"), user=8))
+        state.clear_media(10)
+        clock[0] = 100.0
+        state.observe(event(11, "雪豹你看上面那张图", user=7))
+        clock[0] = 101.0
+        assistant_reply = {"message_id": 21, "reply_to_message_id": 11, "reply_to_user_id": 7,
+                           "time": 100.5, "reply": "我不确定，先查一下。", "reply_source": "assistant_chat"}
+        clock[0] = 102.0
+        question = event(12, "雪豹，你刚刚说的不对", user=8)
+        current = state.observe(question)
+        assistant = RequestAssistant(Bot({12: stored(12, Message("雪豹，你刚刚说的不对"), user=8)}))
+        assistant._conversation_state = state
+        async def no_wait(_group_id):
+            return None
+        state.wait_ordinary_send_gap = no_wait
+        manifest = build_retrieval_manifest(state, current)
+        settings = dict(config(state, current), _retrieval_manifest=manifest,
+                        _assistant_replies=[assistant_reply], _ordinary_chat=True,
+                        _quote_message_id=12, _current_conversation_record=current)
+        result = asyncio.run(assistant.reply(question, settings))
+        assert result["delivered"], result
+        background = next(item["content"] for item in assistant.request_messages
+                          if "[有来源的群聊背景" in str(item.get("content", "")))
+        data = json.loads(background.split("\n", 1)[1])
+        turns = data["recent_turns"]
+        assert any(item["role"] == "assistant" and item["text"] == "我不确定，先查一下。" for item in turns)
+        media = data["retrieval_manifest"]["recent_media"]
+        assert media and media[0]["handle"] == "msg:10:image" and media[0]["loaded"] is False
+        assert "secret.png" not in background and "一只猫" not in background
+        assert assistant.request_context["image_registry"] == {}
+        assert "_retrieval_manifest" in assistant.request_context["service_config"]
+    finally:
+        database.close()
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("tool_result", "expected"),
+    [
+        (
+            {
+                "success": False,
+                "pending": True,
+                "answered": True,
+                "delivered": True,
+                "delivery": [
+                    {"message_id": 1, "has_text": True, "progress": False, "media": []},
+                ],
+            },
+            (False, False, True, False),
+        ),
+        (
+            {
+                "success": True,
+                "delivered": True,
+                "delivery": [
+                    {"message_id": 2, "has_text": False, "progress": False, "media": ["image"]},
+                ],
+            },
+            (False, False, False, False),
+        ),
+        (
+            {
+                "success": True,
+                "delivered": True,
+                "delivery": [
+                    {"message_id": 3, "has_text": True, "progress": True, "media": []},
+                ],
+            },
+            (False, False, False, False),
+        ),
+        (
+            {
+                "success": True,
+                "partial": True,
+                "answered": True,
+                "delivered": True,
+                "delivery": [
+                    {"message_id": 4, "has_text": True, "progress": False, "media": []},
+                ],
+            },
+            (False, False, False, True),
+        ),
+        (
+            {
+                "success": True,
+                "answered": True,
+                "delivered": True,
+                "delivery": [
+                    {"message_id": 5, "has_text": True, "progress": False, "media": []},
+                ],
+            },
+            (True, True, False, False),
+        ),
+    ],
+)
+def test_group_reply_does_not_overclaim_incomplete_tool_delivery(
+    monkeypatch,
+    tool_result,
+    expected,
+):
+    from src.services._memory import runtime as memory_runtime
+
+    summary_calls = []
+
+    async def capture_summary(**kwargs):
+        summary_calls.append(kwargs)
+
+    monkeypatch.setattr(memory_runtime, "maybe_update_summary", capture_summary)
+    monkeypatch.setattr(memory_runtime, "inject_memory_messages", lambda *args, **kwargs: None)
+    monkeypatch.setattr(memory_runtime, "record_participation", lambda *args, **kwargs: None)
+    assistant = Assistant(Bot())
+
+    async def response(context):
+        context["_task_tool_results"] = [{"name": "probe", "result": tool_result}]
+        return ""
+
+    assistant._get_response = response
+    result = asyncio.run(assistant.reply(event(20, "雪豹，办一下"), {
+        "_conversation_records": [],
+        "_resolved_task": {"source": 10, "request": "延续原任务"},
+        "_memory_continuity": True,
+        "_memory_background_insufficient": False,
+    }))
+    assert (
+        result["answered_directly"],
+        result["delivery_complete"],
+        result["pending"],
+        result["partial"],
+    ) == expected
+    assert summary_calls[-1]["continuity"] is True
+    assert summary_calls[-1]["background_insufficient"] is False

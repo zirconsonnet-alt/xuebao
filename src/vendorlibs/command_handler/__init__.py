@@ -4,6 +4,9 @@ from nonebot.internal.matcher import Matcher
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message
 
 
+MENU_EXIT_COMMANDS = {'0', '退出', '结束', '取消', '关闭', '推出'}
+
+
 class CommandHandler:
     def __init__(self, matcher: Matcher, event: GroupMessageEvent, arg: Union[Message, str]):
         self.matcher = matcher
@@ -35,7 +38,7 @@ class CommandHandler:
     async def execute(self):
         if not self.msg:
             from src.services.registry import service_manager
-            from src.services.menu_navigation import wait_menu_event
+            from src.services.menu_navigation import wait_menu_event, menu_choice
             from src.support.interaction_cleanup import InteractionCleanup
             group = service_manager.get_group(self.event.group_id, self_id=self.event.self_id)
             self._menu_cleanup = InteractionCleanup(group, self.event)
@@ -43,17 +46,19 @@ class CommandHandler:
                 await self._menu_cleanup.consume(self.event)
                 if not await self._show_welcome_card():
                     return
-                selected = await wait_menu_event(self.event, arguments=True)
+                titles = [cmd for cmd, _ in self.commands]
+                selected = await wait_menu_event(self.event, titles=titles)
                 if selected is None: return
-                await self._menu_cleanup.consume(selected)
-                self.msg = selected.get_message().extract_plain_text().strip()
-                if self.msg in {'0', '退出'}: return
+                self.msg = menu_choice(selected.get_message().extract_plain_text(), titles)
+                if self.msg in self.command_map or self.msg in MENU_EXIT_COMMANDS:
+                    await self._menu_cleanup.consume(selected, purpose="choice")
+                if self.msg in MENU_EXIT_COMMANDS: return
             finally:
                 await self._menu_cleanup.finish()
         if self.msg in self.command_map:
             await self.command_map[self.msg]()
         else:
-            await self.matcher.finish("无效指令，请输入序号或有效指令")
+            await self.matcher.finish("无效操作，请回复菜单序号或操作名称；回复0退出菜单")
 
     async def _show_welcome_card(self):
         from src.services.registry import service_manager
@@ -67,4 +72,4 @@ class CommandHandler:
         return await _send_page(group, card, getattr(self, '_menu_cleanup', None))
 
 
-__all__ = ["CommandHandler"]
+__all__ = ["CommandHandler", "MENU_EXIT_COMMANDS"]

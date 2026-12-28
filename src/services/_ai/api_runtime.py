@@ -20,6 +20,7 @@ from src.support.timezone import BOT_TIMEZONE
 
 from .message_history import sanitize_tool_history
 from .model_requests import create_completion, current_model_run, ModelBudgetExceeded, ModelRun
+from .tool_schema import ToolSchemaMixin
 
 from .common import (
     InvalidModelResponseError,
@@ -32,7 +33,23 @@ from .common import (
     reset_model_invalid_response_state,
 )
 
-class AIAssistantApiRuntimeMixin:
+FIXED_FAILURE_REPLIES = frozenset({
+    "DeepSeek 官方兜底也未返回有效结果，请稍后再试。",
+    "DeepSeek 官方兜底暂时不可用，请稍后再试。",
+    "DeepSeek 官方兜底请求失败，请稍后再试。",
+    "对话服务暂时不可用，请稍后再试。",
+    "这次回复没能完成，请稍后再试。",
+    "当前上游模型暂时未返回有效结果，请稍后再试。",
+    "对话服务鉴权失败，请联系管理员检查配置。",
+    "这次没能完整读取图片，请重新发送原图。",
+})
+
+
+def is_fixed_failure_reply(text) -> bool:
+    return str(text or "").strip() in FIXED_FAILURE_REPLIES
+
+
+class AIAssistantApiRuntimeMixin(ToolSchemaMixin):
     @staticmethod
     def _is_invalid_model_id_error(exc: BadRequestError) -> bool:
         message = str(exc).lower()
@@ -64,7 +81,7 @@ class AIAssistantApiRuntimeMixin:
             except Exception:
                 pending_media_message = ""
 
-        prefix_messages = [runtime_message]
+        prefix_messages = []
         run = current_model_run()
         if run is None:
             text = next((item.get('content', '') for item in reversed(request_messages) if item.get('role') == 'user'), '')
@@ -73,6 +90,9 @@ class AIAssistantApiRuntimeMixin:
         if pending_media_message:
             prefix_messages.append(make_dict("system", pending_media_message))
 
+        # 动态时间放到最后一条用户输入前，不拆开工具请求与回填。
+        pos = next((i for i in reversed(range(len(request_messages))) if request_messages[i].get("role") == "user"), len(request_messages))
+        request_messages.insert(pos, runtime_message)
         if request_messages and request_messages[0].get("role") == "system":
             return [request_messages[0], *prefix_messages, *request_messages[1:]]
         return [*prefix_messages, *request_messages]
@@ -113,6 +133,13 @@ class AIAssistantApiRuntimeMixin:
         thinking_enable: bool,
         client: OpenAI | None = None,
     ) -> str:
+        from .native_media import native_content, attach_native
+        if "_native_parts" not in context and context.get("event") is not None:
+            try:
+                context["_native_parts"] = await native_content(context, model, client or self._get_client_for_model(model))
+            except Exception:
+                return "这次没能完整读取图片，请重新发送原图。"
+        request_messages = attach_native(request_messages, context.get("_native_parts"))
         request_params = {
             "model": model,
             "messages": request_messages,
@@ -128,34 +155,8 @@ class AIAssistantApiRuntimeMixin:
             if not memes_enable:
                 exclude_categories.append("memes")
 
-            pre_route_selector = getattr(self, "_select_preferred_tool_for_user", None)
-            forced_tool_caller = getattr(self, "_call_api_with_forced_tool", None)
-            last_user_text_getter = getattr(self, "_get_last_user_text", None)
-            if (
-                not context.get("tool_gate_enforced")
-                and callable(pre_route_selector)
-                and callable(forced_tool_caller)
-                and callable(last_user_text_getter)
-            ):
-                preferred_tool = pre_route_selector(
-                    last_user_text_getter(),
-                    exclude_categories=exclude_categories,
-                )
-
-                if preferred_tool:
-                    print(f"[工具调用] 前置意图路由命中 {preferred_tool.name}")
-                    forced_context = dict(context)
-                    forced_context["tool_gate_enforced"] = True
-                    return await forced_tool_caller(
-                        model=model,
-                        context=forced_context,
-                        tool_name=preferred_tool.name,
-                        exclude_categories=exclude_categories,
-                        thinking_enable=thinking_enable,
-                    )
-
             mcp_tools = await self._get_mcp_tools_schema_for_request(context)
-            schema_context = dict(context)
+            schema_context = dict(context) if mcp_tools else context
             if mcp_tools:
                 schema_context["mcp_tools_schema"] = mcp_tools
             tools = self._get_openai_tools_schema(
@@ -163,9 +164,17 @@ class AIAssistantApiRuntimeMixin:
                 tools_enable=tools_enable,
                 context=schema_context,
             )
+            if schema_context is not context:
+                for key in ("_tool_catalog", "_tool_catalog_available", "_tool_catalog_descriptions"):
+                    if key in schema_context:
+                        context[key] = schema_context[key]
+            self._apply_effective_tool_prompt(request_messages, tools)
             if tools:
                 request_params["tools"] = tools
                 request_params["tool_choice"] = "auto"
+                request_params["messages"] = self._append_tool_catalog_prompt(
+                    request_messages, schema_context,
+                )
                 print(
                     f"[API DEBUG] 传递了 {len(tools)} 个工具: "
                     f"{[tool['function']['name'] for tool in tools]}"
@@ -174,6 +183,7 @@ class AIAssistantApiRuntimeMixin:
         if not tools_enable:
             from src.support.core import tool_registry
             menu_tools = [tool for tool in tool_registry.get_openai_tools_schema() if tool['function']['name'] == 'show_feature_menu']
+            self._apply_effective_tool_prompt(request_messages, menu_tools)
             if menu_tools:
                 request_params['tools'] = menu_tools
                 request_params['tool_choice'] = 'auto'
@@ -212,17 +222,6 @@ class AIAssistantApiRuntimeMixin:
             )
 
         this_reply = message.content or ""
-        if tools_enable:
-            gated_reply = await self._enforce_tool_gate(
-                user_text=self._get_last_user_text(),
-                assistant_text=this_reply,
-                context=context,
-                model=model,
-                exclude_categories=exclude_categories,
-                thinking_enable=thinking_enable,
-            )
-            if gated_reply is not None:
-                return gated_reply
         record = make_dict("assistant", this_reply)
         if getattr(message, "reasoning_content", None):
             record["reasoning_content"] = message.reasoning_content
@@ -345,18 +344,15 @@ class AIAssistantApiRuntimeMixin:
         tarot_enable = service_config.get("tarot_enable", self.tarot_enable)
         memes_enable = service_config.get("memes_enable", self.memes_enable)
         thinking_enable = service_config.get("thinking_enable", self.thinking_enable)
+        if thinking_enable in ("auto", None):
+            from .task_policy import complex_request
+            thinking_enable = complex_request(context)
 
         self.clean_invalid_tool_calls()
 
         request_messages = self._build_request_messages()
 
         print(f"[API DEBUG] 消息数量: {len(request_messages)}")
-        for index, message in enumerate(request_messages[-3:]):
-            role = message.get("role", "?")
-            content = message.get("content", "")
-            if len(content) > 100:
-                content = content[:100] + "..."
-            print(f"[API DEBUG] msg[{index}] {role}: {content}")
         last_error = None
 
         for index, model in enumerate(models_to_try):
@@ -409,7 +405,6 @@ class AIAssistantApiRuntimeMixin:
             except AuthenticationError as exc:
                 err_text = "对话服务鉴权失败，请联系管理员检查配置。"
                 print(f"[API] 模型 {model} 鉴权失败: {exc}")
-                self.add_message(make_dict("assistant", err_text))
                 return err_text
 
             except BadRequestError as exc:
@@ -427,7 +422,7 @@ class AIAssistantApiRuntimeMixin:
 
             except Exception as exc:
                 if isinstance(exc, ModelBudgetExceeded):
-                    return ''
+                    return ""
                 traceback.print_exc()
                 return "这次回复没能完成，请稍后再试。"
 
@@ -517,17 +512,6 @@ class AIAssistantApiRuntimeMixin:
                 response={"model": model, "chunk_count": chunk_count},
             )
         reset_model_invalid_response_state(model)
-        if tools_enable:
-            gated_reply = await self._enforce_tool_gate(
-                user_text=self._get_last_user_text(),
-                assistant_text=this_reply,
-                context=context,
-                model=model,
-                exclude_categories=exclude_categories,
-                thinking_enable=thinking_enable,
-            )
-            if gated_reply is not None:
-                return gated_reply
         record = make_dict("assistant", this_reply)
         if collected_reasoning:
             record["reasoning_content"] = "".join(collected_reasoning)

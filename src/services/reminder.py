@@ -10,26 +10,28 @@ from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message
 from nonebot_plugin_apscheduler import scheduler
 
 from src.support.core import Services
+from src.support.scheduled_tasks import (
+    get_scheduled_runtime_manager,
+    load_reminder_runtime_classes,
+    register_scheduled_runtime_callback,
+)
 
 from .base import BaseService, check_enabled, config_property, service_action
 
 try:
-    from src.vendors.nonebot_plugin_reminder.problem_solver import ProblemSolverSystem
-    from src.vendors.nonebot_plugin_reminder.reminder import ReminderSystem
-    from src.vendors.nonebot_plugin_reminder.reviewer import Viewer
-    from src.vendors.nonebot_plugin_reminder.scoring_system import ScoringSystem
-
+    _REMINDER_CLASSES = load_reminder_runtime_classes()
     _REMINDER_AVAILABLE = True
 except Exception:
+    _REMINDER_CLASSES = {}
     _REMINDER_AVAILABLE = False
 
 if not _REMINDER_AVAILABLE:
     raise ImportError("reminder 依赖不可用")
 
-_problem_solver_systems: dict[tuple[int, int], ProblemSolverSystem] = {}
-_reminder_systems: dict[tuple[int, int], ReminderSystem] = {}
-_scoring_systems: dict[tuple[int, int], ScoringSystem] = {}
-_viewers: dict[tuple[int, int], Viewer] = {}
+_problem_solver_systems: dict[tuple[int, int], Any] = {}
+_reminder_systems: dict[tuple[int, int], Any] = {}
+_scoring_systems: dict[tuple[int, int], Any] = {}
+_viewers: dict[tuple[int, int], Any] = {}
 _scheduler_jobs_registered = False
 
 _SCORE_TIME_POINTS = (
@@ -102,10 +104,10 @@ def _get_context_key(group_id: int, user_id: int) -> tuple[int, int]:
     return int(group_id), int(user_id)
 
 
-def get_problem_solver_system(group_id: int, user_id: int) -> ProblemSolverSystem:
+def get_problem_solver_system(group_id: int, user_id: int) -> Any:
     key = _get_context_key(group_id, user_id)
     if key not in _problem_solver_systems:
-        _problem_solver_systems[key] = ProblemSolverSystem(
+        _problem_solver_systems[key] = _REMINDER_CLASSES["problem_solver"](
             user_id=user_id,
             group_id=group_id,
             config_file=_ensure_problem_tree_config(group_id),
@@ -113,10 +115,10 @@ def get_problem_solver_system(group_id: int, user_id: int) -> ProblemSolverSyste
     return _problem_solver_systems[key]
 
 
-def get_reminder_system(group_id: int, user_id: int) -> ReminderSystem:
+def get_reminder_system(group_id: int, user_id: int) -> Any:
     key = _get_context_key(group_id, user_id)
     if key not in _reminder_systems:
-        _reminder_systems[key] = ReminderSystem(
+        _reminder_systems[key] = _REMINDER_CLASSES["reminder"](
             user_id=user_id,
             group_id=group_id,
             json_path=_get_group_root(group_id) / "reminders.json",
@@ -124,11 +126,11 @@ def get_reminder_system(group_id: int, user_id: int) -> ReminderSystem:
     return _reminder_systems[key]
 
 
-def get_viewer(group_id: int, user_id: int) -> Viewer:
+def get_viewer(group_id: int, user_id: int) -> Any:
     key = _get_context_key(group_id, user_id)
     if key not in _viewers:
         viewer_root = _get_group_root(group_id) / "viewer"
-        _viewers[key] = Viewer(
+        _viewers[key] = _REMINDER_CLASSES["reviewer"](
             user_id=user_id,
             group_id=group_id,
             root_dir=viewer_root,
@@ -136,10 +138,10 @@ def get_viewer(group_id: int, user_id: int) -> Viewer:
     return _viewers[key]
 
 
-def get_scoring_system(group_id: int, user_id: int) -> ScoringSystem:
+def get_scoring_system(group_id: int, user_id: int) -> Any:
     key = _get_context_key(group_id, user_id)
     if key not in _scoring_systems:
-        _scoring_systems[key] = ScoringSystem(
+        _scoring_systems[key] = _REMINDER_CLASSES["scoring"](
             user_id=user_id,
             group_id=group_id,
             db_path=_get_group_root(group_id) / "user_scores.db",
@@ -151,19 +153,15 @@ def register_reminder_scheduled_callback(
     task_id: str,
     callback: Callable[[], Coroutine[Any, Any, None]],
 ) -> None:
-    from src.vendors.nonebot_plugin_reminder.reminder import register_scheduled_callback
-
-    register_scheduled_callback(task_id, callback)
+    register_scheduled_runtime_callback(task_id, callback)
 
 
-def get_reminder_scheduled_task_manager():
-    from src.vendors.nonebot_plugin_reminder.reminder import scheduled_task_manager
-
-    return scheduled_task_manager
+def get_reminder_runtime_manager():
+    return get_scheduled_runtime_manager()
 
 
 async def check_reminder_scheduled_tasks() -> None:
-    await get_reminder_scheduled_task_manager().check_and_trigger()
+    await get_reminder_runtime_manager().check_and_trigger()
 
 
 async def _iter_enabled_reminder_contexts() -> list[tuple[int, int]]:
@@ -248,23 +246,20 @@ class ReminderService(BaseService):
         current = getattr(self, "target_user_id", None)
         current_user_id = int(event.user_id)
 
-        if current is None:
-            self.bind_target_user(current_user_id)
-            await self.group.send_msg(
-                "✅ 已自动绑定本群 Reminder 用户。\n"
-                f"当前绑定 QQ：{current_user_id}\n"
-                "管理员如需切换，可使用『绑定提醒用户 @成员』。"
-            )
-            return True
-
         try:
             bound_user_id = int(current)
-        except (TypeError, ValueError):
+        except (ValueError, TypeError):
+            from src.support.authorization import confirm
+            from .operations import admin
+            if not await admin(self.group, event):
+                await self.group.send_msg("学习服务尚未有效绑定，请管理员指定绑定用户。")
+                return False
+            if not await confirm(self.group, event, "绑定提醒用户", f"群 {event.group_id} · 绑定到 {current_user_id}"):
+                return False
+            if self.target_user_id != current or not self.enabled or not await admin(self.group, event):
+                await self.group.send_msg("绑定或权限已变化，未保存。")
+                return False
             self.bind_target_user(current_user_id)
-            await self.group.send_msg(
-                "⚠️ 检测到 Reminder 绑定配置异常，已重新绑定到当前用户。\n"
-                f"当前绑定 QQ：{current_user_id}"
-            )
             return True
 
         if bound_user_id == current_user_id:
@@ -370,6 +365,9 @@ class ReminderService(BaseService):
         if not await self.ensure_bound_target_user(event):
             return
         raw = arg.extract_plain_text().strip()
+        match = re.fullmatch(r"第?([1-6一二三四五六])(?:个)?(?:学习)?(?:周期)?", raw)
+        if match:
+            raw = match[1] if match[1].isdigit() else str("零一二三四五六".index(match[1]))
         if not raw or not raw.isdigit():
             await self.group.send_msg("❌ 请指定学习周期序号 (1-6)，例如：任务收集 1")
             return
@@ -378,7 +376,6 @@ class ReminderService(BaseService):
             await self.group.send_msg("❌ 序号必须在 1-6 范围内")
             return
         await get_viewer(event.group_id, event.user_id).collect_question_and_screenshots(index)
-        await self.group.send_msg(f"✅ 已完成第 {index} 个学习周期的任务收集")
 
     @service_action(
         cmd="任务查看",
@@ -395,6 +392,9 @@ class ReminderService(BaseService):
         if not await self.ensure_bound_target_user(event):
             return
         raw = arg.extract_plain_text().strip()
+        match = re.fullmatch(r"第?([1-6一二三四五六])(?:个)?(?:学习)?(?:周期)?", raw)
+        if match:
+            raw = match[1] if match[1].isdigit() else str("零一二三四五六".index(match[1]))
         if not raw or not raw.isdigit():
             await self.group.send_msg("❌ 请指定学习周期序号 (1-6)，例如：任务查看 1")
             return
@@ -544,7 +544,7 @@ def register_reminder_scheduler_jobs() -> None:
 
 __all__ = [
     "check_reminder_scheduled_tasks",
-    "get_reminder_scheduled_task_manager",
+    "get_reminder_runtime_manager",
     "ReminderService",
     "get_problem_solver_system",
     "get_reminder_system",

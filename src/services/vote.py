@@ -1,6 +1,8 @@
+import re
 import traceback
+from typing import Optional
 
-from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message
+from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
 
 from src.support.core import Services
 from src.vendors.nonebot_plugin_law.controller import VoteController
@@ -26,7 +28,26 @@ from src.vendors.nonebot_plugin_law.use_cases import (
     AwardHonorForTopicVoteUseCase,
     CreateTopicAndChargeUseCase,
 )
+from .group_action_proposals import (
+    build_group_action_proposal,
+    proposal_tool_parameter_descriptions,
+)
+from .reputation import (
+    apply_reputation_group_title,
+    reputation_summary,
+)
+from src.support.reputation import TOPIC_PROPOSAL_REPUTATION
+from .community_governance import (
+    format_community_status,
+    perform_community_admin_action,
+    register_community_candidate,
+)
 from .base import BaseService, config_property, service_action
+
+
+PROPOSAL_ARG_DESCRIPTION, PROPOSAL_PARAMETER_DESCRIPTIONS = (
+    proposal_tool_parameter_descriptions()
+)
 
 
 class VoteService(BaseService):
@@ -46,6 +67,7 @@ class VoteService(BaseService):
         "日常管理": "@成员 警告 理由",
         "申请处分复核": "12 关键证据失实 复核理由",
         "发起提案": "普通议题案 标题 | 目的和理由 | 具体文本或措施 | 生效时间/期限/失效条件 | 否",
+        "发起议题": "发布群公告：本周六 20:00 暂停群活动",
         "审查提案": "12 通过",
         "补正提案": "12 标题 | 目的和理由 | 具体文本或措施 | 生效时间/期限/失效条件 | 否",
         "申请提案复核": "12 程序错误说明",
@@ -69,6 +91,14 @@ class VoteService(BaseService):
         "推进治理案件": "12",
         "治理禁言": "@成员 1h 理由",
         "治理放逐": "@成员 理由",
+        "群管理": "",
+        "支持换届": "",
+        "竞选管理员": "",
+        "支持结束争议": "",
+        "声望": "",
+        "佩戴声望头衔": "",
+        "管理员禁言": "12345678 2小时 刷屏",
+        "管理员放逐": "12345678 连续刷屏",
     }
     default_config = {
         "enabled": True,
@@ -86,53 +116,144 @@ class VoteService(BaseService):
     governance_closure_scan_enabled = config_property("governance_closure_scan_enabled")
     governance_closure_scan_time = config_property("governance_closure_scan_time")
 
-    @service_action(cmd="发起议题", desc="发起一个议题投票", tool_callable=True)
-    async def start_topic_vote(self, event: GroupMessageEvent):
+    async def toggle_service(
+        self,
+        enable: bool,
+        service_name: Optional[str] = None,
+        check_admin: bool = True,
+        notify: bool = True,
+    ):
+        if not enable:
+            if notify:
+                await self.group.send_msg("治理功能属于核心功能，不能关闭。")
+            return False
+        return await super().toggle_service(
+            enable,
+            service_name=service_name,
+            check_admin=check_admin,
+            notify=notify,
+        )
+
+    @service_action(
+        cmd="发起议题",
+        aliases={"群议题", "创建议题"},
+        desc=(
+            "创建统一群议题。可承载群公告、放逐、禁言、精华、"
+            "管理员和头衔等动作；投票通过后才执行冻结的群操作。"
+        ),
+        need_arg=True,
+        tool_callable=True,
+        tool_arg_description=PROPOSAL_ARG_DESCRIPTION,
+        tool_parameter_descriptions=PROPOSAL_PARAMETER_DESCRIPTIONS,
+    )
+    async def start_topic_vote(
+        self,
+        event: GroupMessageEvent,
+        arg: Message,
+        action_type: str = "",
+        target: str = "",
+        content: str = "",
+        reason: str = "",
+        duration_seconds: int = 0,
+    ):
+        await self._start_action_proposal(
+            event,
+            arg=arg,
+            action_type=action_type,
+            target=target,
+            content=content,
+            reason=reason,
+            duration_seconds=duration_seconds,
+        )
+
+    async def _start_action_proposal(
+        self,
+        event: GroupMessageEvent,
+        *,
+        arg: Message,
+        action_type: str = "",
+        target: str = "",
+        content: str = "",
+        reason: str = "",
+        duration_seconds: int = 0,
+    ):
         try:
-            if not await self._ensure_motion_initiation_allowed(event, action_label="发起议题"):
+            proposal, error = build_group_action_proposal(
+                action_type=action_type,
+                target=target,
+                content=content,
+                reason=reason,
+                duration_seconds=duration_seconds,
+                raw_text=arg.extract_plain_text(),
+            )
+            if proposal is None:
+                await self.group.send_msg(f"❌ {error}")
+                return
+            reputation = self.group.db.get_balance(
+                user_id=event.user_id,
+                currency="honor",
+            )
+            if reputation < TOPIC_PROPOSAL_REPUTATION:
+                await self.group.send_msg(
+                    f"提出议题至少需要 {TOPIC_PROPOSAL_REPUTATION} 声望，"
+                    f"你当前有 {reputation}。"
+                )
+                return
+            if not await self._ensure_motion_initiation_allowed(
+                event,
+                action_label=f"发起议题：{proposal.label}",
+            ):
                 return
             metadata = self._build_metadata_facade()
-            vote_controller = VoteController(self.group, TopicStrategy(), metadata)
+            vote_controller = VoteController(
+                self.group,
+                TopicStrategy(),
+                metadata,
+                proposal=proposal,
+            )
             await vote_controller.vote(event)
         except Exception as exc:
             print(exc)
             traceback.print_exc()
 
-    @service_action(cmd="发起放逐", desc="发起放逐成员投票", tool_callable=True, require_admin=True)
-    async def start_kick_vote(self, event: GroupMessageEvent):
-        try:
-            if not await self._ensure_motion_initiation_allowed(event, action_label="发起放逐投票"):
-                return
-            metadata = self._build_metadata_facade()
-            vote_controller = VoteController(self.group, KickStrategy(), metadata)
-            await vote_controller.vote(event)
-        except Exception as exc:
-            print(exc)
-            traceback.print_exc()
+    @service_action(
+        cmd="发起放逐",
+        desc="兼容入口：转为统一放逐议题",
+        need_arg=True,
+        visible=False,
+    )
+    async def start_kick_vote(self, event: GroupMessageEvent, arg: Message):
+        await self._start_action_proposal(
+            event,
+            arg=arg,
+            action_type="member.kick",
+        )
 
-    @service_action(cmd="发起禁言", desc="发起禁言成员投票", tool_callable=True, require_admin=True)
-    async def start_ban_vote(self, event: GroupMessageEvent):
-        try:
-            if not await self._ensure_motion_initiation_allowed(event, action_label="发起禁言投票"):
-                return
-            metadata = self._build_metadata_facade()
-            vote_controller = VoteController(self.group, BanStrategy(), metadata)
-            await vote_controller.vote(event)
-        except Exception as exc:
-            print(exc)
-            traceback.print_exc()
+    @service_action(
+        cmd="发起禁言",
+        desc="兼容入口：转为统一禁言议题",
+        need_arg=True,
+        visible=False,
+    )
+    async def start_ban_vote(self, event: GroupMessageEvent, arg: Message):
+        await self._start_action_proposal(
+            event,
+            arg=arg,
+            action_type="member.mute",
+        )
 
-    @service_action(cmd="发起投票", desc="发起一个通用投票", tool_callable=True)
-    async def start_general_vote(self, event: GroupMessageEvent):
-        try:
-            if not await self._ensure_motion_initiation_allowed(event, action_label="发起通用投票"):
-                return
-            metadata = self._build_metadata_facade()
-            vote_controller = VoteController(self.group, GeneralStrategy(), metadata)
-            await vote_controller.vote(event)
-        except Exception as exc:
-            print(exc)
-            traceback.print_exc()
+    @service_action(
+        cmd="发起投票",
+        desc="兼容入口：转为统一记录议题",
+        need_arg=True,
+        visible=False,
+    )
+    async def start_general_vote(self, event: GroupMessageEvent, arg: Message):
+        await self._start_action_proposal(
+            event,
+            arg=arg,
+            action_type="topic.record",
+        )
 
     @service_action(cmd="治理初始化", desc="导入群法律模板并初始化治理成员")
     async def initialize_governance(self, event: GroupMessageEvent):
@@ -157,16 +278,219 @@ class VoteService(BaseService):
         allow_when_disabled=True,
     )
     async def list_topics(self, event: GroupMessageEvent):
-        topics = self.group.db.get_all_topics()
-        if not topics:
-            await self.group.send_msg("当前暂无已通过议题。")
+        snapshots = self.group.db.list_topic_action_snapshots(limit=20)
+        if not snapshots:
+            legacy_topics = self.group.db.get_all_topics()
+            if not legacy_topics:
+                await self.group.send_msg("当前暂无议题记录。")
+                return
+            lines = ["本群议题记录："]
+            for topic in legacy_topics[:20]:
+                topic_id = int(topic.get("topic_id") or 0)
+                content = str(topic.get("content") or "").strip()
+                lines.append(f"#{topic_id} [旧记录] {content}")
+            await self.group.send_msg("\n".join(lines))
             return
-        lines = ["本群已通过议题："]
-        for topic in topics:
+        status_labels = {
+            "voting": "投票中",
+            "executed": "已执行",
+            "failed": "执行失败",
+            "rejected": "未通过",
+            "cancelled": "已取消",
+            "stale": "已失效",
+        }
+        lines = ["本群议题记录："]
+        for topic in snapshots:
             topic_id = int(topic.get("topic_id") or 0)
-            content = str(topic.get("content") or "").strip()
-            lines.append(f"#{topic_id} {content}")
+            summary = str(topic.get("summary") or "").strip()
+            status = status_labels.get(
+                str(topic.get("status") or ""),
+                str(topic.get("status") or ""),
+            )
+            lines.append(f"#{topic_id} [{status}] {summary}")
         await self.group.send_msg("\n".join(lines))
+
+    @service_action(
+        cmd="声望",
+        aliases={"查看声望", "我的声望"},
+        desc="查看自己的声望、头衔和下一档差距",
+        tool_callable=True,
+        allow_when_disabled=True,
+    )
+    async def show_reputation(self, event: GroupMessageEvent):
+        await self.group.send_msg(
+            reputation_summary(self.group, event.user_id)
+        )
+
+    @service_action(
+        cmd="佩戴声望头衔",
+        desc="按当前声望佩戴对应的群头衔",
+        allow_when_disabled=True,
+    )
+    async def equip_reputation_title(self, event: GroupMessageEvent):
+        ok, message = await apply_reputation_group_title(
+            self.group,
+            event.user_id,
+        )
+        await self.group.send_msg(
+            f"{'✅' if ok else '❌'} {message}"
+        )
+
+    @service_action(
+        cmd="群管理",
+        aliases={"管理员列表", "查看管理员"},
+        desc="查看当前管理员、任期和换届状态",
+        tool_callable=True,
+        allow_when_disabled=True,
+    )
+    async def show_community_governance(
+        self,
+        event: GroupMessageEvent,
+        bot: Bot,
+    ):
+        from .community_governance import ensure_community_term
+
+        try:
+            await ensure_community_term(bot, self.group)
+            await self.group.send_msg(
+                format_community_status(self.group)
+            )
+        except Exception:
+            await self.group.send_msg("群管理数据暂时不可用，请稍后重试。")
+
+    @service_action(
+        cmd="支持换届",
+        desc="达到门槛后开启管理员换届选举；实际支持请私聊雪豹",
+        allow_when_disabled=True,
+    )
+    async def explain_term_review_support(self, event: GroupMessageEvent):
+        await self.group.send_msg(
+            "请私聊雪豹发送“支持换届”。"
+            "私聊记录会计入本群换届支持人数。"
+        )
+
+    @service_action(
+        cmd="竞选管理员",
+        desc="在换届意见征集期登记管理员竞选",
+        allow_when_disabled=True,
+    )
+    async def register_admin_candidate(self, event: GroupMessageEvent):
+        try:
+            message = await register_community_candidate(
+                self.group,
+                event.user_id,
+            )
+        except Exception:
+            message = "竞选登记失败，请稍后重试。"
+        await self.group.send_msg(message)
+
+    @service_action(
+        cmd="支持结束争议",
+        desc="达到门槛后提前结束管理员争议；实际支持请私聊雪豹",
+        allow_when_disabled=True,
+    )
+    async def explain_dispute_support(self, event: GroupMessageEvent):
+        await self.group.send_msg(
+            "请私聊雪豹发送“支持结束争议”。"
+        )
+
+    @service_action(
+        cmd="管理员禁言",
+        desc="管理员禁言；超过 24 小时进入 1 小时争议期",
+        need_arg=True,
+        tool_callable=True,
+        tool_arg_description=(
+            "格式：成员QQ 时长 理由。时长支持秒、分钟、小时、天。"
+        ),
+    )
+    async def community_admin_mute(
+        self,
+        event: GroupMessageEvent,
+        bot: Bot,
+        arg: Message,
+    ):
+        target_id, duration_seconds, reason = self._parse_admin_action_arg(
+            arg.extract_plain_text()
+        )
+        if target_id <= 0 or duration_seconds <= 0:
+            await self.group.send_msg(
+                "格式：管理员禁言 QQ 时长 理由，例如："
+                "管理员禁言 12345678 2小时 刷屏"
+            )
+            return
+        ok, message = await perform_community_admin_action(
+            bot,
+            self.group,
+            admin_id=event.user_id,
+            target_id=target_id,
+            action_type="mute",
+            duration_seconds=duration_seconds,
+        )
+        if reason:
+            message = f"{message}（理由：{reason}）"
+        await self.group.send_msg(message)
+
+    @service_action(
+        cmd="管理员放逐",
+        desc="管理员放逐成员并进入 1 小时争议期",
+        need_arg=True,
+        tool_callable=True,
+        tool_arg_description="格式：成员QQ 理由。",
+    )
+    async def community_admin_kick(
+        self,
+        event: GroupMessageEvent,
+        bot: Bot,
+        arg: Message,
+    ):
+        target_id, _duration, reason = self._parse_admin_action_arg(
+            arg.extract_plain_text()
+        )
+        if target_id <= 0:
+            await self.group.send_msg(
+                "格式：管理员放逐 QQ 理由，例如："
+                "管理员放逐 12345678 连续刷屏"
+            )
+            return
+        ok, message = await perform_community_admin_action(
+            bot,
+            self.group,
+            admin_id=event.user_id,
+            target_id=target_id,
+            action_type="kick",
+        )
+        if reason:
+            message = f"{message}（理由：{reason}）"
+        await self.group.send_msg(message)
+
+    @staticmethod
+    def _parse_admin_action_arg(value: str) -> tuple[int, int, str]:
+        text = str(value or "").strip()
+        match = re.search(r"\d{5,12}", text)
+        target_id = int(match.group(0)) if match else 0
+        duration_match = re.search(
+            r"(\d+)\s*(秒|s|分钟|分|m|小时|时|h|天|d)",
+            text,
+            re.IGNORECASE,
+        )
+        duration_seconds = 0
+        if duration_match:
+            amount = int(duration_match.group(1))
+            unit = duration_match.group(2).lower()
+            if unit in {"秒", "s"}:
+                duration_seconds = amount
+            elif unit in {"分钟", "分", "m"}:
+                duration_seconds = amount * 60
+            elif unit in {"小时", "时", "h"}:
+                duration_seconds = amount * 3600
+            else:
+                duration_seconds = amount * 86400
+        reason = text
+        if match:
+            reason = reason.replace(match.group(0), "", 1)
+        if duration_match:
+            reason = reason.replace(duration_match.group(0), "", 1)
+        return target_id, duration_seconds, reason.strip()
 
     @service_action(cmd="设置荣誉群主", desc="设置唯一荣誉群主并同步平台管理员", need_arg=True)
     async def set_honor_owner(self, event: GroupMessageEvent, arg: Message):
@@ -431,6 +755,12 @@ class VoteService(BaseService):
             bot_member = await self.group.get_group_member_info(int(bot_id))
         except Exception:
             return False, "⛔ 无法确认机器人是否为群主，群法律治理插件暂不可用。"
+        if str((bot_member or {}).get("role") or "").lower() != "owner":
+            return (
+                False,
+                "⛔ 群议题、管理员换届、争议表决和声望功能"
+                "仅在雪豹为群主的群生效。",
+            )
         return True, ""
 
     async def _ensure_motion_initiation_allowed(self, event: GroupMessageEvent, *, action_label: str) -> bool:
@@ -461,6 +791,26 @@ class VoteService(BaseService):
         except Exception as exc:
             print(exc)
             traceback.print_exc()
+
+
+_COMPACT_VISIBLE_ACTIONS = {
+    "start_topic_vote",
+    "list_topics",
+    "show_reputation",
+    "equip_reputation_title",
+    "show_community_governance",
+    "explain_term_review_support",
+    "register_admin_candidate",
+    "explain_dispute_support",
+    "community_admin_mute",
+    "community_admin_kick",
+}
+
+for _action_name in dir(VoteService):
+    _method = getattr(VoteService, _action_name, None)
+    _meta = getattr(_method, "__service_action__", None)
+    if _meta is not None and _action_name not in _COMPACT_VISIBLE_ACTIONS:
+        _meta["visible"] = False
 
 
 __all__ = [

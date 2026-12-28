@@ -108,7 +108,7 @@ class AIAssistantToolRuntimeMixin(ToolOrchestrationMixin):
                     or not has_official_llm_fallback_upstream()
                 ):
                     print("[工具调用] DeepSeek 官方兜底未配置可用上游，无法接管这次强制工具调用")
-                    return "当前上游模型未返回有效响应，暂时无法完成这次工具调用，请稍后重试。"
+                    return ""
 
                 print(f"[工具调用] 模型 {model} 连续无效响应，切换到 DeepSeek 官方兜底 {fallback_model}")
                 try:
@@ -127,12 +127,12 @@ class AIAssistantToolRuntimeMixin(ToolOrchestrationMixin):
                         fallback_exc,
                         prefix="[工具调用]",
                     )
-                    return "DeepSeek 官方兜底也未返回有效响应，暂时无法完成这次工具调用，请稍后重试。"
+                    return ""
                 except Exception as fallback_exc:
                     print(f"[工具调用] DeepSeek 官方兜底调用失败: {fallback_exc}")
-                    return "DeepSeek 官方兜底调用失败，暂时无法完成这次工具调用，请稍后重试。"
+                    return ""
 
-        return "当前上游模型未返回有效响应，暂时无法完成这次工具调用，请稍后重试。"
+        return ""
 
     async def _call_forced_tool_once(
         self,
@@ -153,8 +153,12 @@ class AIAssistantToolRuntimeMixin(ToolOrchestrationMixin):
         # DeepSeek 的强制函数选择只支持非思考模式。
         request_params["extra_body"] = {"thinking": {"type": "disabled"}}
 
+        from .tool_catalog import NAV_TOOL_NAMES, catalog_state
+
+        if tool_name not in NAV_TOOL_NAMES:
+            catalog_state(context)["loaded"].add(tool_name)
         mcp_tools = await self._get_mcp_tools_schema_for_request(context)
-        schema_context = dict(context)
+        schema_context = dict(context, _required_tool=tool_name)
         if mcp_tools:
             schema_context["mcp_tools_schema"] = mcp_tools
         tools = self._get_openai_tools_schema(
@@ -162,10 +166,18 @@ class AIAssistantToolRuntimeMixin(ToolOrchestrationMixin):
             tools_enable=True,
             context=schema_context,
         )
+        # 强制路由使用浅拷贝 context，把目录/可用性状态同步回原 context，避免下一轮用到过期目录。
+        for key in ("_tool_catalog", "_tool_catalog_available", "_tool_catalog_descriptions"):
+            if key in schema_context:
+                context[key] = schema_context[key]
+        self._apply_effective_tool_prompt(request_messages, tools)
         if not tools:
-            return "当前未加载可用工具，无法强制工具调用。"
+            return ""
 
         request_params["tools"] = tools
+        request_params["messages"] = self._append_tool_catalog_prompt(
+            request_messages, schema_context,
+        )
         request_params["tool_choice"] = {
             "type": "function",
             "function": {"name": tool_name},

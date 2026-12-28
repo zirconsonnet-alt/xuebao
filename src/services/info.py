@@ -15,6 +15,11 @@ from src.support.group import GroupContext, run_flow
 
 from .base import BaseService, config_property, service_action
 
+def _source_bot(kwargs):
+    self_id = kwargs.get("self_id")
+    return nonebot.get_bot(str(self_id)) if self_id else nonebot.get_bot()
+
+
 class InfoService(BaseService):
     service_type = Services.Info
     default_config = {"enabled": True}
@@ -28,7 +33,7 @@ class InfoService(BaseService):
         if not group_id:
             return {"success": False, "message": "无法获取群ID"}
         try:
-            info = await nonebot.get_bot().get_group_info(group_id=group_id)
+            info = await _source_bot(kwargs).get_group_info(group_id=group_id)
             data = {
                 "群号": info.get("group_id"),
                 "群名称": info.get("group_name"),
@@ -51,9 +56,10 @@ class InfoService(BaseService):
             return {"success": False, "message": "无法获取群ID"}
         limit = kwargs.get("limit") or 10
         try:
-            members = await nonebot.get_bot().get_group_member_list(group_id=group_id)
-            members.sort(key=lambda item: item.get("last_sent_time", 0), reverse=True)
-            members = members[:limit]
+            all_members = await _source_bot(kwargs).get_group_member_list(group_id=group_id)
+            total = len(all_members)
+            all_members.sort(key=lambda item: item.get("last_sent_time", 0), reverse=True)
+            members = all_members[:limit]
             result = []
             for member in members:
                 result.append(
@@ -65,7 +71,8 @@ class InfoService(BaseService):
                         "最后发言": datetime.fromtimestamp(member.get("last_sent_time", 0)).strftime("%Y-%m-%d %H:%M"),
                     }
                 )
-            return {"success": True, "message": "执行成功", "data": {"成员列表": result, "总人数": len(members)}}
+            return {"success": True, "message": "执行成功",
+                    "data": {"成员列表": result, "返回人数": len(result), "总人数": total}}
         except Exception as exc:
             return {"success": False, "message": str(exc)}
 
@@ -79,7 +86,8 @@ class InfoService(BaseService):
     async def get_user_info_core(self, user_id: int, group_id: int, **kwargs) -> Dict[str, Any]:
         if not user_id:
             return {"success": False, "message": "无法获取用户ID"}
-        bot = nonebot.get_bot()
+        bot = _source_bot(kwargs)
+        user_id = kwargs.get("target_user_id") or user_id
         data: Dict[str, Any] = {}
         errors = []
 
@@ -134,7 +142,7 @@ class InfoService(BaseService):
             return {"success": False, "message": "无法获取群ID"}
         honor_type = kwargs.get("type", "all")
         try:
-            info = await nonebot.get_bot().get_group_honor_info(group_id=group_id, type=honor_type)
+            info = await _source_bot(kwargs).get_group_honor_info(group_id=group_id, type=honor_type)
             result = {"群号": info.get("group_id")}
             if info.get("current_talkative"):
                 talkative = info["current_talkative"]

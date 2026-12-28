@@ -22,26 +22,55 @@ _AUDIO2MIDI_AVAILABLE: Optional[bool] = None
 _AUDIO2MIDI_IMPORT_ERROR = ""
 
 
+def _basic_pitch_model_path() -> Path:
+    return Path(__file__).resolve().parent / "_audio2midi" / "nmp.pth"
+
+
+_AUDIO2MIDI_LOAD_LOCK = threading.RLock()
+
+
 def _load_audio2midi_classes() -> None:
     global _AUDIO2MIDI_AVAILABLE, _AUDIO2MIDI_IMPORT_ERROR
     global _BasicPitchClass, _NormalPitchDetectorClass
 
-    if _AUDIO2MIDI_AVAILABLE is not None:
-        return
+    with _AUDIO2MIDI_LOAD_LOCK:
+        if _AUDIO2MIDI_AVAILABLE is not None:
+            return
 
-    try:
-        from audio2midi.basic_pitch_pitch_detector import BasicPitch
-        from audio2midi.librosa_pitch_detector import Normal_Pitch_Det
+        errors = []
+        try:
+            from audio2midi.librosa_pitch_detector import Normal_Pitch_Det
 
-        _BasicPitchClass = BasicPitch
-        _NormalPitchDetectorClass = Normal_Pitch_Det
-        _AUDIO2MIDI_AVAILABLE = True
-        _AUDIO2MIDI_IMPORT_ERROR = ""
-    except Exception as exc:
-        _BasicPitchClass = None
-        _NormalPitchDetectorClass = None
-        _AUDIO2MIDI_AVAILABLE = False
-        _AUDIO2MIDI_IMPORT_ERROR = str(exc)
+            _NormalPitchDetectorClass = Normal_Pitch_Det
+        except Exception as exc:
+            _NormalPitchDetectorClass = None
+            errors.append(f"librosa: {exc}")
+
+        # BasicPitch 包在导入时就会执行 hf_hub_download(...)；这里只允许使用随镜像打包的
+        # 本地权重，缺少权重时直接报错，不在运行期尝试访问 HuggingFace。
+        try:
+            local_model = _basic_pitch_model_path()
+            if not local_model.is_file():
+                raise FileNotFoundError(f"缺少 BasicPitch 本地权重：{local_model.name}")
+            import huggingface_hub
+
+            original_download = huggingface_hub.hf_hub_download
+
+            def _local_model_download(*args, **kwargs):
+                return str(local_model)
+
+            huggingface_hub.hf_hub_download = _local_model_download
+            try:
+                from audio2midi.basic_pitch_pitch_detector import BasicPitch
+            finally:
+                huggingface_hub.hf_hub_download = original_download
+            _BasicPitchClass = BasicPitch
+        except Exception as exc:
+            _BasicPitchClass = None
+            errors.append(f"basic_pitch: {exc}")
+
+        _AUDIO2MIDI_AVAILABLE = _NormalPitchDetectorClass is not None
+        _AUDIO2MIDI_IMPORT_ERROR = "；".join(errors)
 
 
 _AUDIO_URL_RE = re.compile(
@@ -93,7 +122,7 @@ class Audio2MidiService(BaseService):
     @classmethod
     def _ensure_audio2midi_available(cls) -> None:
         _load_audio2midi_classes()
-        if not _AUDIO2MIDI_AVAILABLE or _BasicPitchClass is None or _NormalPitchDetectorClass is None:
+        if not _AUDIO2MIDI_AVAILABLE or _NormalPitchDetectorClass is None:
             raise RuntimeError(cls._get_dependency_error_message())
 
     @classmethod
@@ -105,7 +134,12 @@ class Audio2MidiService(BaseService):
         with cls._basic_pitch_lock:
             if cls._basic_pitch_detector is not None:
                 return cls._basic_pitch_detector
-            detector = _BasicPitchClass()
+            if _BasicPitchClass is None:
+                raise RuntimeError(_AUDIO2MIDI_IMPORT_ERROR or "BasicPitch 不可用")
+            model_path = _basic_pitch_model_path()
+            if not model_path.is_file():
+                raise RuntimeError(f"缺少 BasicPitch 本地权重：{model_path.name}")
+            detector = _BasicPitchClass(str(model_path))
             cls._basic_pitch_detector = detector
             cls._basic_pitch_init_error = None
             return detector
@@ -422,7 +456,7 @@ class Audio2MidiService(BaseService):
         threshold: float = 0.1,
     ) -> dict[str, Any]:
         try:
-            self._ensure_audio2midi_available()
+            await asyncio.to_thread(self._ensure_audio2midi_available)
         except RuntimeError as exc:
             return {"success": False, "message": str(exc)}
 
@@ -496,8 +530,9 @@ class Audio2MidiService(BaseService):
     @ai_tool(
         name="audio2midi_transcribe",
         desc=(
-            "将音频扒成 MIDI 并上传到群文件。优先用于用户明确要求扒谱、转 MIDI、生成 midi 文件的场景。"
+            "将音频扒成 MIDI 并上传到群文件。用户说扒谱、转 MIDI、生成 midi 文件、把这首歌/刚才的音乐/钢琴曲扒下来时调用。"
             "如果用户没有给音频直链，可以不传 source_url，工具会优先尝试当前回复消息里的音频或用户最近上传的音频文件。"
+            "点歌工具返回的歌曲 url 也可以作为 source_url 传入。"
         ),
         parameters={
             "type": "object",
@@ -505,10 +540,6 @@ class Audio2MidiService(BaseService):
                 "source_url": {
                     "type": "string",
                     "description": "音频直链，可选；如果没有则尝试从回复消息或最近上传文件中解析",
-                },
-                "reply_message_id": {
-                    "type": "integer",
-                    "description": "被回复消息的 message_id，可选",
                 },
                 "tempo_bpm": {
                     "type": "integer",
@@ -519,7 +550,7 @@ class Audio2MidiService(BaseService):
             "required": [],
         },
         category="audio2midi",
-        triggers=["扒谱", "转MIDI", "生成MIDI", "音频转MIDI"],
+        triggers=["扒谱", "扒下来", "扒一下", "扒出来", "扒成", "转MIDI", "转成MIDI", "生成MIDI", "音频转MIDI"],
     )
     async def transcribe_tool(
         self,

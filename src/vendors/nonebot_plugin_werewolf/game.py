@@ -1,8 +1,9 @@
 import asyncio
 import nonebot
+import random
+import uuid
 from typing import Optional
 from functools import partial
-from contextlib import suppress
 from arclet.alconna import Arparma, Alconna
 from nonebot.internal.matcher import Matcher
 from nonebot.internal.rule import Rule
@@ -11,15 +12,36 @@ from nonebot_plugin_alconna import on_alconna
 from nonebot.adapters.onebot.v11 import MessageEvent, PrivateMessageEvent, GroupMessageEvent
 from transitions.extensions.asyncio import AsyncMachine, AsyncState
 from .ai_players import AIPlayers
+from .achievements import format_new_achievements, settle_achievements
 from .game_mode import GameMode
 from .handler import FormalHandler
 from .player_manager import PlayerManager
 from .player_registry import PlayerRegistry
 from .player import PlayerDatabase, WhiteWolf, Rider
+from .scoring import format_scoreboard, score_game
 from .tool import wait_for, is_valid_name, wait_for_condition
 from .transmitter import Transmitter
-from .enum import Role, Phase, data_dir, MessageType, Kind, role_emojis
+from .enum import Role, Phase, Mode, data_dir, MessageType, Kind, role_emojis
 from .presets import werewolf_guide, player_guide
+from src.support.points import format_points_insufficient_message
+from src.support.economy_rewards import award_game_win
+from src.services.game_records import save_game_settlement
+
+
+AI_PLAYER_NAMES = (
+    '马勒', '勃拉姆斯', '贝多芬', '莫扎特', '舒伯特',
+    '舒曼', '瓦格纳', '门德尔松', '柴可夫斯基',
+    '李斯特', '肖邦', '巴赫', '维瓦尔第', '亨德尔',
+    '肖斯塔科维奇', '拉赫玛尼诺夫', '海顿',
+)
+
+
+class WerewolfAIModelUnavailable(Exception):
+    def __init__(self, reason):
+        self.reason = str(reason or '服务不可用')
+
+    def __str__(self):
+        return f'AI 模型服务不可用（{self.reason}），本局已终止。'
 
 
 class StateMachine:
@@ -63,8 +85,12 @@ class StateMachine:
         self.transmitter = transmitter
         self.winner = None
         self.special_state = False
+        self.election_candidates = []
         self.active_matchers = set()
         self.ai_task = None
+        self.reward_event_id = (
+            f'werewolf:{player_manager.group_id}:{uuid.uuid4().hex}'
+        )
         self.machine = AsyncMachine(
             model=self,
             states=StateMachine.states,
@@ -149,56 +175,130 @@ class StateMachine:
         await self.player_manager.refresh()
 
     async def begin_before_election(self):
-        await self.transmitter.send(f"🙋🏻‍♀️ 游戏开始，请需要竞选警长的玩家发送消息“举手”！不竞选的玩家可以发送“弃权”。")
+        self.election_candidates = []
+        for player in self.player_manager.player_list:
+            await self.transmitter.ban(player.id, 300)
         await self.player_manager.set_players_able_to_act(
             players=self.player_manager.player_list,
             phase=Phase.BEFORE_ELECTION
         )
+        for player in self.player_manager.players_able_to_act:
+            if not player.is_ai:
+                await player.send(
+                    "🙋 是否参加警长竞选？\n"
+                    "请在30秒内私聊回复：\n"
+                    "- 举手\n"
+                    "- 弃权\n\n"
+                    "警长竞选期间群内禁言。"
+                )
         logger.info("等待玩家竞选")
         act = self.action_matcher(block=True)
         act.append_handler(FormalHandler.handler(self.player_manager, Phase.BEFORE_ELECTION))
-        await self.wait_and_notify(
-            wait_time1=30,
-            wait_time2=0,
-            timeout_callback=partial(self.skip_rest_players, Phase.BEFORE_ELECTION),
-            message_type=MessageType.GROUP_MESSAGE
-        )
-        self.release_matcher(act)
-
-    async def begin_election(self):
-        if not [player for player in self.player_manager.player_list if not player.can_act(Phase.ELECTION)]:
+        try:
+            await self.transmitter.send(
+                "🙋 警长竞选报名开始，群内暂时禁言。请在30秒内私聊雪豹回复「举手」或「弃权」。"
+            )
+            await self.wait_and_notify(
+                wait_time1=25,
+                wait_time2=5,
+                message="⏳ 上警确认仅剩5秒，请私聊回复。",
+                timeout_callback=self.finish_election_signup_timeout,
+                message_type=MessageType.PRIVATE_MESSAGE,
+            )
+        finally:
+            self.release_matcher(act)
+        self.election_candidates = [
+            player for player in self.player_manager.player_list
+            if player._is_police
+        ]
+        if not self.election_candidates:
+            await self.transmitter.send("🙅 本局没有玩家上警，警长空缺。")
+            for player in self.player_manager.player_list:
+                await self.transmitter.ban(player.id, 0)
             return
         await self.transmitter.send(
-            f"📮 请未举手的玩家发送“我投xxx”选举警长！"
+            "👮 警长候选名单\n"
+            + "\n".join(
+                f"• {player.display_name}"
+                for player in self.election_candidates
+            )
         )
+
+    async def begin_election(self):
+        eligible_voters = [
+            player for player in self.player_manager.player_list
+            if player.can_act(Phase.ELECTION)
+        ]
+        if not self.election_candidates:
+            return
+        if not eligible_voters:
+            await self.transmitter.send("🧑‍⚖️ 没有可投票的警长选民，警长空缺。")
+            for player in self.player_manager.player_list:
+                await self.transmitter.ban(player.id, 0)
+            return
         await self.player_manager.set_players_able_to_act(
-            players=self.player_manager.player_list,
+            players=eligible_voters,
             phase=Phase.ELECTION
         )
-        logger.info("等待玩家投票")
+        for player in self.player_manager.players_able_to_act:
+            if not player.is_ai:
+                await player.send(
+                    "🗳️ 警长投票开始\n"
+                    "候选名单：\n"
+                    + "\n".join(
+                        f"• {candidate.display_name}"
+                        for candidate in self.election_candidates
+                    )
+                    + "\n请在30秒内私聊回复：\n"
+                    "- 我投 玩家序号/玩家名\n"
+                    "- 弃权\n\n"
+                    "投票期间群内禁言。"
+                )
+        logger.info("等待警长投票")
         act = self.action_matcher(block=True)
         act.append_handler(FormalHandler.handler(self.player_manager, Phase.ELECTION))
-        await self.wait_and_notify(
-            wait_time1=25,
-            wait_time2=5,
-            message="❗ 投票时间仅剩5秒，请尽快完成投票！",
-            timeout_callback=partial(self.skip_rest_players, Phase.ELECTION),
-            message_type=MessageType.GROUP_MESSAGE
-        )
-        self.release_matcher(act)
+        try:
+            await self.transmitter.send(
+                "🗳️ 警长投票开始，群内暂时禁言。未上警的玩家请在30秒内私聊雪豹投票或弃权。"
+            )
+            await self.wait_and_notify(
+                wait_time1=25,
+                wait_time2=5,
+                message="⏳ 警长投票仅剩5秒，请私聊完成。",
+                timeout_callback=self.finish_election_vote_timeout,
+                message_type=MessageType.PRIVATE_MESSAGE,
+            )
+        finally:
+            self.release_matcher(act)
+            for player in self.player_manager.player_list:
+                await self.transmitter.ban(player.id, 0)
         await self.player_manager.end_vote_at_election()
+
+    async def finish_election_signup_timeout(self):
+        for player in list(self.player_manager.players_able_to_act):
+            player.set_handled(True)
+
+    async def finish_election_vote_timeout(self):
+        for player in list(self.player_manager.players_able_to_act):
+            player.set_handled(True)
 
     async def begin_morning(self):
         self.day_account += 1
+        self.player_manager.round_number = self.day_account
         await self.transmitter.send(
             f"------🙀🙀🙀第{self.day_account}天🙀🙀🙀------\n"
-            f"{self.player_manager.alive_players()}\n"
             f"🎙️ 每位玩家有60秒时间进行发言。"
         )
+        await self.transmitter.send(self.player_manager.alive_players())
         await self.transmitter.play_music(f'第{self.day_account}天', 'morning.wav')
-        for player in list(self.player_manager.player_list):
-            if player.dead:
-                continue
+        speech_order = self._morning_speech_order()
+        self.player_manager.set_speech_order(speech_order)
+        if self.game_mode.game_mode == Mode.STANDARD:
+            await self.transmitter.send(
+                '📣 今日发言顺序：\n'
+                + self.player_manager.format_day_speech_order(speech_order)
+            )
+        for player in speech_order:
             await self.player_manager.set_players_able_to_act(
                 players=[player],
                 phase=Phase.MORNING
@@ -213,43 +313,87 @@ class StateMachine:
                 message_type=MessageType.GROUP_MESSAGE
             )
             self.release_matcher(act)
+            self.player_manager.mark_speech_spoken(player)
             white_wolves = self.player_manager.player_dict.get(Role.WHITE_WOLF, [])
             if white_wolves:
                 white_wolf = white_wolves[0]
                 if isinstance(white_wolf, WhiteWolf) and white_wolf.have_exploded:
                     self.special_state = True
+                    await self.resolve_sheriff_transfer()
                     return
             riders = self.player_manager.player_dict.get(Role.RIDER, [])
             if riders:
                 if any(isinstance(rider, Rider) and rider.have_found_wolf for rider in riders):
                     self.special_state = True
+                    await self.resolve_sheriff_transfer()
                     return
+        await self.resolve_sheriff_transfer()
+
+    def _morning_speech_order(self):
+        alive = [player for player in self.player_manager.all_players if not player.dead]
+        if self.game_mode.game_mode != Mode.STANDARD:
+            return alive
+        chief = next((player for player in alive if player._is_chief), None)
+        regular = [player for player in alive if player is not chief]
+        if not regular:
+            return [chief] if chief else []
+        direction = random.choice((1, -1))
+        start = random.choice(regular)
+        stable_seats = list(self.player_manager.all_players)
+        start_index = stable_seats.index(start)
+        ordered = []
+        for offset in range(len(stable_seats)):
+            candidate = stable_seats[(start_index + direction * offset) % len(stable_seats)]
+            if candidate in regular and candidate not in ordered:
+                ordered.append(candidate)
+            if len(ordered) == len(regular):
+                break
+        if chief:
+            ordered.append(chief)
+        return ordered
 
     async def begin_day(self):
         await asyncio.sleep(1)
-        self.day_account += 1
+        self.player_manager.round_number = self.day_account
         for p in self.player_manager.player_list:
-            await self.transmitter.ban(p.id, 0)
-        await self.transmitter.send(
-            f"{self.player_manager.alive_players()}\n"
-            f"📮 请在60秒内完成投票。发送“我投”并指定目标玩家即可投票，您也可以发送“弃权”。"
-        )
+            await self.transmitter.ban(p.id, 300)
         await self.player_manager.set_players_able_to_act(
             players=self.player_manager.player_list,
             phase=Phase.DAY
         )
+        for player in self.player_manager.players_able_to_act:
+            if not player.is_ai:
+                await player.send(
+                    "🗳️ 今日投票已开始\n"
+                    "请在60秒内私聊回复：\n"
+                    "- 我投 玩家序号\n"
+                    "- 我投 玩家名\n"
+                    "- 弃权\n\n"
+                    "投票期间群内禁言，结束后统一公布票型。"
+                )
         logger.info("等待玩家投票")
         act = self.action_matcher(block=True)
         act.append_handler(FormalHandler.handler(self.player_manager, Phase.DAY))
-        await self.wait_and_notify(
-            wait_time1=50,
-            wait_time2=10,
-            message="投票时间仅剩10秒，请尽快完成投票！",
-            timeout_callback=partial(self.skip_rest_players, Phase.DAY),
-            message_type=MessageType.GROUP_MESSAGE
-        )
-        self.release_matcher(act)
+        try:
+            await self.transmitter.send(
+                "🗳️ 放逐投票开始，群内暂时禁言。请存活玩家在60秒内私聊雪豹投票或弃权。"
+            )
+            await self.wait_and_notify(
+                wait_time1=50,
+                wait_time2=10,
+                message="⏳ 投票时间仅剩10秒，请私聊完成投票。",
+                timeout_callback=self.finish_day_vote_timeout,
+                message_type=MessageType.PRIVATE_MESSAGE
+            )
+        finally:
+            self.release_matcher(act)
+            for p in self.player_manager.player_list:
+                await self.transmitter.ban(p.id, 0)
         await self.player_manager.end_vote_at_day()
+
+    async def finish_day_vote_timeout(self):
+        for player in list(self.player_manager.players_able_to_act):
+            player.set_handled(True)
 
     async def begin_dusk(self):
         await self.transmitter.send("🌅 黄昏时刻")
@@ -278,6 +422,7 @@ class StateMachine:
             self.release_matcher(act)
 
         await self.resolve_hunter_shots(Phase.DUSK)
+        await self.resolve_sheriff_transfer()
 
     async def resolve_hunter_shots(self, phase):
         # 逐枪结算；新中枪的猎人加入后续行动，整条链结束前不检查胜负。
@@ -295,9 +440,100 @@ class StateMachine:
             finally:
                 self.release_matcher(act)
 
+    async def resolve_sheriff_transfer(self):
+        """警长死亡后移交或销毁警徽；死讯已经公布后才调用。"""
+        if not self.game_mode.has_sheriff:
+            return
+        sheriff = next(
+            (player for player in self.player_manager.all_players if player._is_chief),
+            None,
+        )
+        if sheriff is None or not sheriff.dead:
+            return
+
+        candidates = [
+            player for player in self.player_manager.all_players
+            if not player.dead and player is not sheriff
+        ]
+        await self.transmitter.send(
+            f"👑 警长{sheriff.display_name}已出局，进入警徽移交阶段。"
+        )
+        target = None
+        if candidates:
+            if sheriff.is_ai and self.player_manager.ai_players:
+                target = await self.player_manager.ai_players.choose_sheriff_transfer(
+                    sheriff,
+                    self.player_manager,
+                )
+            else:
+                # 夜间阶段可能仍在禁言，先解除警长禁言；同时私下发送明确操作说明。
+                await self.transmitter.ban(sheriff.id, 0)
+                await self.transmitter.send(
+                    f'👑 请警长{sheriff.display_name}在20秒内发送“移交 玩家序号/玩家名”，'
+                    '或发送“销毁”；超时自动销毁。'
+                )
+                await sheriff.send(
+                    '👑 你已出局，请选择警徽移交目标：\n'
+                    '- 发送“移交 玩家序号”或“移交 玩家名”\n'
+                    '- 发送“销毁”放弃警徽\n'
+                    '20秒未操作或目标无效，警徽将自动销毁。'
+                )
+                response = await wait_for(
+                    20,
+                    user_id=sheriff.id,
+                )
+                if response:
+                    text = str(response).strip()
+                    if text not in {'销毁', '放弃', 'SKIP', '跳过'}:
+                        for prefix in ('移交给', '移交', '交给', '给'):
+                            if text.startswith(prefix):
+                                text = text[len(prefix):].strip()
+                                break
+                        try:
+                            candidate = self.player_manager.get_target_player(text)
+                        except Exception:
+                            candidate = None
+                        if candidate in candidates:
+                            target = candidate
+                        else:
+                            await self.transmitter.send(
+                                '❌ 警徽移交目标无效，警徽将销毁。'
+                            )
+
+        sheriff.set_chief(False)
+        if target is not None:
+            target.set_chief(True)
+            await self.transmitter.send(
+                f"👑 {sheriff.display_name}将警徽移交给{target.display_name}，"
+                f"新警长立即获得1.5票和末位发言权。"
+            )
+        else:
+            await self.transmitter.send(
+                '👑 警徽已销毁，本局不再有警长。'
+            )
+
     async def begin_night(self):
         self.player_manager.night_number += 1
-        await self.transmitter.send("🌙 夜幕降临")
+        await self.transmitter.send("🌙 夜幕降临，请留意雪豹的私聊，收到提示后在私聊中操作。")
+        progress = asyncio.create_task(self._notify_night_progress())
+        try:
+            await self._run_night_actions()
+        finally:
+            progress.cancel()
+            await asyncio.gather(progress, return_exceptions=True)
+
+    async def _notify_night_progress(self):
+        # 按整夜计时，不让群消息的发送时机暴露角色切换或技能触发。
+        loop = asyncio.get_running_loop()
+        next_notice = loop.time() + 60
+        while self.is_running:
+            await asyncio.sleep(next_notice - loop.time())
+            if not self.is_running:
+                return
+            await self.transmitter.send("🌙 夜间行动仍在进行，请留意私聊，等待天亮。")
+            next_notice += 60
+
+    async def _run_night_actions(self):
         await self.transmitter.play_music('夜幕降临', 'mellohi.wav')
         for p in self.player_manager.player_list:
             await self.transmitter.ban(p.id, 300)
@@ -317,7 +553,6 @@ class StateMachine:
             )
             if not self.player_manager.players_able_to_act:
                 continue
-            await self.transmitter.send(f"{role_emojis[role]} 请职业为{role.value}的玩家及时操作！")
             act = self.action_matcher(block=False)
             act.append_handler(FormalHandler.handler(self.player_manager, Phase.NIGHT))
             await self.wait_and_notify(
@@ -334,7 +569,7 @@ class StateMachine:
     async def begin_dawn(self):
         if victims := [p for p in self.player_manager.player_list if p.dead]:
             await self.transmitter.send(
-                f"😿 昨晚{'，'.join(victim.name for victim in victims)}遇害了。"
+                f"😿 昨晚{'，'.join(victim.display_name for victim in victims)}遇害了。"
             )
             if self.day_account == 0:
                 for player in victims:
@@ -354,47 +589,212 @@ class StateMachine:
                     self.release_matcher(act)
         else:
             await self.transmitter.send(f"🙏🏻 昨晚是一个平安夜！")
+        await self.resolve_sheriff_transfer()
 
     async def begin_end(self):
+        scoring_winners = []
+        scoring_results = []
         if self.winner == "None":
-            await self.transmitter.send('😿 无人取得胜利...')
+            scoring_results = score_game(self.player_manager, [])
+            achievement_unlocks = settle_achievements(
+                self.player_manager,
+                [],
+                mode=self.game_mode.game_mode.value,
+                game_id=self.reward_event_id,
+            )
+            await self.transmitter.send(
+                '😿 无人取得胜利...\n\n'
+                + format_scoreboard(scoring_results)
+                + (
+                    '\n\n' + format_new_achievements(achievement_unlocks)
+                    if achievement_unlocks else ''
+                )
+            )
         werewolves = [player for player in self.player_manager.all_players if player.kind == Kind.WEREWOLF]
         villagers = [player for player in self.player_manager.all_players if player.kind == Kind.VILLAGER]
         cupids = [player for player in self.player_manager.all_players if player.kind == Kind.CUPID]
         if self.winner == Kind.WEREWOLF:
+            scoring_winners = werewolves
+            scoring_results = score_game(self.player_manager, scoring_winners)
+            achievement_unlocks = settle_achievements(
+                self.player_manager,
+                scoring_winners,
+                mode=self.game_mode.game_mode.value,
+                game_id=self.reward_event_id,
+            )
             await self.transmitter.send(f'🥷 {self.winner.value}取得了胜利😈')
-            await self.game_result(werewolves, villagers + cupids)
+            await self.game_result(
+                werewolves,
+                villagers + cupids,
+                scores=scoring_results,
+                achievement_unlocks=achievement_unlocks,
+            )
             await self.transmitter.play_music(f'{Role.WEREWOLF.value}胜利', 'mw3.wav')
         elif self.winner == Kind.VILLAGER:
+            scoring_winners = villagers
+            scoring_results = score_game(self.player_manager, scoring_winners)
+            achievement_unlocks = settle_achievements(
+                self.player_manager,
+                scoring_winners,
+                mode=self.game_mode.game_mode.value,
+                game_id=self.reward_event_id,
+            )
             await self.transmitter.send(f'🐆 {self.winner.value}取得了胜利😸')
-            await self.game_result(villagers, werewolves + cupids)
+            await self.game_result(
+                villagers,
+                werewolves + cupids,
+                scores=scoring_results,
+                achievement_unlocks=achievement_unlocks,
+            )
             await self.transmitter.play_music(f'{Role.VILLAGER.value}胜利', 'promise.wav')
         elif self.winner == Kind.CUPID:
-            await self.transmitter.send(f'{'，'.join(player.name for player in villagers)}取得了胜利😸')
-            await self.game_result(cupids, werewolves + villagers)
+            scoring_winners = cupids
+            scoring_results = score_game(self.player_manager, scoring_winners)
+            achievement_unlocks = settle_achievements(
+                self.player_manager,
+                scoring_winners,
+                mode=self.game_mode.game_mode.value,
+                game_id=self.reward_event_id,
+            )
+            await self.transmitter.send(
+                f"{'，'.join(player.display_name for player in villagers)}取得了胜利😸"
+            )
+            await self.game_result(
+                cupids,
+                werewolves + villagers,
+                scores=scoring_results,
+                achievement_unlocks=achievement_unlocks,
+            )
+        if self.player_manager.ai_players and self.winner not in (None, 'None'):
+            try:
+                await self.player_manager.ai_players.send_post_game_comments(
+                    self.transmitter,
+                    self.winner.value if hasattr(self.winner, 'value') else str(self.winner),
+                    manager=self.player_manager,
+                )
+            except Exception as exc:
+                logger.warning(f'AI 赛后感想生成失败：{type(exc).__name__}')
         logger.info("游戏已结束")
         for p in self.player_manager.all_players:
             await self.transmitter.ban(p.id, 0)
             await self.transmitter.set_name(p.id, p.group_name)
             print(p.group_name)
         await self.transmitter.send("🕹️ 游戏已结束！再来一局？")
+        self.settled = True
 
-    async def game_result(self, winners, losers):
+    async def game_result(
+        self,
+        winners,
+        losers,
+        scores=None,
+        achievement_unlocks=None,
+    ):
         player_db = PlayerDatabase(data_dir)
         winner_message = "📈游戏结算：\n\n😼 胜利者：\n"
-        winner_message += '\n'.join(f"{player.name}（{player.role.value}）" for player in winners) + "\n"
+        winner_message += '\n'.join(
+            f"{player.display_name}"
+            f"（{role_emojis[player.role]} {player.role.value}）"
+            for player in winners
+        ) + "\n"
         loser_message = "\n😿 失败者：\n"
-        loser_message += '\n'.join(f"{player.name}（{player.role.value}）" for player in losers)
-        await self.transmitter.send(winner_message + loser_message)
+        loser_message += '\n'.join(
+            f"{player.display_name}"
+            f"（{role_emojis[player.role]} {player.role.value}）"
+            for player in losers
+        )
+        settlement_message = winner_message + loser_message
+        if scores:
+            settlement_message += "\n\n" + format_scoreboard(scores)
+        achievement_message = format_new_achievements(
+            achievement_unlocks or [],
+            {
+                player.id: player.display_name
+                for player in self.player_manager.all_players
+            },
+        )
+        if achievement_message:
+            settlement_message += "\n\n" + achievement_message
+        await self.transmitter.send(settlement_message)
         for player in winners:
             if player.is_ai:
                 continue
+            try:
+                bot_id = str(getattr(nonebot.get_bot(), 'self_id', 'default'))
+            except Exception:
+                bot_id = 'default'
+            award_game_win(
+                bot_id=bot_id,
+                group_id=self.player_manager.group_id,
+                user_id=player.id,
+                game='werewolf',
+                event_id=self.reward_event_id,
+            )
             player_db.update_player_stats(player.id, wins=1, losses=0)
         for player in losers:
             if player.is_ai:
                 continue
             player_db.update_player_stats(player.id, wins=0, losses=1)
         player_db.finalize_game()
+        try:
+            bot_id = str(getattr(nonebot.get_bot(), 'self_id', 'default'))
+        except Exception:
+            bot_id = 'default'
+        details = {
+            'mode': self.game_mode.game_mode.value,
+            'players': self.game_mode.num_players,
+            'scores': [
+                {
+                    'user_id': int(item.player.id),
+                    'name': item.player.name,
+                    'seat': int(getattr(item.player, 'seat', 0) or 0),
+                    'role': item.player.role.value,
+                    'score': item.score,
+                    'positive_tags': item.positive_tags,
+                    'negative_tags': item.negative_tags,
+                }
+                for item in (scores or [])
+            ],
+        }
+        ai_players = getattr(self.player_manager, 'ai_players', None)
+        context = getattr(ai_players, 'context', None)
+        if context is not None:
+            try:
+                from .replay import build_replay, public_report
+                details['replay'] = public_report(build_replay(context, self.player_manager))
+            except Exception as exc:
+                logger.warning(f'狼人杀脱敏回放生成失败：{type(exc).__name__}')
+        try:
+            save_game_settlement(
+                bot_id=bot_id,
+                group_id=self.player_manager.group_id,
+                game='werewolf',
+                record_id=self.reward_event_id,
+                participants=[
+                    {
+                        'user_id': int(player.id),
+                        'name': player.name,
+                        'seat': int(getattr(player, 'seat', 0) or 0),
+                        'role': player.role.value,
+                        'camp': player.kind.value,
+                        'is_ai': bool(player.is_ai),
+                        'dead': bool(player.dead),
+                        'winner': player in winners,
+                    }
+                    for player in self.player_manager.all_players
+                ],
+                result={
+                    'winner': self.winner.value if hasattr(self.winner, 'value') else str(self.winner),
+                    'winners': [player.name for player in winners],
+                    'losers': [player.name for player in losers],
+                },
+                key_events=[
+                    f'第{self.day_account}天结束',
+                    f'最终阵营：{self.winner.value if hasattr(self.winner, "value") else self.winner}',
+                ],
+                details=details,
+            )
+        except Exception as exc:
+            logger.warning(f'狼人杀结算记录保存失败：{type(exc).__name__}')
 
     def check_game_end(self):
         print('正在检查游戏是否结束')
@@ -434,6 +834,10 @@ class StateMachine:
             if is_timeout:
                 if message:
                     if message_type == MessageType.PRIVATE_MESSAGE:
+                        if phase in (Phase.BEFORE_ELECTION, Phase.ELECTION, Phase.DAY) and any(
+                            not player.is_ai for player in self.player_manager.players_able_to_act
+                        ):
+                            await self.transmitter.send(message)
                         for player in self.player_manager.players_able_to_act:
                             await player.send(message)
                     elif message_type == MessageType.GROUP_MESSAGE:
@@ -446,15 +850,23 @@ class StateMachine:
                     await timeout_callback()
         finally:
             await self.stop_ai_turn()
+        if ai_players and ai_players.provider_blocked_reason:
+            raise WerewolfAIModelUnavailable(ai_players.provider_blocked_reason)
         if ai_players and phase != Phase.NIGHT:
             await ai_players.report_failures(self.transmitter)
 
     async def stop_ai_turn(self):
-        if self.ai_task:
-            self.ai_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.ai_task
-            self.ai_task = None
+        task = self.ai_task
+        self.ai_task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.warning(f'AI 回合任务异常结束：{type(exc).__name__}')
 
     def action_matcher(self, *, block):
         matcher = on_message(rule=command_checker(self.player_manager), block=block)
@@ -478,7 +890,14 @@ class StateMachine:
                 'get_target_players': self.player_manager.get_target_players,
                 'get_chat_room': lambda: self.player_manager.chat_room
             }
-            await player.handle_command('SKIP', phase, funcs)
+            try:
+                await player.handle_command('SKIP', phase, funcs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # 平台异常或角色没有跳过入口时，至少释放本阶段等待，不能继续空等。
+                logger.warning(f'{player.name}跳过失败：{type(exc).__name__}')
+                player.set_handled(True)
 
 
 # 游戏整体类
@@ -494,6 +913,12 @@ class Game:
         self.player_help_matcher: Optional[Matcher] = None
         self.matchers = set()
         self.ai_players = AIPlayers(ai_complete) if ai_complete is not None else None
+        self.points_db = None
+        self.payer_id = 0
+        self.game_request_id = None
+        self.ai_assist_charge_key = None
+        self.ai_assist_charged = 0
+        self.settled = False
 
     # 玩家开始参与游戏
     async def join_game(self, game_mode, group_id):
@@ -517,11 +942,27 @@ class Game:
         await self.transmitter.send(self.player_manager.alive_players())
 
     async def setup_join_handlers(self, group_id, player_info_list, is_joining, game_mode):
-        join = self.track_matcher(on_alconna(Alconna(r're:我要参加\s*(?:[\u3001、，;:]*\s*我是\s*(?P<name>[^\s]+))?'), rule=group_checker(group_id)))
-        join.append_handler(self.join_handler(player_info_list, group_id, is_joining, game_mode))
-        join_close = self.track_matcher(on_alconna(Alconna(r're:参与结束'), rule=group_checker(group_id)))
-        join_close.append_handler(lambda: is_joining.update({'is_joining': False}))
-        return join, join_close
+        join = None
+        join_close = None
+        try:
+            join = self.track_matcher(on_alconna(
+                Alconna(r're:(?:我要参加|算我一个|报名狼人杀|我也参加)\s*(?:[\u3001、，;:]*\s*我是\s*(?P<name>[^\s]+))?'),
+                rule=group_checker(group_id),
+            ))
+            join.append_handler(self.join_handler(player_info_list, group_id, is_joining, game_mode))
+            join_close = self.track_matcher(on_alconna(
+                Alconna(r're:(?:参与结束|结束报名|开始游戏吧)'),
+                rule=group_checker(group_id),
+            ))
+            join_close.append_handler(lambda: is_joining.update({'is_joining': False}))
+            return join, join_close
+        except Exception:
+            # 第二个动态命令注册失败时，不能让第一个 Alconna 命令留在管理器里。
+            if join_close is not None:
+                self.release_matcher(join_close)
+            if join is not None:
+                self.release_matcher(join)
+            raise
 
     async def wait_and_notify(self, player_info_list, is_joining):
         is_timeout = await Game.wait_for_player_action(player_info_list, is_joining, 110)
@@ -537,12 +978,15 @@ class Game:
         if not player_info_list:
             raise ValueError('至少需要一名玩家报名。')
         if self.ai_players:
-            index = 1
-            while len(player_info_list) < target:
-                name = f'AI候补{index}'
-                if name not in player_info_list:
-                    player_info_list[name] = -index
-                index += 1
+            missing = target - len(player_info_list)
+            available_names = [
+                name for name in AI_PLAYER_NAMES
+                if name not in player_info_list
+            ]
+            if missing > len(available_names):
+                raise ValueError(f'AI 音乐家名字不足，无法补齐到{target}人。')
+            for index, name in enumerate(random.sample(available_names, missing), 1):
+                player_info_list[name] = -index
         if len(player_info_list) != target:
             raise ValueError(f'报名人数不足：本局需要{target}人，实际{len(player_info_list)}人。')
         if self.game_mode is None:
@@ -550,6 +994,9 @@ class Game:
         elif self.game_mode.game_mode != game_mode:
             raise ValueError('游戏模式与已选配置不一致。')
         roles = self.game_mode.generate_role_list()
+        shuffled_players = list(player_info_list.items())
+        random.shuffle(shuffled_players)
+        player_info_list = dict(shuffled_players)
         humans = {name: pid for name, pid in player_info_list.items() if pid > 0}
         if any(self.player_registry.is_player_in_game(pid) for pid in humans.values()):
             raise ValueError('有玩家已在其他群的游戏中，请结束该局后再参加。')
@@ -569,8 +1016,15 @@ class Game:
             self.player_manager
         )
         self.player_manager.set_player_list(player_info_list, roles.copy())
+        await self.charge_ai_assistance()
         if self.ai_players:
-            self.transmitter.public_observer = self.ai_players.observe_public
+            self.transmitter.public_observer = (
+                lambda message: self.ai_players.observe_public(
+                    message,
+                    phase=self.player_manager.phase,
+                    manager=self.player_manager,
+                )
+            )
             observer = self.track_matcher(on_message(rule=group_checker(group_id), priority=0, block=False))
             observer.append_handler(self.public_message_handler())
         logger.info(f"玩家信息如下：{self.player_manager.alive_players()}")
@@ -590,17 +1044,24 @@ class Game:
     @staticmethod
     def create_role_message(player, werewolves):
         if player.role == Role.VILLAGER:
-            base_message = (f'🎖️ {player.name}，您是{role_emojis[player.role]} {player.role.value}，'
+            base_message = (
+                f'🎖️ {player.display_name}，您是{role_emojis[player.role]} {player.role.value}，'
                             f'您无法在夜间行动。请运用您的智慧，找出真正的{Role.WEREWOLF.value}😼!')
         elif player.role in [Role.WEREWOLF, Role.WHITE_WOLF]:
-            base_message = (f'🎖️ {player.name}，您是{role_emojis[player.role]} {player.role.value}！'
+            base_message = (
+                f'🎖️ {player.display_name}，您是{role_emojis[player.role]} {player.role.value}！'
                             f'您的任务是骗过所有人，成为最后的赢家😈。')
             if len(werewolves) > 1:
                 base_message += f'\n本局的您的队友是\n{'；\n'.join([
-                    f"{i + 1}. {p.name}\n(职业：{p.role.value})" for i, p in enumerate(werewolves)
+                    f"{p.display_name}\n"
+                    f"(职业：{role_emojis[p.role]} {p.role.value})"
+                    for p in werewolves
                 ]) + '。'}。'
         else:
-            base_message = f'🎖️ {player.name}，您的职业是：{role_emojis[player.role]} {player.role.value}😺！'
+            base_message = (
+                f'🎖️ {player.display_name}，您的职业是：'
+                f'{role_emojis[player.role]} {player.role.value}😺！'
+            )
         base_message += "\n发送help可查看角色指引。"
         return base_message
 
@@ -678,9 +1139,12 @@ class Game:
 
     def game_interrupt_handler(self):
         async def _(event: GroupMessageEvent):
-            await self.transmitter.send('您确定要终止游戏的运行吗？回复1确定，回复其他内容取消。')
-            resp = await wait_for(10, group_id=self.transmitter.group_id, user_id=event.user_id)
-            if resp == '1':
+            if event.user_id != self.payer_id:
+                return await self.transmitter.send("只有本局发起者可以主动结束。")
+            from src.services.registry import service_manager
+            from src.support.authorization import confirm
+            group = service_manager.get_group(event.group_id, self_id=event.self_id)
+            if await confirm(group, event, "结束雪豹杀", "强制结束本局，现有阶段计时继续。", timeout=10):
                 self.state_machine.is_running = False
         return _
 
@@ -706,8 +1170,19 @@ class Game:
         async def _(event: GroupMessageEvent):
             if event.group_id != self.transmitter.group_id:
                 return
-            name = next((p.name for p in self.player_manager.all_players if p.id == event.user_id), str(event.user_id))
-            self.ai_players.observe_public(f'{name}：{event.get_message().extract_plain_text()}')
+            name = next(
+                (
+                    p.display_name
+                    for p in self.player_manager.all_players
+                    if p.id == event.user_id
+                ),
+                str(event.user_id),
+            )
+            self.ai_players.observe_public(
+                f'{name}：{event.get_message().extract_plain_text()}',
+                phase=self.player_manager.phase,
+                manager=self.player_manager,
+            )
         return _
 
     def track_matcher(self, matcher):
@@ -716,7 +1191,12 @@ class Game:
 
     def release_matcher(self, matcher):
         self.matchers.discard(matcher)
-        matcher.destroy()
+        # AlconnaMatcher 需要同时注销 command_manager，普通 destroy 不会减少计数。
+        clean = getattr(matcher, 'clean', None)
+        if callable(clean):
+            clean()
+        else:
+            matcher.destroy()
 
     def clean_up(self):
         if self.state_machine:
@@ -727,6 +1207,56 @@ class Game:
         self.player_help_matcher = None
         self.transmitter.public_observer = None
 
+    async def charge_ai_assistance(self):
+        if self.ai_assist_charged:
+            return self.ai_assist_charged
+        count = sum(1 for player in self.player_manager.all_players if player.is_ai)
+        cost = count * 2
+        if cost <= 0 or self.points_db is None:
+            return 0
+        from src.support.authorization import payment
+        from src.services.registry import service_manager
+        event = getattr(self, "payment_event", None)
+        if not event or event.user_id != self.payer_id:
+            raise ValueError("缺少真实发起者，不能扣费。")
+        group = service_manager.get_group(event.group_id, self_id=event.self_id)
+        players = tuple((p.id, p.is_ai) for p in self.player_manager.all_players)
+        if not await payment(group, event, "雪豹杀开局", cost,
+                             f"{len(players)} 人局，真人 {len(players)-count} 人，AI 候补 {count} 名，每名 2 积分", db=self.points_db):
+            raise ValueError("未取得付款授权，取消开局。")
+        if players != tuple((p.id, p.is_ai) for p in self.player_manager.all_players):
+            raise ValueError("报名已变化，未扣费。")
+        request_id = self.game_request_id or 'active'
+        self.ai_assist_charge_key = (
+            f'werewolf_ai:{self.player_manager.group_id}:{self.payer_id}:{request_id}'
+        )
+        allowed, balance, _ = self.points_db.apply_points_cost(
+            user_id=self.payer_id,
+            cost_points=cost,
+            reason='werewolf_ai_assist',
+            ref_type='werewolf',
+            ref_id=str(request_id),
+            idempotency_key=self.ai_assist_charge_key,
+        )
+        if not allowed:
+            raise ValueError(format_points_insufficient_message(
+                required_points=cost,
+                current_balance=balance,
+                action_label='雪豹杀 AI 候补',
+            ))
+        self.ai_assist_charged = cost
+        return cost
+
+    def refund_ai_assistance(self):
+        if self.settled or not self.ai_assist_charged or self.points_db is None:
+            return 0
+        refunded = self.points_db.refund_points_cost(
+            user_id=self.payer_id,
+            idempotency_key=self.ai_assist_charge_key,
+        )
+        self.ai_assist_charged = 0
+        return refunded
+
 
 class GameInterrupted(Exception):
     def __str__(self):
@@ -736,11 +1266,38 @@ class GameInterrupted(Exception):
 def command_checker(player_manager: PlayerManager):
     async def _checker(event: MessageEvent) -> bool:
         group_id = getattr(event, 'group_id', None)
+        if (
+            getattr(player_manager, 'phase', None) in {Phase.DAY, Phase.ELECTION}
+            and isinstance(event, GroupMessageEvent)
+        ):
+            return False
         if group_id is not None and group_id != player_manager.group_id:
             return False
         if group_id is None and not isinstance(event, PrivateMessageEvent):
             return False
         player_id = event.user_id
+        if isinstance(event, PrivateMessageEvent):
+            player = next(
+                (
+                    item for item in getattr(
+                        player_manager,
+                        'all_players',
+                        player_manager.players_able_to_act,
+                    )
+                    if item.id == player_id
+                ),
+                None,
+            )
+            text = event.get_message().extract_plain_text().strip()
+            if player is not None and any(
+                text.startswith(trigger)
+                for command in getattr(player, 'command_dict', {}).get(
+                    getattr(player_manager, 'phase', None),
+                    [],
+                )
+                for trigger in command['triggers']
+            ):
+                return True
         if player_id in [player.id for player in player_manager.players_able_to_act]:
             return True
         elif player_id in [player.id for player in player_manager.chat_room]:

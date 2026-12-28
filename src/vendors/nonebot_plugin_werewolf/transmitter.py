@@ -9,11 +9,19 @@ from nonebot.adapters.onebot.v11 import ActionFailed, MessageSegment
 
 class Transmitter:
     GROUP = 627629957
+    FILE_LIST_TIMEOUT = 4.0
+    FILE_URL_TIMEOUT = 4.0
+    CARD_SEND_TIMEOUT = 4.0
+    FILE_CACHE_SECONDS = 300.0
+    URL_CACHE_SECONDS = 60.0
 
     def __init__(self, group_id):
         self.group_id = group_id
         self.last_message_time = 0
         self.public_observer = None
+        self._file_cache = {}
+        self._file_cache_at = 0.0
+        self._url_cache = {}
 
     async def send(self, msg):
         current_time = time.time()
@@ -69,15 +77,17 @@ class Transmitter:
             return
         bot = get_bot()
         try:
-            _ = asyncio.create_task(
+            await asyncio.wait_for(
                 bot.set_group_ban(
                     group_id=self.group_id,
                     user_id=player_id,
                     duration=duration
-                )
+                ),
+                timeout=4.0,
             )
-        except ActionFailed:
-            logger.debug("超时异常，请忽视！")
+        except Exception as exc:
+            # 机器人没有权限禁言管理员/群主时不能让游戏流程卡住。
+            logger.debug(f"禁言调用未完成，继续游戏：{type(exc).__name__}")
 
     async def set_name(self, user_id, name):
         if int(user_id) <= 0:
@@ -103,36 +113,95 @@ class Transmitter:
             print(e)
 
     async def send_card(self, title, music, picture):
-        audio_url = await nonebot.get_bot().get_group_file_url(
-            group_id=Transmitter.GROUP,
-            file_id=music,
-            busid=0
+        audio_url, img_url = await asyncio.gather(
+            self._get_file_url(music),
+            self._get_file_url(picture),
         )
-        img_url = await nonebot.get_bot().get_group_file_url(
-            group_id=627629957,
-            file_id=picture,
-            busid=0
-        )
-        await self.send(
-            MessageSegment(
-                "music",
-                {
-                    "type": "custom",
-                    "url": 'www.baidu.com',
-                    'audio': audio_url['url'],
-                    "title": title,
-                    "image": img_url['url']
-                }
-            )
+        await asyncio.wait_for(
+            self.send(
+                MessageSegment(
+                    "music",
+                    {
+                        "type": "custom",
+                        "url": 'www.baidu.com',
+                        'audio': audio_url['url'],
+                        "title": title,
+                        "image": img_url['url'],
+                    }
+                )
+            ),
+            timeout=self.CARD_SEND_TIMEOUT,
         )
 
     async def play_music(self, title, filename):
         try:
-            music = await self.get_file_by_name(filename)
-            picture = await self.get_file_by_name('background.webp')
-            await self.send_card(title, music, picture)
+            started = time.perf_counter()
+            file_lookup = await self._get_file_lookup()
+            if filename not in file_lookup or 'background.webp' not in file_lookup:
+                file_lookup = await self._get_file_lookup(force=True)
+            music = file_lookup[filename]
+            picture = file_lookup['background.webp']
+            listed_at = time.perf_counter()
+            music_result, picture_result = await asyncio.gather(
+                self._get_file_url(music),
+                self._get_file_url(picture),
+            )
+            urls_at = time.perf_counter()
+            await asyncio.wait_for(
+                self.send(
+                    MessageSegment(
+                        "music",
+                        {
+                            "type": "custom",
+                            "url": 'www.baidu.com',
+                            'audio': music_result['url'],
+                            "title": title,
+                            "image": picture_result['url'],
+                        },
+                    )
+                ),
+                timeout=self.CARD_SEND_TIMEOUT,
+            )
+            logger.info(
+                '狼人杀音乐卡片耗时：文件 %.3fs，URL %.3fs，发送 %.3fs',
+                listed_at - started,
+                urls_at - listed_at,
+                time.perf_counter() - urls_at,
+            )
         except Exception as exc:
             logger.warning(f'狼人杀媒体不可用，继续文字游戏：{type(exc).__name__}')
+
+    async def _get_file_lookup(self, *, force=False):
+        now = time.monotonic()
+        if (not force and self._file_cache
+                and now - self._file_cache_at < self.FILE_CACHE_SECONDS):
+            return self._file_cache
+        file_data = await asyncio.wait_for(
+            nonebot.get_bot().get_group_root_files(group_id=Transmitter.GROUP),
+            timeout=self.FILE_LIST_TIMEOUT,
+        )
+        self._file_cache = {
+            item["file_name"]: item["file_id"]
+            for item in file_data.get("files", [])
+        }
+        self._file_cache_at = now
+        return self._file_cache
+
+    async def _get_file_url(self, file_id):
+        now = time.monotonic()
+        cached = self._url_cache.get(str(file_id))
+        if cached and now - cached[0] < self.URL_CACHE_SECONDS:
+            return cached[1]
+        result = await asyncio.wait_for(
+            nonebot.get_bot().get_group_file_url(
+                group_id=Transmitter.GROUP,
+                file_id=file_id,
+                busid=0,
+            ),
+            timeout=self.FILE_URL_TIMEOUT,
+        )
+        self._url_cache[str(file_id)] = (now, result)
+        return result
 
     @staticmethod
     async def get_file_by_name(name: str) -> str:

@@ -2,6 +2,7 @@ import asyncio
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
@@ -79,3 +80,65 @@ def test_game_menu_respects_mode_and_keeps_game_result(tmp_path, monkeypatch, fi
         assert Path(HtmlCardMaker(cards[0]).background).resolve() == (folder / filename).resolve()
     else:
         assert not cards and '1. 启动' in sent[100]
+
+
+def test_game_menu_accepts_common_exit_typo(monkeypatch):
+    import src.services.registry as registry
+    import src.services.menu_navigation as menu
+    import src.support.interaction_cleanup as cleanup_module
+
+    group = SimpleNamespace()
+    monkeypatch.setattr(
+        registry,
+        'service_manager',
+        SimpleNamespace(get_group=lambda *args, **kwargs: group),
+    )
+
+    async def selected_event(*args, **kwargs):
+        return SimpleNamespace(
+            get_message=lambda: Message('推出'),
+            user_id=7,
+            group_id=456,
+            self_id=123,
+            message_id=2,
+        )
+
+    monkeypatch.setattr(menu, 'wait_menu_event', selected_event)
+
+    class Cleanup:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def consume(self, *args, **kwargs):
+            return None
+
+        async def finish(self):
+            return None
+
+    monkeypatch.setattr(cleanup_module, 'InteractionCleanup', Cleanup)
+
+    class Game(CommandHandler):
+        name = '游戏'
+        background = 'werewolf.jpg'
+
+        def get_commands(self):
+            return [('启动', self.start)]
+
+        async def start(self):
+            raise AssertionError('退出别名不应触发操作')
+
+        async def _show_welcome_card(self):
+            return True
+
+    matcher = SimpleNamespace(finish=AsyncMock())
+    first_event = SimpleNamespace(
+        self_id=123,
+        group_id=456,
+        user_id=7,
+        message_id=1,
+        get_message=lambda: Message(''),
+    )
+
+    asyncio.run(Game(matcher, first_event, Message()).execute())
+
+    matcher.finish.assert_not_awaited()

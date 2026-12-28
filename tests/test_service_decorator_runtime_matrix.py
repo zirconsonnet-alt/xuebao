@@ -110,10 +110,35 @@ def _sample_value(schema: dict):
     if value_type == "boolean":
         return False
     if value_type == "array":
+        minimum = int(schema.get("minItems") or 0)
+        if minimum > 0:
+            return [_sample_value(schema.get("items") or {}) for _ in range(minimum)]
         return []
     if value_type == "object":
         return {}
+    if "?" in str(schema.get("pattern", "")) or "？" in str(schema.get("pattern", "")):
+        return "测试值？"
     return "测试值"
+
+
+def test_effective_tool_prompt_matches_runtime_schema_filter():
+    from src.services._ai.tool_schema import ToolSchemaMixin
+
+    messages = [{
+        'content': (
+            'before\n【可用工具清单开始】\n全部工具\n'
+            '【可用工具清单结束】\nafter'
+        ),
+    }]
+    ToolSchemaMixin._apply_effective_tool_prompt(
+        messages,
+        [{'type': 'function', 'function': {'name': 'get_group_info'}}],
+    )
+    content = messages[0]['content']
+    assert 'get_group_info' not in content and '全部工具' not in content
+    assert 'generate_image' not in content
+    assert content.startswith('before\n')
+    assert content.endswith('\nafter')
 
 
 def _get_model_schema(model_cls) -> dict:
@@ -240,7 +265,7 @@ class DummyGroup:
         self.forward_messages = []
         self.actions = []
 
-    async def send_msg(self, msg):
+    async def send_msg(self, msg, **kwargs):
         self.sent.append(str(msg))
         return {"message_id": len(self.sent)}
 
@@ -754,6 +779,8 @@ def _make_service_instance(service_cls, root: Path):
         service.activities = {}
     if service_cls.__name__ == "ChatService":
         service._liked_users = []
+    if service_cls.__name__ == "ReminderService":
+        service._config["target_user_id"] = 456
     if service_cls.__name__ == "ScheduleService":
         service._task_store = DummyTaskStore()
     if service_cls.__name__ == "CompositionService":
@@ -768,6 +795,9 @@ def _install_runtime_stubs(monkeypatch, bot: DummyBot):
         return None
 
     async def _fake_wait_for_event(_timeout: int):
+        return None
+
+    async def _fake_wait_for_scoped(_timeout: int, **kwargs):
         return None
 
     async def _fake_run_flow(*args, **kwargs):
@@ -841,6 +871,8 @@ def _install_runtime_stubs(monkeypatch, bot: DummyBot):
             monkeypatch.setattr(module, "wait_for", _fake_wait_for, raising=False)
         if hasattr(module, "wait_for_event"):
             monkeypatch.setattr(module, "wait_for_event", _fake_wait_for_event, raising=False)
+        if hasattr(module, "wait_for_scoped"):
+            monkeypatch.setattr(module, "wait_for_scoped", _fake_wait_for_scoped, raising=False)
         if hasattr(module, "run_flow"):
             monkeypatch.setattr(module, "run_flow", _fake_run_flow, raising=False)
         if hasattr(module, "get_name_simple"):
@@ -969,7 +1001,7 @@ def test_all_decorated_tools_are_registered_in_service_bridge(boot_runtime):
     assert expected_service_tools <= registered_tools
 
 
-def test_all_registered_tools_can_execute_through_bridge(boot_runtime):
+def test_all_registered_tools_can_execute_through_bridge(boot_runtime, monkeypatch):
     bridge = ServiceBridge()
     bridge.init_service_tools()
 
@@ -999,18 +1031,39 @@ def test_all_registered_tools_can_execute_through_bridge(boot_runtime):
         if not hasattr(service_obj.__class__, meta.method_name):
             setattr(service_obj.__class__, meta.method_name, make_stub(tool_name))
 
+    from src.services.registry import ServiceManager
+    manager = ServiceManager.__new__(ServiceManager)
+    manager._service_classes = dict(_iter_service_classes())
+    manager.service_commands = {}
+    for cls in manager._service_classes.values():
+        manager._collect_service_commands(cls)
+    from src.services.operations import TOOLS
+    from operation_helpers import source
+    from unittest.mock import AsyncMock
+
     class DummyManager:
-        _service_classes = {service_type: SimpleNamespace(default_config={'enabled': True}) for service_type in service_objects}
-        group = SimpleNamespace(db=DummyDB())
+        _service_classes = manager._service_classes
+        get_service_commands = staticmethod(manager.get_service_commands)
+        group = SimpleNamespace(db=DummyDB(), get_group_member_info=AsyncMock(return_value={"role": "admin"}))
         def get_group(self, group_id, **kwargs):
             return self.group
-        async def get_service(self, group_id: int, service_type: Services, **kwargs):
-            return service_objects[service_type]
+        async def get_service(self, group_id, service_type, **kwargs):
+            obj = service_objects[service_type]
+            obj.is_feature_enabled = lambda *args, **kwargs: True
+            return obj
 
+    async def dispatch(**kwargs):
+        service = service_objects[kwargs["service_enum"]]
+        return await getattr(service, kwargs["action"])(**kwargs)
+
+    monkeypatch.setattr("src.services.registry.run_service", dispatch)
+    for kind in service_objects:
+        DummyManager.group.db.service_configs[kind.value] = {"enabled": True}
     bridge.set_service_manager(DummyManager())
 
     failures = []
     context = {
+        "event": source("测试消息", message_id=1001), "self_id": 99,
         "group_id": 123,
         "user_id": 456,
         "member_role": "admin",
@@ -1023,11 +1076,15 @@ def test_all_registered_tools_can_execute_through_bridge(boot_runtime):
         tool = tool_registry.get_tool(tool_name)
         meta = bridge._service_tools[tool_name]
         args = _build_required_tool_args(tool.parameters, model_cls=meta.input_model)
-        result = asyncio.run(tool_registry.execute_tool(tool_name, args, context))
+        if tool_name in TOOLS:
+            # 验证方法参数与平台注入，授权另由交互测试覆盖。
+            result = asyncio.run(tool.handler(args, context))
+        else:
+            result = asyncio.run(tool_registry.execute_tool(tool_name, args, context))
         if result.get("success") is not True:
             failures.append((tool_name, result))
 
-    assert failures == []
+    assert failures == [], failures
 
 
 def test_all_check_enabled_wrapped_methods_short_circuit_when_disabled(boot_runtime, monkeypatch):
@@ -1041,7 +1098,7 @@ def test_all_check_enabled_wrapped_methods_short_circuit_when_disabled(boot_runt
             self.sent = []
             self.self_id = 1
 
-        async def send_msg(self, msg):
+        async def send_msg(self, msg, **kwargs):
             self.sent.append(str(msg))
 
     failures = []

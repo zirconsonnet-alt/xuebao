@@ -10,12 +10,17 @@ import json
 import re
 import shutil
 import sys
+import time
 from types import ModuleType
+from typing import Any
+from html import unescape
+from urllib.parse import unquote
 
 import nonebot
 from nonebot import require
-from nonebot.adapters.onebot.v11 import GroupMessageEvent
+from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message
 from nonebot.log import logger
+from nonebot.params import CommandArg
 from nonebot.plugin import get_plugin, load_plugin
 
 from src.support.core import Services
@@ -51,6 +56,63 @@ RESOLVER_SYSTEM_DEPENDENCIES: tuple[tuple[str, str], ...] = (
 RESOLVER_CANDIDATE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(bilibili\.com|b23\.tv|bili2233\.cn|(?:^|\b)BV[0-9a-zA-Z]{10}(?:\b|$))", re.IGNORECASE),
 )
+_BILIBILI_SEARCH_CACHE: dict[Any, tuple[float, tuple[dict[str, Any], ...]]] = {}
+_BILIBILI_SEARCH_CACHE_TTL_SECONDS = 10 * 60
+
+
+def _clean_bilibili_text(value: Any) -> str:
+    text = unescape(str(value or ""))
+    return re.sub(r"<[^>]+>", "", text).strip()
+
+
+def _decode_shared_candidate(value: Any) -> str:
+    text = unescape(unquote(str(value or "")))
+    return (
+        text.replace("\\/", "/")
+        .replace("\\u002F", "/")
+        .replace("\\u002f", "/")
+        .replace("\\u003A", ":")
+        .replace("\\u003a", ":")
+    )
+
+
+def format_bilibili_search_results(
+    keyword: str,
+    results: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+) -> str:
+    lines = [f"B站搜索：{keyword}"]
+    for index, item in enumerate(results, start=1):
+        title = _clean_bilibili_text(item.get("title"))
+        author = _clean_bilibili_text(item.get("author"))
+        duration = _clean_bilibili_text(item.get("duration"))
+        bvid = _clean_bilibili_text(item.get("bvid"))
+        lines.append(
+            f"{index}. {title}\n"
+            f"UP：{author or '未知'} | 时长：{duration or '未知'}\n"
+            f"https://www.bilibili.com/video/{bvid}"
+        )
+    if results:
+        lines.append("发送“/B站下载 序号”可下载对应视频。")
+    return "\n".join(lines)
+
+
+def _bilibili_cache_key(group_id, user_id=0):
+    return (int(group_id or 0), int(user_id or 0))
+
+
+def _cached_bilibili_search(
+    group_id: int,
+    user_id: int = 0,
+) -> tuple[dict[str, Any], ...]:
+    for key in (_bilibili_cache_key(group_id, user_id), int(group_id)):
+        cached = _BILIBILI_SEARCH_CACHE.get(key)
+        if not cached:
+            continue
+        if cached[0] <= time.time():
+            _BILIBILI_SEARCH_CACHE.pop(key, None)
+            continue
+        return cached[1]
+    return ()
 
 
 def _import_dependency_module(module_name: str) -> tuple[bool, str]:
@@ -374,7 +436,11 @@ class ResolverService(BaseService):
 
     @staticmethod
     def _matches_supported_candidate(candidate: str) -> bool:
-        return any(pattern.search(candidate) for pattern in RESOLVER_CANDIDATE_PATTERNS)
+        decoded = _decode_shared_candidate(candidate)
+        return any(
+            pattern.search(decoded)
+            for pattern in RESOLVER_CANDIDATE_PATTERNS
+        )
 
     @classmethod
     def _is_blocked_netease_candidate(cls, candidate: str) -> bool:
@@ -409,6 +475,18 @@ class ResolverService(BaseService):
                 continue
             if handled:
                 return True
+        if any(
+            re.search(
+                r"(bilibili\.com|b23\.tv|bili2233\.cn|\bBV[0-9a-zA-Z]{10}\b)",
+                candidate,
+                re.IGNORECASE,
+            )
+            for candidate in candidates
+        ):
+            await self.group.send_msg(
+                "B站链接识别失败，可能是解析服务、网络、Cookie、"
+                "视频时长限制或 ffmpeg 环境异常。"
+            )
         return False
 
     def _get_runtime_enabled(self) -> bool:
@@ -434,6 +512,119 @@ class ResolverService(BaseService):
         if self._config.get("enabled") != enabled:
             self._config["enabled"] = enabled
             self._save_config()
+
+    @service_action(
+        cmd="B站搜索",
+        aliases={"哔哩哔哩搜索", "B站找视频"},
+        desc="模糊搜索 B 站视频并返回结果链接",
+        need_arg=True,
+        tool_callable=True,
+        tool_arg_description=(
+            "B站视频搜索关键词，可以是作品名、人物、主题或模糊描述。"
+        ),
+    )
+    async def search_bilibili_videos(
+        self,
+        arg: Message = CommandArg(),
+        event: GroupMessageEvent = None,
+    ):
+        keyword = arg.extract_plain_text().strip()
+        if not keyword:
+            await self.group.send_msg("用法：/B站搜索 关键词")
+            return
+        await self._ensure_runtime()
+        try:
+            from bilibili_api import search as bilibili_search
+
+            payload = await bilibili_search.search_by_type(
+                keyword,
+                search_type=bilibili_search.SearchObjectType.VIDEO,
+                page_size=6,
+            )
+        except Exception as exc:
+            logger.warning(f"B站搜索失败 keyword={keyword!r} error={exc}")
+            await self.group.send_msg(
+                "B站搜索失败，可能是网络、接口限流或搜索服务暂时不可用。"
+            )
+            return
+        results = tuple(
+            {
+                "title": item.get("title"),
+                "author": item.get("author"),
+                "duration": item.get("duration"),
+                "bvid": item.get("bvid"),
+            }
+            for item in (payload.get("result") or [])[:6]
+            if isinstance(item, dict)
+            and str(item.get("type") or "") == "video"
+            and item.get("bvid")
+        )
+        if not results:
+            await self.group.send_msg("没有搜到可用的 B 站视频。")
+            return
+        user_id = int(getattr(event, "user_id", 0) or 0)
+        _BILIBILI_SEARCH_CACHE[_bilibili_cache_key(self.group.group_id, user_id)] = (
+            time.time() + _BILIBILI_SEARCH_CACHE_TTL_SECONDS,
+            results,
+        )
+        await self.group.send_msg(
+            format_bilibili_search_results(keyword, results)
+        )
+
+    @service_action(
+        cmd="B站下载",
+        aliases={"下载B站视频", "哔哩哔哩下载"},
+        desc="下载本次 B 站搜索结果中的指定序号视频",
+        need_arg=True,
+        tool_callable=True,
+        tool_arg_description="B站搜索结果序号，例如 1。",
+    )
+    async def download_bilibili_search_result(
+        self,
+        event: GroupMessageEvent,
+        arg: Message = CommandArg(),
+    ):
+        raw_index = arg.extract_plain_text().strip()
+        try:
+            index = int(raw_index)
+        except ValueError:
+            await self.group.send_msg("请发送 /B站下载 序号，例如 /B站下载 1")
+            return
+        results = _cached_bilibili_search(
+            self.group.group_id, getattr(event, "user_id", 0) or 0,
+        )
+        if not results:
+            await self.group.send_msg(
+                "当前没有可用的 B 站搜索结果，请先发送 /B站搜索 关键词。"
+            )
+            return
+        if index < 1 or index > len(results):
+            await self.group.send_msg(
+                f"序号必须在 1～{len(results)} 之间。"
+            )
+            return
+        selected = results[index - 1]
+        bvid = str(selected.get("bvid") or "").strip()
+        url = f"https://www.bilibili.com/video/{bvid}"
+        await self.group.send_msg(
+            f"准备下载：{_clean_bilibili_text(selected.get('title'))}"
+        )
+        await self._ensure_runtime()
+        from src.vendors.nonebot_plugin_resolver import bootstrap
+
+        try:
+            handled = await bootstrap.dispatch_resolver_message(
+                nonebot.get_bot(),
+                event,
+                message_text=url,
+            )
+        except Exception as exc:
+            logger.warning(f"B站搜索结果下载失败 bvid={bvid} error={exc}")
+            handled = False
+        if not handled:
+            await self.group.send_msg(
+                "视频下载或发送失败，请稍后重试或直接发送视频链接。"
+            )
 
     @service_action(
         cmd="链接解析服务",

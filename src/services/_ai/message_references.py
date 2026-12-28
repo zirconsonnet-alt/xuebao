@@ -1,14 +1,48 @@
 """解析本轮消息来源；显式引用不依赖近期历史。"""
 
-import re
-
-from nonebot.adapters.onebot.v11 import Message
+from nonebot.adapters.onebot.v11 import Message, MessageSegment
 
 from .message_utils import build_message_record
 
 
 def _value(obj, key, default=None):
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+
+def _as_message(raw):
+    """兼容 OneBot 原始响应里的字符串、数组和弦外消息段。"""
+    if isinstance(raw, Message):
+        return raw
+    if isinstance(raw, str):
+        return Message(raw)
+    if isinstance(raw, dict):
+        if "message" in raw:
+            return _as_message(raw.get("message"))
+        if "content" in raw and "type" not in raw:
+            return _as_message(raw.get("content"))
+        segment_type = raw.get("type")
+        if segment_type:
+            data = raw.get("data")
+            if not isinstance(data, dict):
+                data = {key: value for key, value in raw.items() if key != "type"}
+            return Message([MessageSegment(segment_type, data)])
+        text = raw.get("text")
+        return Message(str(text)) if text else Message()
+    result = Message()
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            if item is None:
+                continue
+            if isinstance(item, str):
+                result.extend(_as_message(item))
+            elif isinstance(item, MessageSegment):
+                result.append(item)
+            elif isinstance(item, dict):
+                result.extend(_as_message(item))
+            else:
+                result.extend(_as_message(str(item)))
+        return result
+    return Message(str(raw)) if raw is not None else Message()
 
 
 def reply_message_id(event):
@@ -29,7 +63,7 @@ def _reference(payload, message_id):
     raw_message = _value(payload, 'message')
     if raw_message is None:
         return None
-    message = raw_message if isinstance(raw_message, Message) else Message(raw_message)
+    message = _as_message(raw_message)
     media = build_message_record(message)
     sender = _value(payload, 'sender', {})
     return {
@@ -48,7 +82,7 @@ def event_reply_reference(event):
     reply = getattr(event, 'reply', None)
     if reply is not None:
         group_id = _value(reply, 'group_id')
-        if not group_id or int(group_id) == int(event.group_id):
+        if not group_id or int(group_id) == int(getattr(event, 'group_id', 0) or 0):
             reference = _reference(reply, message_id)
             if reference and reference['message']:
                 return reference
@@ -64,78 +98,86 @@ async def resolve_reply_reference(event, bot):
         if int(_value(payload, 'message_id', 0) or 0) != reference['message_id']:
             return reference
         group_id = _value(payload, 'group_id')
-        if group_id and int(group_id) != int(event.group_id):
+        if group_id and int(group_id) != int(getattr(event, 'group_id', 0) or 0):
             return reference
         return _reference(payload, reference['message_id']) or reference
     except Exception:
         return reference
 
 
-def is_image_question(text):
-    return bool(
-        re.search(r'图|照片|相片|这张|那张|这幅|那幅', text)
-        and re.search(r'什么|啥|识别|描述|看(?:看|下|一下|一眼|这|那|图|照片)|分析|解读|文字|写了|读出|哪|怎么|是不是|判断|比较|对比|区别|说说|讲讲|吗|呢|[?？]', text)
-        and not re.search(r'画图|帮我画|生成图片|生成一张|画一张|绘制', text)
+async def _load_referenced_images(bot, event, item):
+    from .context_retrieval import resolve_message_media_urls
+    urls, _error = await resolve_message_media_urls(
+        bot, event, item["message_id"], media_type="image", sender_id=item.get("user_id", 0),
     )
-
-
-def _image_target(event, text, records):
-    candidates = [item for item in records if item.get('images') and item.get('message_id') != getattr(event, 'message_id', 0)]
-    # “我发的”优先按QQ号判断，不能被别人的新图片覆盖。
-    own = bool(re.search(r'我(?:刚刚|刚才|刚|之前|前面|最近|上次|先前)?(?:在群里)?(?:发|传|上传)|我的', text))
-    mentions = {int(segment.data['qq']) for segment in event.get_message()
-                if segment.type == 'at' and str(segment.data.get('qq', '')).isdigit()
-                and int(segment.data['qq']) != int(getattr(event, 'self_id', 0))}
-    if own:
-        candidates = [item for item in candidates if item['user_id'] == event.user_id]
-    elif len(mentions) == 1:
-        candidates = [item for item in candidates if item['user_id'] in mentions]
-    elif len(mentions) > 1:
-        return None, '请引用你说的那条图片消息。'
-    else:
-        named = {item['user_id'] for item in candidates if item.get('name') and item['name'] in text}
-        if len(named) == 1:
-            candidates = [item for item in candidates if item['user_id'] in named]
-        elif len(named) > 1:
-            return None, '请引用你说的那条图片消息。'
-        elif re.search(r'他|她|他们|她们', text) and len({item['user_id'] for item in candidates}) != 1:
-            return None, '请引用你说的那条图片消息。'
-    if not candidates:
-        return None, '没找到你指的图片，请引用那条图片消息再问。'
-    candidates.sort(key=lambda item: (item.get('order', 0), item.get('time', 0)))
-    if re.search(r'刚刚|刚才|刚发|刚.{0,4}发|最近|最后|上一张', text):
-        candidates = candidates[-1:]
-    if len(candidates) != 1 or len(candidates[0]['images']) != 1:
-        return None, '有多张图片，请引用你要问的那条图片消息，并说明是哪一张。'
-    return candidates[0], ''
+    return urls
 
 
 async def prepare_reference_context(assistant, event, config):
-    """只修改本轮配置；媒体编号和原消息ID同时交给回答链路。"""
+    """只解析显式引用消息；其他历史图片/视频由统一检索工具按需定位和查看。"""
+    from .context_retrieval import resolve_message_media_urls
     config = dict(config or {})
     reference = config.get('_reply_reference')
     if '_reply_reference' not in config:
         reference = await resolve_reply_reference(event, assistant._get_runtime_bot())
     config['_reply_reference'] = reference
     records = [dict(item) for item in config.get('_conversation_records', [])]
-    text = str(config.get('_conversation_user_text', event.get_message().extract_plain_text()))
     current = build_message_record(event.get_message())
-    target, clarification = None, ''
+    targets = []
+    clarification = ''
     if reference:
-        if reference['available']:
-            target = reference
+        if reference.get('available'):
+            target = dict(reference)
+            message = target.get('message')
+            segment_kinds = []
+            for segment in message or []:
+                kind = getattr(segment, 'type', None)
+                if kind in {'image', 'video'} and kind not in segment_kinds:
+                    segment_kinds.append(kind)
+            loaded = bool(target.get('images') or target.get('videos'))
+            if segment_kinds:
+                for kind in segment_kinds:
+                    field = 'images' if kind == 'image' else 'videos'
+                    if target.get(field):
+                        loaded = True
+                        continue
+                    urls, _error = await resolve_message_media_urls(
+                        assistant._get_runtime_bot(), event, target['message_id'],
+                        media_type=kind, sender_id=target.get('user_id', 0),
+                    )
+                    if urls:
+                        target[field] = list(urls)
+                        loaded = True
+            if loaded or not segment_kinds:
+                targets = [target]
+                config['_reference_target_id'] = target['message_id']
+                config['_reference_target_ids'] = [target['message_id']]
+            else:
+                clarification = '没能读取被引用消息的图片或视频，请重新发送或引用原图。'
         else:
             clarification = '没能取到被引用消息的内容，请重新引用或转发原消息。'
-    elif is_image_question(text) and not current['image_urls']:
-        target, clarification = _image_target(event, text, config.get('_reference_records', records))
-    if target:
-        config['_reference_target_id'] = target['message_id']
-        if not reference and not any(item['message_id'] == target['message_id'] for item in records):
-            records.insert(0, dict(target))
     config['_reference_clarification'] = clarification
     image_ids = {url: key for key, url in getattr(assistant, '_image_registry', {}).items()}
     video_ids = {url: key for key, url in getattr(assistant, '_video_registry', {}).items()}
+    if targets:
+        resolved = {
+            item['message_id']: {key: value for key, value in item.items() if key != 'message'}
+            for item in targets
+        }
+        records = [resolved.get(item.get('message_id'), item) for item in records]
+        known_ids = {item.get('message_id') for item in records}
+        records[0:0] = [
+            dict(it) for it in resolved.values() if it.get('message_id') not in known_ids
+        ]
+    target_ids = {item['message_id'] for item in targets}
     for item in records:
+        if item.get('message_id') not in target_ids:
+            item['images'] = []
+            item['videos'] = []
+            item['image_ids'] = []
+            item['video_ids'] = []
+            item['media_refs'] = ''
+            continue
         for field, registry, register in (
             ('images', image_ids, assistant.register_image), ('videos', video_ids, assistant.register_video),
         ):
@@ -146,14 +188,15 @@ async def prepare_reference_context(assistant, event, config):
                 ids.append(registry[url])
             item['image_ids' if field == 'images' else 'video_ids'] = ids
         item['media_refs'] = ' '.join([f'[图片:{key}]' for key in item['image_ids']] + [f'[视频:{key}]' for key in item['video_ids']])
-    if '_conversation_records' in config:
+    if '_conversation_records' in config or targets:
         config['_conversation_records'] = records
-    if target and target.get('images'):
-        # 只允许工具取用已解析的原图及本条新图，防止模型选中其他人的背景图。
+    if targets and any(item.get('images') for item in targets):
+        # 只允许工具取用已解析的引用原图及本条新图；其他历史图片必须经检索工具按消息号查看。
         allowed = []
-        for url in target['images'] + current['image_urls']:
+        for url in [url for item in targets for url in item.get('images', [])] + current['image_urls']:
             if url not in image_ids:
                 image_ids[url] = assistant.register_image(url)
-            allowed.append(image_ids[url])
+            if image_ids[url] not in allowed:
+                allowed.append(image_ids[url])
         config['_reference_image_ids'] = allowed
     return config

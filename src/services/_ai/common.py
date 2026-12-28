@@ -154,11 +154,18 @@ class MenuItem:
     is_toggle: bool = True
 
 
+CHARACTER_SWITCHING_ENABLED = False
+LOCKED_CHARACTER_NAME = "雪豹"
+
+
 BASE_MENU_ITEMS = [
     MenuItem("1", "小名", lambda s: s.nickname, "set_nickname", is_toggle=False),
     MenuItem("2", "重置对话", None, "clear_conversation", is_toggle=False),
-    MenuItem("3", "切换人格", None, "switch_character_menu", is_toggle=False),
 ]
+if CHARACTER_SWITCHING_ENABLED:
+    BASE_MENU_ITEMS.append(
+        MenuItem("3", "切换人格", None, "switch_character_menu", is_toggle=False),
+    )
 GROUP_MENU_ITEMS = []
 PRIVATE_MENU_ITEMS = []
 RANDOM_ACTIONS = [
