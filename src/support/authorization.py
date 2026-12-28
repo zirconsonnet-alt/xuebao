@@ -36,6 +36,8 @@ NO = {"取消", "算了", "不行", "不要了", "先别", "先等等", "先别�
 
 
 def scope(event):
+    if _is_private_event(event):
+        return event.self_id, None, event.user_id
     return event.self_id, getattr(event, "group_id", None), event.user_id
 
 
@@ -86,11 +88,51 @@ def _authorization_key(event, subject):
 
 
 def _directory_scope(event):
-    return f"{event.self_id}:{getattr(event, 'group_id', None) or 0}:{event.user_id}"
+    group_id = 0 if _is_private_event(event) else (getattr(event, "group_id", None) or 0)
+    return f"{event.self_id}:{group_id}:{event.user_id}"
 
 
 def _is_private_event(event):
     return getattr(event, "message_type", None) == "private"
+
+
+def _private_target_group(event):
+    if not _is_private_event(event):
+        return 0
+    raw = getattr(event, "_private_target_group_id", None)
+    if raw in (None, ""):
+        raw = getattr(event, "group_id", None)
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _proposal_key(event, subject):
+    target_group = _private_target_group(event)
+    if target_group:
+        return scope(event), subject, target_group
+    return scope(event), subject
+
+
+def _pending_matches(event, plan, key=None):
+    origin = getattr(plan, "event", None)
+    if origin is None:
+        if key and key[0] == scope(event):
+            return True
+        return False
+    if _is_private_event(event):
+        if not _is_private_event(origin):
+            return False
+        if (
+            str(getattr(origin, "self_id", "")) != str(getattr(event, "self_id", ""))
+            or int(getattr(origin, "user_id", 0) or 0) != int(getattr(event, "user_id", 0) or 0)
+        ):
+            return False
+        event_group = _private_target_group(event)
+        plan_group = _private_target_group(origin)
+        return not event_group or event_group == plan_group
+    return scope(origin) == scope(event)
 
 
 def _get_private_store():
@@ -103,7 +145,7 @@ def _get_private_store():
 
 
 def _group_state_db(group, event):
-    if not getattr(event, "group_id", None):
+    if _is_private_event(event) or not getattr(event, "group_id", None):
         return None
     db = getattr(group, "db", None)
     if db is None:
@@ -118,12 +160,12 @@ def _group_state_db(group, event):
 
 
 def _save_directory(group, event, subject, proposal):
-    db = _group_state_db(group, event)
     scope_key = _directory_scope(event)
     key = _authorization_key(event, subject)
+    target_group = _private_target_group(event)
     payload = {
         "self_id": str(event.self_id),
-        "group_id": int(getattr(event, "group_id", None) or 0),
+        "group_id": 0 if _is_private_event(event) else int(getattr(event, "group_id", None) or 0),
         "user_id": int(event.user_id),
         "subject": str(subject)[:120],
         "receipt": int(proposal.receipt or 0),
@@ -131,6 +173,21 @@ def _save_directory(group, event, subject, proposal):
         "expires_at": float(proposal.wall_expires or 0),
         "task_id": str(proposal.task_id or ""),
     }
+    if target_group:
+        payload["target_group_id"] = target_group
+    if _is_private_event(event):
+        store = _get_private_store()
+        for item in store.list_authorization_pending(scope_key):
+            value = item.get("value") or {}
+            if (
+                item.get("entry_key") != key
+                and value.get("subject") == payload["subject"]
+                and int(value.get("target_group_id") or 0) == target_group
+            ):
+                store.delete_authorization_pending(item["entry_key"])
+        store.save_authorization_pending(key, scope_key, payload, time())
+        return
+    db = _group_state_db(group, event)
     if db is not None:
         for item in db.list_service_state_entries("authorization", "pending"):
             value = item.get("value") if isinstance(item, dict) else None
@@ -146,30 +203,26 @@ def _save_directory(group, event, subject, proposal):
                 db.delete_service_state_entry("authorization", "pending", item["entry_key"])
         db.upsert_service_state_entry("authorization", "pending", key, payload)
         return
-    if _is_private_event(event):
-        store = _get_private_store()
-        for item in store.list_authorization_pending(scope_key):
-            value = item.get("value") or {}
-            if item.get("entry_key") != key and value.get("subject") == payload["subject"]:
-                store.delete_authorization_pending(item["entry_key"])
-        store.save_authorization_pending(key, scope_key, payload, time())
 
 
 def _delete_directory(group, event, subject):
     key = _authorization_key(event, subject)
+    if _is_private_event(event):
+        _get_private_store().delete_authorization_pending(key)
+        return
     db = _group_state_db(group, event)
     if db is not None:
         db.delete_service_state_entry("authorization", "pending", key)
-        return
-    if _is_private_event(event):
-        _get_private_store().delete_authorization_pending(key)
 
 
 def _stored_directory(event, *, group=None):
-    group_id = int(getattr(event, "group_id", None) or 0)
+    private = _is_private_event(event)
+    group_id = 0 if private else int(getattr(event, "group_id", None) or 0)
     reply_id = getattr(getattr(event, "reply", None), "message_id", None)
     rows = []
-    if group_id:
+    if private:
+        rows = _get_private_store().list_authorization_pending(_directory_scope(event))
+    elif group_id:
         if group is None:
             try:
                 from .group import group_context_factory
@@ -181,8 +234,6 @@ def _stored_directory(event, *, group=None):
         if db is None:
             return []
         rows = db.list_service_state_entries("authorization", "pending")
-    elif _is_private_event(event):
-        rows = _get_private_store().list_authorization_pending(_directory_scope(event))
     else:
         return []
     result = []
@@ -206,20 +257,21 @@ def _delete_stored_directory(group, event, row):
     key = str(row.get("entry_key") or "")
     if not key:
         return
+    if _is_private_event(event):
+        _get_private_store().delete_authorization_pending(key)
+        return
     db = _group_state_db(group, event)
     if db is not None:
         db.delete_service_state_entry("authorization", "pending", key)
-    elif _is_private_event(event):
-        _get_private_store().delete_authorization_pending(key)
 
 
 def _authorization_consumed(group, event, subject):
     key = _authorization_key(event, subject)
+    if _is_private_event(event):
+        return _get_private_store().is_authorization_consumed(key)
     db = _group_state_db(group, event)
     if db is not None:
         return db.get_service_state_entry("authorization", "consumed", key) is True
-    if _is_private_event(event):
-        return _get_private_store().is_authorization_consumed(key)
     return False
 
 
@@ -238,7 +290,7 @@ async def offer(group, event, subject, preview, execute, *, cancel=None, timeout
         if cancel:
             cancel()
         return {"success": False, "terminal": True, "message": "原请求已确认过，请核实原结果。需要再次办理时请重新发送请求。"}
-    key = scope(event), subject
+    key = _proposal_key(event, subject)
     old = _pending.get(key)
     if old:
         _remove(key, old)
@@ -312,7 +364,7 @@ async def confirm(group, event, subject, preview, *, timeout=300):
     try:
         return await future
     finally:
-        key = scope(event), subject
+        key = _proposal_key(event, subject)
         current = _pending.get(key)
         if current and current.execute is accept:
             _remove(key, current)
@@ -345,21 +397,20 @@ def decision(event):
 
 
 def candidates(event):
-    identity = scope(event)
     reply = getattr(getattr(event, "reply", None), "message_id", None)
     return [(key, plan) for key, plan in list(_pending.items())
-            if key[0] == identity and (not reply or plan.receipt == reply)]
+            if _pending_matches(event, plan, key) and (not reply or plan.receipt == reply)]
 
 
 def pending_for_scope(event, limit=6):
     """当前发话人名下未过期待确认方案的检索目录，不执行也不暴露其他成员方案。"""
-    identity = scope(event)
     now = monotonic()
     result = []
     active_directory_keys = set()
-    for (owner, subject), plan in list(_pending.items()):
-        if owner != identity:
+    for key, plan in list(_pending.items()):
+        if not _pending_matches(event, plan, key):
             continue
+        subject = key[1]
         try:
             active_directory_keys.add(_authorization_key(plan.event, plan.subject))
         except (AttributeError, TypeError):
@@ -367,14 +418,18 @@ def pending_for_scope(event, limit=6):
         remaining = int(max(0, plan.expires - now))
         if not remaining:
             continue
-        result.append({
+        item = {
             "subject": str(plan.subject),
             "preview": str(plan.preview)[:240],
             "expires_in": remaining,
             "receipt": int(plan.receipt or 0),
             "state": "active",
             "actionable": True,
-        })
+        }
+        origin = getattr(plan, "event", None)
+        if origin is not None and _private_target_group(origin):
+            item["target_group_id"] = _private_target_group(origin)
+        result.append(item)
         if len(result) >= max(1, int(limit)):
             return result
     try:
@@ -389,11 +444,14 @@ def pending_for_scope(event, limit=6):
         value = row.get("value") if isinstance(row, dict) else None
         if not isinstance(value, dict):
             continue
+        expected_group = 0 if _is_private_event(event) else int(getattr(event, "group_id", 0) or 0)
+        if int(value.get("group_id") or 0) != expected_group:
+            continue
         try:
             expires_at = float(value.get("expires_at") or 0)
         except (TypeError, ValueError):
             expires_at = 0
-        result.append({
+        item = {
             "subject": str(value.get("subject") or "待确认方案")[:120],
             "preview": "该待确认方案来自此前进程，执行授权已失效，不会继续执行。",
             "expires_in": 0,
@@ -401,7 +459,10 @@ def pending_for_scope(event, limit=6):
             "state": "expired" if expires_at and expires_at <= wall_now else "stale",
             "stale": True,
             "actionable": False,
-        })
+        }
+        if int(value.get("target_group_id") or 0):
+            item["target_group_id"] = int(value.get("target_group_id") or 0)
+        result.append(item)
         if len(result) >= max(1, int(limit)):
             break
     return result
@@ -409,16 +470,16 @@ def pending_for_scope(event, limit=6):
 
 def _consume_authorization(plan):
     """只留原请求的防重标记，不保存回调、预演正文或可复用授权。"""
-    db = getattr(plan.group, "db", None)
     key = _authorization_key(plan.event, plan.subject)
+    if _is_private_event(plan.event):
+        return _get_private_store().reserve_authorization_consumed(key, time())
+    db = getattr(plan.group, "db", None)
     if getattr(plan.event, "group_id", None) and hasattr(db, "conn"):
         with db.conn:
             return db.conn.execute(
                 "INSERT OR IGNORE INTO service_state_entries(service_name,scope,entry_key,value_json)"
                 " VALUES ('authorization','consumed',?,'true')", (key,),
             ).rowcount == 1
-    if _is_private_event(plan.event):
-        return _get_private_store().reserve_authorization_consumed(key, time())
     return True
 
 
@@ -465,6 +526,25 @@ async def respond(event, *, other_pending=False, group=None):
             )
             await send(plan.group, event, "方案已过期。" if expired else "已取消，未执行。")
         else:
+            target_group = _private_target_group(plan.event)
+            if target_group:
+                try:
+                    member = await plan.group.get_group_member_info(plan.event.user_id)
+                except Exception:
+                    member = None
+                try:
+                    verified = int((member or {}).get("user_id") or 0) == int(plan.event.user_id)
+                except (AttributeError, TypeError, ValueError):
+                    verified = False
+                if not verified:
+                    if plan.cancel:
+                        plan.cancel()
+                    _record_plan_state(
+                        status="cancelled",
+                        authorization={"state": "membership_invalid"},
+                    )
+                    await send(plan.group, event, "目标群成员资格已变化，未执行。")
+                    return True
             try:
                 accepted = _consume_authorization(plan)
             except Exception:

@@ -190,6 +190,29 @@ def peek_game_settlements(*, bot_id, group_id, limit=3, now=None, path=None):
     ]
 
 
+def _compact_game_record(record):
+    participants = []
+    for item in (record.get("participants") or [])[:12]:
+        if not isinstance(item, dict):
+            continue
+        participants.append({
+            key: item.get(key)
+            for key in ("seat", "name", "role", "camp", "dead", "winner")
+            if item.get(key) not in (None, "")
+        })
+    details = record.get("details") or {}
+    return {
+        "record_id": record.get("record_id"),
+        "game": record.get("game"),
+        "created_at": record.get("created_at"),
+        "mode": details.get("mode"),
+        "player_count": details.get("players"),
+        "result": record.get("result") or {},
+        "participants": participants,
+        "key_events": list(record.get("key_events") or [])[-8:],
+    }
+
+
 def build_recent_game_context(*, bot_id, group_id, limit=1, now=None):
     records = list_game_settlements(
         bot_id=bot_id,
@@ -197,29 +220,55 @@ def build_recent_game_context(*, bot_id, group_id, limit=1, now=None):
         limit=max(1, min(3, int(limit or 1))),
         now=now,
     )
-    compact = []
-    for record in records:
-        participants = []
-        for item in (record.get("participants") or [])[:12]:
-            if not isinstance(item, dict):
-                continue
-            participants.append({
-                key: item.get(key)
-                for key in ("seat", "name", "role", "camp", "dead", "winner")
-                if item.get(key) not in (None, "")
-            })
-        details = record.get("details") or {}
-        compact.append({
-            "record_id": record.get("record_id"),
-            "game": record.get("game"),
-            "created_at": record.get("created_at"),
-            "mode": details.get("mode"),
-            "player_count": details.get("players"),
-            "result": record.get("result") or {},
-            "participants": participants,
-            "key_events": list(record.get("key_events") or [])[-8:],
-        })
-    return compact
+    return [_compact_game_record(record) for record in records]
+
+
+def peek_recent_game_context(*, bot_id, group_id, limit=1, now=None, path=None):
+    """只读返回当前群保留期内的紧凑结算事实，不创建存储或修改数据。"""
+    target = Path(path or RECORD_DB_PATH)
+    if not target.is_file():
+        return []
+    current = float(now if now is not None else datetime.now(timezone.utc).timestamp())
+    try:
+        connection = sqlite3.connect(
+            f"file:{target.resolve().as_posix()}?mode=ro",
+            uri=True,
+            timeout=1,
+        )
+    except sqlite3.Error:
+        return []
+    try:
+        rows = connection.execute(
+            "SELECT record_id, game, created_at, payload_json FROM game_settlements "
+            "WHERE bot_id=? AND group_id=? AND expires_at>? "
+            "ORDER BY created_at DESC LIMIT ?",
+            (
+                str(bot_id),
+                str(group_id),
+                current,
+                max(1, min(3, int(limit or 1))),
+            ),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        connection.close()
+    records = []
+    for row in rows:
+        try:
+            payload = json.loads(row[3])
+        except Exception:
+            payload = {}
+        record = {
+            "record_id": str(row[0]),
+            "game": str(row[1]),
+            "created_at": datetime.fromtimestamp(
+                float(row[2]), BOT_TIMEZONE,
+            ).isoformat(),
+            **payload,
+        }
+        records.append(_compact_game_record(record))
+    return records
 
 
 class _SettlementInput(BaseModel):
@@ -281,6 +330,7 @@ __all__ = [
     "build_recent_game_context",
     "get_game_record_store",
     "list_game_settlements",
+    "peek_recent_game_context",
     "peek_game_settlements",
     "register_game_record_tools",
     "save_game_settlement",

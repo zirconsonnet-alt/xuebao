@@ -166,13 +166,29 @@ def test_farm_harvest_reward_is_once_per_day_across_groups_without_using_game_ca
         game = coordinator.award_game_win(
             bot_id="bot", group_id=456, user_id=7, game="logic_bingo", event_id="bingo-1",
         )
+        for game_name, event_id, expected in (
+            ("logic_bingo", "bingo-2", 6),
+            ("who_is_spy", "spy-1", 2),
+            ("who_is_spy", "spy-2", 1),
+            ("math24", "math-1", 0),
+        ):
+            result = coordinator.award_game_win(
+                bot_id="bot",
+                group_id=456,
+                user_id=7,
+                game=game_name,
+                event_id=event_id,
+            )
+            assert result["awarded"] == expected
+        usage = coordinator.usage(bot_id="bot", user_id=7)
         assert first["awarded"] == 3
         assert second["awarded"] == 0
         assert game["awarded"] == 6
+        assert usage == {"five_game_total": 15, "farm_harvest": 3}
     finally:
         coordinator.conn.close()
     assert balance(tmp_path, 123, 7) == 3
-    assert balance(tmp_path, 456, 7) == 6
+    assert balance(tmp_path, 456, 7) == 15
 
 
 def test_pending_farm_reward_keeps_original_reward_date_across_midnight(tmp_path):

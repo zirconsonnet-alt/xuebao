@@ -35,29 +35,51 @@ class DialectlistArgs:
 
 
 def _parse_flags(raw: str) -> DialectlistArgs:
-    tokens = [item for item in raw.strip().split() if item]
+    tokens = re.findall(r'''"[^"]*"|'[^']*'|\S+''', raw.strip())
+    tokens = [
+        item[1:-1] if len(item) >= 2 and item[0] == item[-1] and item[0] in {"'", '"'} else item
+        for item in tokens
+    ]
     result = DialectlistArgs()
     index = 0
     while index < len(tokens):
         token = tokens[index]
-        if token in {"-g", "--group_id"} and index + 1 < len(tokens):
-            result.group_id = tokens[index + 1]
-            index += 2
+        if token in {"-g", "--group_id"}:
+            if index + 1 < len(tokens):
+                result.group_id = tokens[index + 1]
+                index += 2
+            else:
+                index += 1
             continue
-        if token in {"-k", "--keyword"} and index + 1 < len(tokens):
-            result.keyword = tokens[index + 1]
-            index += 2
+        if token in {"-k", "--keyword"}:
+            index += 1
+            parts = []
+            while index < len(tokens):
+                value = tokens[index]
+                if (
+                    value in {"-g", "--group_id", "-k", "--keyword"}
+                    or value in TIME_TYPES
+                    or _looks_like_history_token(value)
+                ):
+                    break
+                parts.append(value)
+                index += 1
+            result.keyword = " ".join(parts).strip() or None
             continue
         if result.time_type is None and token in TIME_TYPES:
             result.time_type = token
             index += 1
             continue
-        if result.time_range is None:
+        if result.time_range is None and _looks_like_history_token(token):
             result.time_range = token
             index += 1
             continue
         index += 1
     return result
+
+
+def _looks_like_history_token(value: str) -> bool:
+    return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[~～]\d{4}-\d{2}-\d{2})?", value or ""))
 
 
 def _extract_at_user_id(event: GroupMessageEvent) -> Optional[str]:
@@ -328,6 +350,10 @@ class DialectlistService(BaseService):
 
         import nonebot_plugin_saa as saa
         from src.vendors.nonebot_plugin_dialectlist.config import plugin_config
+        from src.vendors.nonebot_plugin_dialectlist.time import (
+            get_datetime_fromisoformat_with_timezone,
+            get_datetime_now_with_timezone,
+        )
         from src.vendors.nonebot_plugin_dialectlist.utils import get_user_message_counts, got_rank
 
         raw = arg.extract_plain_text().strip()
@@ -340,13 +366,37 @@ class DialectlistService(BaseService):
         if parsed.group_id and str(parsed.group_id) != str(event.group_id):
             await self.group.send_msg("群聊仅可查询本群统计。")
             return
+        start = stop = None
+        try:
+            now = get_datetime_now_with_timezone()
+            if parsed.time_type:
+                start, stop = _get_time_range_by_type(now, parsed.time_type)
+                if parsed.time_type == "历史" and parsed.time_range:
+                    start, stop = _parse_history_range(
+                        now,
+                        parsed.time_range,
+                        get_datetime_fromisoformat_with_timezone,
+                    )
+            elif parsed.time_range:
+                start, stop = _parse_history_range(
+                    now,
+                    parsed.time_range,
+                    get_datetime_fromisoformat_with_timezone,
+                )
+        except ValueError as exc:
+            await self.group.send_msg(f"❌ {exc}")
+            return
         group_id = str(event.group_id)
+        time_filter = {}
+        if start is not None or stop is not None:
+            time_filter = {"time_start": start, "time_stop": stop}
         data = await get_user_message_counts(
             keyword=parsed.keyword,
             scene_ids=[str(group_id)],
             user_ids=[str(user_id)],
             types=["message"],
             exclude_user_ids=plugin_config.excluded_people,
+            **time_filter,
         )
         rank = got_rank(data)
         count = rank[0][1] if rank else 0

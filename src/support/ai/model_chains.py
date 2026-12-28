@@ -1,8 +1,7 @@
 """AI 模型链条配置。
 
 语言模型链仍在 `config/ai_model_chains.json` 维护；识图、视频理解和画图
-优先使用 `src/services/_vision/model_catalog.py` 的 ModelScope 自动目录。
-旧视觉/画图配置只在首次迁移或自动目录不可用时作为启动兜底。
+只使用 `src/services/_vision/model_catalog.py` 的 ModelScope 自动目录。
 """
 
 import copy
@@ -18,8 +17,6 @@ AI_MODEL_LISTS_CONFIG_PATH = AI_MODEL_CHAINS_CONFIG_PATH
 
 _MODEL_CHAIN_DEFAULTS: Dict[str, List[str]] = {
     "llm_models": [DEFAULT_LLM_MODEL],
-    "vision_models": [],
-    "image_generation_models": [],
 }
 
 
@@ -74,8 +71,15 @@ def load_ai_model_chains() -> Dict[str, List[str]]:
     if not raw:
         raw = copy.deepcopy(_MODEL_CHAIN_DEFAULTS)
     normalized = _normalize_model_chains(raw)
-    if normalized != raw or not AI_MODEL_CHAINS_CONFIG_PATH.exists():
-        _write_json_dict(AI_MODEL_CHAINS_CONFIG_PATH, normalized)
+    needs_write = not AI_MODEL_CHAINS_CONFIG_PATH.exists()
+    for key, value in normalized.items():
+        if raw.get(key) != value:
+            needs_write = True
+            break
+    if needs_write:
+        persisted = dict(raw)
+        persisted.update(normalized)
+        _write_json_dict(AI_MODEL_CHAINS_CONFIG_PATH, persisted)
     return normalized
 
 
@@ -88,13 +92,11 @@ def get_llm_model_chain(primary_model: str | None = None) -> List[str]:
 
 
 def get_vision_model_chain() -> List[str]:
-    chains = load_ai_model_chains()
-    return _dedupe_models(list(chains.get("vision_models") or []))
+    return []
 
 
 def get_image_generation_model_chain() -> List[str]:
-    chains = load_ai_model_chains()
-    return _dedupe_models(list(chains.get("image_generation_models") or []))
+    return []
 
 
 __all__ = [

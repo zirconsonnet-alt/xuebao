@@ -287,6 +287,19 @@ _FUNCTIONAL = re.compile(
     re.I,
 )
 _UNSET = object()
+_DIALECTLIST_QUERY_PREFIX = re.compile(
+    r"^(?:(?:麻烦|请|帮我|劳驾|给我)?\s*(?:看看|看一下|查看|查询|查一下|查查|翻翻)\s*)+"
+)
+_DIALECTLIST_RANGE = re.compile(
+    r"(?:从\s*)?(?P<start>\d{4}-\d{2}-\d{2})\s*(?:到|至|~|～|—)\s*"
+    r"(?P<end>\d{4}-\d{2}-\d{2})"
+)
+_DIALECTLIST_DATE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
+_DIALECTLIST_GROUP_FLAG = re.compile(r"(?:^|\s)(?:-g|--group_id)\s+(\d{5,12})\b")
+_DIALECTLIST_GROUP_WORD = re.compile(r"群号?\s*(?:是|为|[:：])?\s*(\d{5,12})\b")
+_DIALECTLIST_PERIOD_ITEMS = tuple(
+    sorted(_PERIODS.items(), key=lambda item: len(item[0]), reverse=True)
+)
 
 
 def _quantity(raw):
@@ -300,6 +313,68 @@ def _quantity(raw):
         left, _, right = raw.partition("十")
         return str(10 * digits.index(left or "一") + digits.index(right or "零"))
     return ""
+
+
+def _extract_dialectlist_keyword(text):
+    patterns = (
+        r"(?:^|\s)(?:-k|--keyword)\s+(?P<value>.+?)(?=\s+(?:-g|--group_id)\b|$)",
+        (
+            r"(?:关键词|关键字)(?:是|为|[:：])?\s*(?P<value>.+?)"
+            r"(?=$|[，,。；;\n]|\s+(?:-g|--group_id)\b|\s*(?:的)?(?:B话|记录|榜|排行))"
+        ),
+        r"(?:带|包含|含有|提到)(?:着|有)?\s*(?P<value>.+?)(?=\s*(?:的)?(?:B话|记录|榜|排行)|[，,。；;\n]|$)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, re.I)
+        if not match:
+            continue
+        value = match["value"].strip().strip("“”\"'‘’「」《》").strip(" ，,：:")
+        value = re.sub(r"\s*(?:这个|这些)?(?:关键词|关键字)$", "", value).strip()
+        if value:
+            probe = text[: match.start()] + (" " * (match.end() - match.start())) + text[match.end() :]
+            return value, probe
+    return None, text
+
+
+def _parse_dialectlist_request(text):
+    value = _DIALECTLIST_QUERY_PREFIX.sub("", str(text or "").strip()).strip()
+    if not value or not re.search(r"B话|废话", value, re.I):
+        return None
+
+    keyword, probe = _extract_dialectlist_keyword(value)
+    group_id = None
+    for pattern in (_DIALECTLIST_GROUP_FLAG, _DIALECTLIST_GROUP_WORD):
+        if match := pattern.search(probe):
+            group_id = match.group(1)
+            break
+
+    period = None
+    for alias, mapped in _DIALECTLIST_PERIOD_ITEMS:
+        if alias in probe:
+            period = mapped
+            break
+
+    range_match = _DIALECTLIST_RANGE.search(probe)
+    date_match = None if range_match else _DIALECTLIST_DATE.search(probe)
+    has_rank_marker = bool(re.search(r"榜|排行", probe))
+    if not any((period, range_match, date_match, keyword, group_id, has_rank_marker)):
+        return None
+
+    flags = []
+    command = "B话榜"
+    if range_match:
+        command = "历史B话榜"
+        flags.append(f"{range_match['start']}~{range_match['end']}")
+    elif date_match:
+        command = "历史B话榜"
+        flags.append(date_match.group(1))
+    elif period:
+        command = f"{period}B话榜"
+    if group_id:
+        flags.extend(["-g", group_id])
+    if keyword:
+        flags.extend(["-k", keyword])
+    return Request(command, " ".join(flags))
 
 
 def _parse_body(text):
@@ -338,6 +413,8 @@ def _parse_body(text):
         if match := re.fullmatch(pattern, text, re.I):
             arg = " ".join(part.strip() for part in match.groups() if part and part.strip())
             return Request(name, arg)
+    if dialectlist_request := _parse_dialectlist_request(text):
+        return dialectlist_request
     if match := re.fullmatch(r"(.{1,5}?)的?(词云|B话榜|B话排行榜)", text, re.I):
         if period := _PERIODS.get(match[1]):
             return Request(period + ("词云" if match[2] == "词云" else "B话榜"))
@@ -382,8 +459,15 @@ def _interpret_text(raw, *, addressed=False):
             return None
     if request.command == "生成图片" and re.search(r"(?:再画|各一张|另[一两]张|还要一张|再来一张|另一幅)", request.argument):
         return None
-    if not addressed and not _PREFIX.match(raw).end() and not lookup and not re.match(
-        r"^(?:打开|开启|关闭|取消|设置|更换|进入|切换|报名|参加|加入|来一|开一|每天|我来主持|收集第)", body
+    if (
+        not addressed
+        and not _PREFIX.match(raw).end()
+        and not lookup
+        and not request.command.endswith("B话榜")
+        and not re.match(
+            r"^(?:打开|开启|关闭|取消|设置|更换|进入|切换|报名|参加|加入|来一|开一|每天|我来主持|收集第)",
+            body,
+        )
     ):
         return None
     return request

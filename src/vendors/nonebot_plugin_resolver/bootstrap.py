@@ -1367,6 +1367,84 @@ async def stage_video_for_onebot(data_path: str) -> str:
     return str(target_path)
 
 
+class _ResolverConfirmationGroup:
+    """确认层需要的最小群适配器，只在无法取得正式群上下文时兜底。"""
+
+    def __init__(self, bot: Bot, event: Event, group_id: int):
+        self.bot = bot
+        self.event = event
+        self.group_id = group_id
+
+    async def send_msg(self, message):
+        sender = getattr(self.bot, "send_group_msg", None)
+        if callable(sender):
+            return await sender(group_id=self.group_id, message=message)
+        return await self.bot.send(self.event, message)
+
+    async def delete_msg(self, message_id: int):
+        return await self.bot.delete_msg(message_id=message_id)
+
+
+def _confirmation_group(event: Event):
+    group_id = getattr(event, "group_id", None)
+    if not group_id:
+        return None
+    try:
+        from src.support.group import group_context_factory
+
+        group = group_context_factory.get_group(
+            int(group_id),
+            self_id=getattr(event, "self_id", None),
+        )
+        if callable(getattr(group, "send_msg", None)):
+            return group
+    except Exception as exc:
+        logger.debug(f"解析视频上传确认群上下文失败: {type(exc).__name__}")
+    try:
+        bot = current_bot.get(None)
+    except Exception:
+        bot = None
+    if bot is None:
+        return None
+    return _ResolverConfirmationGroup(bot, event, int(group_id))
+
+
+def _is_group_public_file_upload(event: Event) -> bool:
+    if isinstance(event, GroupMessageEvent):
+        return True
+    return (
+        getattr(event, "message_type", None) != "private"
+        and getattr(event, "group_id", None) is not None
+    )
+
+
+async def _confirm_large_group_file(
+    event: Event,
+    *,
+    file_name: str,
+    file_size_mb: int,
+) -> bool:
+    group = _confirmation_group(event)
+    if group is None:
+        return False
+    from src.support.authorization import confirm
+
+    preview = (
+        f"群 {getattr(event, 'group_id', 0)} · 操作者 {getattr(event, 'user_id', 0)}\n"
+        f"解析文件 {file_size_mb} MB 超过 {VIDEO_MAX_MB} MB，"
+        f"将上传到群文件：{file_name}"
+    )
+    return bool(
+        await confirm(
+            group,
+            event,
+            "上传大型视频到群文件",
+            preview,
+            timeout=300,
+        )
+    )
+
+
 async def auto_video_send(event: Event, data_path: str) -> bool:
     """
     自动判断视频类型并进行发送，支持群发和私发
@@ -1390,6 +1468,13 @@ async def auto_video_send(event: Event, data_path: str) -> bool:
         file_size_in_mb = get_file_size_mb(shared_path)
         # 如果视频大于 100 MB 自动转换为群文件
         if file_size_in_mb > VIDEO_MAX_MB:
+            if _is_group_public_file_upload(event):
+                if not await _confirm_large_group_file(
+                    event,
+                    file_name=Path(shared_path).name,
+                    file_size_mb=file_size_in_mb,
+                ):
+                    return False
             fallback_notice = Message(
                 f"当前解析文件 {file_size_in_mb} MB 大于 {VIDEO_MAX_MB} MB，尝试改用文件方式发送，请稍等..."
             )

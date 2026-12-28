@@ -44,6 +44,7 @@ BACKGROUND_FOLLOWUP_RULE = (
     "先用 find_messages（按发送人、媒体类型、消息前后顺序）或 search_chat_history（按关键词、时间、游标）定位 message_id，"
     "再用 inspect_message_media 按需查看该消息中的图片或视频；收藏历史表情用 save_meme 并传 target_message_id。"
     "游戏记录用 get_game_settlement_record，规则用 search_game_knowledge，待确认方案与异步任务以 retrieval_manifest 中的状态为准。"
+    "recent_game_record 是程序生成的已完成对局事实，仅说明模式、人数、胜负、参与者角色和关键事件，不代表当前对局身份或操作授权。"
     "句柄存在但未调用工具前，不得声称看过内容；工具失败或媒体过期时如实说明边界。"
     "用户明确纠正措辞时直接采用用户给出的新说法，不重复被否定的旧限定词，也不要假装没听到。"
     "用户质疑有没有在听或表达不满时，先承认并复述刚才的纠正/要点，再回应，不反问“你说吧”。"
@@ -52,7 +53,7 @@ BACKGROUND_FOLLOWUP_RULE = (
 
 def _conversation_background(service_config: Dict[str, Any]) -> Dict[str, Any]:
     from .context_retrieval import compose_model_turns
-    return {
+    background = {
         "recent_turns": compose_model_turns(
             service_config.get("_conversation_records", []),
             service_config.get("_assistant_replies", []),
@@ -64,6 +65,9 @@ def _conversation_background(service_config: Dict[str, Any]) -> Dict[str, Any]:
         ],
         "background_image_jobs": service_config.get("_image_jobs", []),
     }
+    if service_config.get("_recent_game_record"):
+        background["recent_game_record"] = list(service_config["_recent_game_record"])
+    return background
 
 
 def _build_member_identity_fallback(event: GroupMessageEvent) -> Dict[str, Any]:
@@ -284,9 +288,62 @@ class GroupReplyMixin(GroupStateMixin):
     def _record_reply(self, user_id: int):
         self.user_reply_history[user_id].append(time.time())
 
+    @staticmethod
+    def _normalized_echo_text(value, names=()):
+        text = re.sub(
+            r"[\s，。！？、,.!?;；:：~～\"'“”‘’()（）\[\]【】<>《》]+",
+            "",
+            str(value or ""),
+        ).casefold()
+        for name in sorted({str(item or "").strip() for item in names if str(item or "").strip()}, key=len, reverse=True):
+            normalized_name = name.casefold()
+            if text.startswith(normalized_name):
+                text = text[len(normalized_name):]
+                break
+        return text
+
+    def _is_echo_response(self, context: Dict[str, Any], response: str) -> bool:
+        config = context.get("service_config") or {}
+        user_text = config.get("_conversation_user_text") or context.get("message") or ""
+        character = getattr(self, "character", None)
+        names = (
+            getattr(character, "name", ""),
+            getattr(self, "nickname", ""),
+            "雪豹",
+        )
+        normalized_user = self._normalized_echo_text(user_text, names)
+        normalized_reply = self._normalized_echo_text(response, names)
+        return len(normalized_user) >= 4 and normalized_reply == normalized_user
+
     async def _get_response(self, context: Dict[str, Any]) -> str:
         text = await self.call_api(context)
-        return text if text and text.strip() else ""
+        text = text if text and text.strip() else ""
+        if not text or not self._is_echo_response(context, text):
+            return text
+        print("[群聊] 模型原样复述用户输入，已拦截并尝试纠正")
+        if context.get("_task_tool_results"):
+            return ""
+        original_messages = list(self.msg_list)
+        retry_messages = list(original_messages)
+        correction = make_dict(
+            "system",
+            "上一条候选回复只是原样复述了用户提问，没有回答问题。请直接针对用户问题自然回答，不要重复提问，也不要只改写问题。",
+        )
+        if retry_messages and retry_messages[-1].get("role") == "user":
+            retry_messages.insert(len(retry_messages) - 1, correction)
+        else:
+            retry_messages.append(correction)
+        self.msg_list = retry_messages
+        try:
+            retried = await self.call_api(context)
+        except Exception:
+            retried = ""
+        finally:
+            self.msg_list = original_messages
+        retried = str(retried or "").strip()
+        if not retried or self._is_echo_response(context, retried):
+            return ""
+        return retried
 
     async def _sync_recent_assistant_outputs(self, event: GroupMessageEvent):
         try:

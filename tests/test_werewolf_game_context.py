@@ -212,6 +212,173 @@ def test_private_history_is_isolated_per_player():
     assert '公开消息' in str(second_snapshot['messages'])
 
 
+def test_search_history_applies_phase_keyword_and_cursor_to_messages_and_actions():
+    manager = make_manager([Role.VILLAGER])
+    context = make_context(manager)
+    player = manager.all_players[0]
+    context.observe_public(
+        'NIGHT TARGET public',
+        phase=Phase.NIGHT,
+        manager=manager,
+    )
+    context.observe_private(
+        player.id,
+        'NIGHT TARGET private',
+        phase=Phase.NIGHT,
+    )
+    context.observe_public(
+        'DAY TARGET first',
+        phase=Phase.DAY,
+        manager=manager,
+    )
+    context.record_action(
+        player.id,
+        Phase.NIGHT,
+        'NIGHT TARGET action',
+        'executed',
+    )
+    context.record_action(
+        player.id,
+        Phase.DAY,
+        'DAY TARGET action',
+        'executed',
+    )
+    context.observe_public(
+        'DAY TARGET future',
+        phase=Phase.DAY,
+        manager=manager,
+    )
+    before_messages = [dict(item) for item in context.messages[player.id]]
+    before_actions = [dict(item) for item in context.actions[player.id]]
+
+    night = context.search_history(
+        player.id,
+        query='target',
+        phase=Phase.NIGHT,
+    )
+    assert [item['channel'] for item in night] == [
+        'public',
+        'private',
+        'own_action',
+    ]
+    assert night[0]['text'] == 'NIGHT TARGET public'
+    assert night[1]['text'] == 'NIGHT TARGET private'
+    assert '"phase": "夜晚"' in night[-1]['text']
+    assert '"command": "NIGHT TARGET action"' in night[-1]['text']
+    assert context.search_history(
+        player.id,
+        query='target',
+        phase=Phase.NIGHT.value,
+    ) == night
+
+    before_second_event = context.search_history(
+        player.id,
+        query='target',
+        phase=Phase.NIGHT,
+        before_event_id=2,
+    )
+    assert [item['text'] for item in before_second_event] == [
+        'NIGHT TARGET public',
+    ]
+
+    day = context.search_history(
+        player.id,
+        query='target',
+        phase=Phase.DAY,
+        before_event_id=4,
+    )
+    assert [item['channel'] for item in day] == ['public', 'own_action']
+    assert day[0]['text'] == 'DAY TARGET first'
+    assert '"command": "DAY TARGET action"' in day[1]['text']
+    assert 'DAY TARGET future' not in str(day)
+    limited = context.search_history(
+        player.id,
+        query='target',
+        phase=Phase.DAY,
+        before_event_id=4,
+        limit=1,
+    )
+    assert limited == [day[1]]
+
+    night[0]['text'] = '已修改的查询副本'
+    assert context.messages[player.id] == before_messages
+    assert context.actions[player.id] == before_actions
+
+
+def test_search_history_keeps_private_permissions_and_hides_future_records():
+    manager = make_manager([Role.SEER, Role.WEREWOLF, Role.VILLAGER])
+    context = make_context(manager)
+    seer, wolf, villager = manager.all_players
+    context.observe_private(
+        seer.id,
+        '🔮 SEER TARGET private',
+        phase=Phase.NIGHT,
+    )
+    context.observe_private(
+        wolf.id,
+        'WOLF TARGET private',
+        kind='wolf_chat',
+        phase=Phase.NIGHT,
+    )
+    context.record_action(
+        wolf.id,
+        Phase.NIGHT,
+        'WOLF TARGET action',
+        'executed',
+        visibility='wolf_team',
+    )
+    context.observe_public(
+        f'{villager.name}：PUBLIC TARGET now',
+        phase=Phase.DAY,
+        manager=manager,
+    )
+    cursor = max(
+        item['event_id'] for item in context.messages[seer.id]
+    ) + 1
+    context.observe_public(
+        f'{villager.name}：FUTURE TARGET',
+        phase=Phase.NIGHT,
+        manager=manager,
+    )
+    context.record_action(
+        seer.id,
+        Phase.NIGHT,
+        'FUTURE TARGET action',
+        'executed',
+    )
+
+    seer_results = context.search_history(
+        seer.id,
+        query='target',
+    )
+    wolf_results = context.search_history(
+        wolf.id,
+        query='target',
+    )
+    villager_results = context.search_history(
+        villager.id,
+        query='target',
+    )
+    assert 'SEER TARGET private' in str(seer_results)
+    assert 'WOLF TARGET' not in str(seer_results)
+    assert 'FUTURE TARGET' in str(seer_results)
+    assert 'WOLF TARGET private' in str(wolf_results)
+    assert 'WOLF TARGET action' in str(wolf_results)
+    assert 'SEER TARGET' not in str(wolf_results)
+    assert 'PUBLIC TARGET' in str(villager_results)
+    assert 'SEER TARGET' not in str(villager_results)
+    assert 'WOLF TARGET' not in str(villager_results)
+    assert context.search_history(9999, query='target') == []
+
+    bounded = context.search_history(
+        seer.id,
+        query='target',
+        phase='夜晚',
+        before_event_id=cursor,
+    )
+    assert [item['text'] for item in bounded] == ['🔮 SEER TARGET private']
+
+
 def test_round_summary_keeps_fixed_self_facts_and_wolf_team_history():
     manager = make_manager([Role.VILLAGER, Role.WEREWOLF, Role.WEREWOLF])
     context = make_context(manager)

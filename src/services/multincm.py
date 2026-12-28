@@ -40,6 +40,32 @@ MULTINCM_SUPPORT_MODULES: tuple[str, ...] = (
     "interaction",
 )
 
+_MUSIC_KIND_ALIASES = {
+    "auto": "auto",
+    "song": "song",
+    "歌曲": "song",
+    "单曲": "song",
+    "album": "album",
+    "专辑": "album",
+    "playlist": "playlist",
+    "歌单": "playlist",
+    "radio": "radio",
+    "电台": "radio",
+    "program": "program",
+    "声音": "program",
+    "节目": "program",
+}
+_COLLECTION_KINDS = {"album", "playlist", "radio"}
+_COLLECTION_CHILD_KINDS = {"album": "song", "playlist": "song", "radio": "program"}
+_SEARCHER_NAMES = {
+    "song": "SongSearcher",
+    "album": "AlbumSearcher",
+    "playlist": "PlaylistSearcher",
+    "radio": "RadioSearcher",
+    "program": "ProgramSearcher",
+}
+_NETEASE_MUSIC_LINK = re.compile(r"(?:music\.163\.com|163cn\.tv)", re.IGNORECASE)
+
 _RUNTIME_ACTIVATED = False
 _STARTUP_HOOK_REGISTERED = False
 
@@ -368,6 +394,325 @@ class MultiNCMService(BaseService):
                 continue
         return None
 
+    @staticmethod
+    def _normalize_music_kind(value: Any) -> str | None:
+        return _MUSIC_KIND_ALIASES.get(str(value or "song").strip().lower())
+
+    @staticmethod
+    def _normalize_item_id(value: Any) -> Any:
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+        return value
+
+    @staticmethod
+    def _list_value(value: Any) -> list:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return value
+        if isinstance(value, (tuple, set)):
+            return list(value)
+        return [value]
+
+    @staticmethod
+    def _item_kind(item: Any) -> str | None:
+        link_types = tuple(getattr(item, "link_types", ()) or ())
+        if "song" in link_types:
+            return "song"
+        if "program" in link_types or "dj" in link_types:
+            return "program"
+        if "album" in link_types:
+            return "album"
+        if "playlist" in link_types:
+            return "playlist"
+        if "radio" in link_types:
+            return "radio"
+        return None
+
+    @staticmethod
+    def _is_page_result(result: Any) -> bool:
+        return hasattr(result, "content") and hasattr(result, "transform_to_list_cards")
+
+    @staticmethod
+    def _safe_total(source: Any) -> int | None:
+        try:
+            value = source.total_count
+        except Exception:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _serialize_list_item(self, raw: Any, card: Any, kind: str) -> dict:
+        row = {
+            "id": self._normalize_item_id(getattr(raw, "id", None)),
+            "kind": kind,
+            "title": str(getattr(card, "title", "") or ""),
+            "alias": str(getattr(card, "alias", "") or ""),
+            "extras": self._list_value(getattr(card, "extras", None)),
+            "small_extras": self._list_value(getattr(card, "small_extras", None)),
+        }
+        if kind == "song":
+            row["album"] = str(getattr(getattr(raw, "al", None), "name", "") or "")
+        return row
+
+    async def _serialize_single(self, item: Any, kind: str) -> dict:
+        actual_kind = self._item_kind(item) or kind
+        info = await item.get_info()
+        if actual_kind in _COLLECTION_KINDS:
+            name = str(getattr(info, "name", "") or "")
+            return {
+                "id": self._normalize_item_id(getattr(item, "id", None)),
+                "kind": actual_kind,
+                "title": name,
+                "name": name,
+                "creators": list(getattr(info, "creators", ()) or ()),
+                "url": str(getattr(info, "url", "") or ""),
+                "cover_url": str(getattr(info, "cover_url", "") or ""),
+            }
+        return {
+            "id": self._normalize_item_id(getattr(item, "id", None)),
+            "kind": actual_kind,
+            "name": info.display_name,
+            "artists": info.display_artists,
+            "duration": info.display_duration,
+            "url": info.playable_url,
+            "page_url": info.url,
+            "cover_url": info.cover_url,
+        }
+
+    async def _serialize_collection(self, collection: Any, kind: str) -> dict:
+        info = await collection.get_info()
+        name = str(getattr(info, "name", "") or "")
+        return {
+            "id": self._normalize_item_id(getattr(collection, "id", None)),
+            "kind": kind,
+            "title": name,
+            "name": name,
+            "creators": list(getattr(info, "creators", ()) or ()),
+            "url": str(getattr(info, "url", "") or ""),
+            "cover_url": str(getattr(info, "cover_url", "") or ""),
+        }
+
+    async def _page_window(
+        self,
+        source: Any,
+        *,
+        page: int,
+        limit: int,
+        kind: str,
+    ) -> dict:
+        from src.vendors.nonebot_plugin_multincm.config import config as ncm_config
+
+        vendor_limit = max(1, int(getattr(ncm_config, "list_limit", 20) or 20))
+        offset = (page - 1) * limit
+        vendor_page = offset // vendor_limit + 1
+        within = offset % vendor_limit
+        remaining = limit
+        rows = []
+        total = self._safe_total(source)
+
+        while remaining > 0:
+            result = await source.get_page(vendor_page)
+            if result is None:
+                if total is None:
+                    total = offset + len(rows)
+                break
+            if not self._is_page_result(result):
+                if offset == 0 and not rows:
+                    row = await self._serialize_single(result, kind)
+                    row["index"] = 1
+                    return {
+                        "results": [row],
+                        "total": 1,
+                        "has_more": False,
+                        "next_page": None,
+                    }
+                break
+
+            content = list(getattr(result, "content", ()) or ())
+            known_total = self._safe_total(source)
+            if known_total is not None:
+                total = known_total
+            elif total is None:
+                total = offset + max(0, len(content) - within)
+            if not content:
+                break
+            transform = getattr(result, "transform_to_list_cards", None)
+            cards = list(await transform() or ()) if callable(transform) else []
+            chunk = content[within : within + remaining]
+            if not chunk:
+                break
+            for index, raw in enumerate(chunk):
+                card_index = within + index
+                card = cards[card_index] if card_index < len(cards) else None
+                row = self._serialize_list_item(raw, card, kind)
+                row["index"] = offset + len(rows) + 1
+                rows.append(row)
+            remaining -= len(chunk)
+            processed_end = (vendor_page - 1) * vendor_limit + len(content)
+            within = 0
+            vendor_page += 1
+            if total is not None and (offset + len(rows) >= total or processed_end >= total):
+                break
+
+        effective_total = total if total is not None else offset + len(rows)
+        has_more = offset + len(rows) < effective_total
+        return {
+            "results": rows,
+            "total": effective_total,
+            "has_more": has_more,
+            "next_page": page + 1 if has_more else None,
+        }
+
+    def _searcher_for_kind(self, kind: str, keyword: str) -> Any:
+        module_name = f"{MULTINCM_VENDOR_PACKAGE}.data_source.{kind}"
+        module = importlib.import_module(module_name)
+        searcher_name = _SEARCHER_NAMES[kind]
+        return getattr(module, searcher_name)(keyword)
+
+    async def _resolve_music_link(self, text: str) -> Any:
+        from src.vendors.nonebot_plugin_multincm.interaction.resolver import (
+            resolve_from_plaintext,
+        )
+
+        return await resolve_from_plaintext(text, use_cool_down=False)
+
+    async def _collection_page(
+        self,
+        collection: Any,
+        kind: str,
+        *,
+        page: int,
+        limit: int,
+        query: str,
+    ) -> dict:
+        child_kind = _COLLECTION_CHILD_KINDS[kind]
+        window = await self._page_window(
+            collection,
+            page=page,
+            limit=limit,
+            kind=child_kind,
+        )
+        try:
+            collection_info = await self._serialize_collection(collection, kind)
+        except Exception:
+            collection_info = {
+                "id": self._normalize_item_id(getattr(collection, "id", None)),
+                "kind": kind,
+            }
+        return {
+            "success": True,
+            "data": {
+                "kind": kind,
+                "child_kind": child_kind,
+                "query": query,
+                "page": page,
+                "limit": limit,
+                "total": window["total"],
+                "has_more": window["has_more"],
+                "next_page": window["next_page"],
+                "collection": collection_info,
+                "results": window["results"],
+            },
+        }
+
+    async def _resolved_link_result(
+        self,
+        item: Any,
+        *,
+        requested_kind: str,
+        query: str,
+        page: int,
+        limit: int,
+    ) -> dict:
+        actual_kind = self._item_kind(item)
+        if not actual_kind:
+            return {"success": False, "message": "无法识别这个音乐链接的条目类型。"}
+        if requested_kind not in {"auto", "song"} and requested_kind != actual_kind:
+            return {
+                "success": False,
+                "message": f"链接类型是 {actual_kind}，与请求的 {requested_kind} 不一致。",
+            }
+        if actual_kind in _COLLECTION_KINDS:
+            return await self._collection_page(
+                item,
+                actual_kind,
+                page=page,
+                limit=limit,
+                query=query,
+            )
+        row = await self._serialize_single(item, actual_kind)
+        row["index"] = 1
+        return {
+            "success": True,
+            "data": {
+                "kind": actual_kind,
+                "query": query,
+                "page": 1,
+                "limit": limit,
+                "total": 1,
+                "has_more": False,
+                "next_page": None,
+                "results": [row],
+            },
+        }
+
+    async def _get_playable_and_info(self, song_id: int, kind: str) -> tuple[Any, Any]:
+        if kind == "program":
+            from src.vendors.nonebot_plugin_multincm.data_source.program import Program
+
+            item = await Program.from_id(song_id)
+            return item, await item.get_info()
+        return await self._get_song_and_info(song_id)
+
+    async def _get_lyrics_result(self, song_id: int, kind: str) -> dict:
+        try:
+            if kind == "program":
+                from src.vendors.nonebot_plugin_multincm.data_source.program import Program
+
+                item = await Program.from_id(song_id)
+            else:
+                from src.vendors.nonebot_plugin_multincm.data_source.song import Song
+
+                item = await Song.from_id(song_id)
+        except (IndexError, ValueError):
+            return {"success": False, "message": f"未找到歌曲 ID：{song_id}"}
+        except Exception as exc:
+            return {"success": False, "message": f"获取歌词失败: {exc}"}
+
+        try:
+            lyrics = await item.get_lyrics()
+        except Exception as exc:
+            return {"success": False, "message": f"获取歌词失败: {exc}"}
+        data = {
+            "id": self._normalize_item_id(getattr(item, "id", song_id)),
+            "kind": kind,
+            "has_lyrics": bool(lyrics),
+        }
+        if not lyrics:
+            return {
+                "success": True,
+                "message": "该歌曲没有歌词",
+                "delivered": False,
+                "data": data,
+            }
+        try:
+            from nonebot.adapters.onebot.v11 import MessageSegment
+            from src.vendors.nonebot_plugin_multincm.render import render_lyrics
+
+            image = await render_lyrics(groups=lyrics)
+            await self.group.send_msg(MessageSegment.image(bytes(image)))
+        except Exception as exc:
+            return {"success": False, "message": f"歌词渲染或发送失败: {exc}"}
+        return {
+            "success": True,
+            "message": "已发送歌词图片",
+            "delivered": True,
+            "data": data,
+        }
+
     async def prepare_schedule_tool_args(
         self,
         *,
@@ -482,12 +827,22 @@ class MultiNCMService(BaseService):
 
     @ai_tool(
         name="multincm_search_song",
-        desc="用完整作品名及本轮和上文限定的作曲家、乐章、版本等搜索歌曲。无匹配可换原文名或作品编号。只搜索，不发送。",
+        desc=(
+            "搜索或解析网易云真实曲目、专辑、歌单、电台、声音和标准/短链接，支持分页连续挑选与版本核对。"
+            "kind=album/playlist/radio 且 keyword 为该合集 ID 或链接时列出其中条目。只搜索，不发送。"
+        ),
         parameters={
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "搜索关键词"},
-                "limit": {"type": "integer", "description": "返回结果数量", "default": 5},
+                "keyword": {"type": "string", "description": "作品、作者、合集关键词，或网易云标准/短链接"},
+                "limit": {"type": "integer", "description": "每页返回数量", "default": 5},
+                "page": {"type": "integer", "description": "页码，从 1 开始", "default": 1},
+                "kind": {
+                    "type": "string",
+                    "enum": ["auto", "song", "album", "playlist", "radio", "program"],
+                    "description": "真实接口类型；auto 对链接自动识别，其他文本默认按 song 搜索",
+                    "default": "song",
+                },
             },
             "required": ["keyword"],
         },
@@ -500,63 +855,152 @@ class MultiNCMService(BaseService):
         group_id: int,
         keyword: str,
         limit: int = 5,
+        page: int = 1,
+        kind: str = "song",
         **kwargs,
     ) -> dict:
         if not self.enabled:
             return {"success": False, "message": "点歌服务未开启"}
 
+        normalized_kind = self._normalize_music_kind(kind)
+        if not normalized_kind:
+            return {
+                "success": False,
+                "message": f"不支持的音乐类型：{kind}",
+                "parameter_error": True,
+                "not_submitted": True,
+            }
+        try:
+            page_number = int(page)
+            limit_number = int(limit)
+        except (TypeError, ValueError):
+            return {
+                "success": False,
+                "message": "页码和每页数量必须是整数。",
+                "parameter_error": True,
+                "not_submitted": True,
+            }
+        if page_number < 1 or limit_number < 1:
+            return {
+                "success": False,
+                "message": "页码和每页数量必须大于 0。",
+                "parameter_error": True,
+                "not_submitted": True,
+            }
+        limit_number = min(limit_number, 20)
+        query = str(keyword or "").strip()
+        if not query:
+            return {
+                "success": False,
+                "message": "请提供搜索关键词或音乐链接。",
+                "parameter_error": True,
+                "not_submitted": True,
+            }
+
         await self._ensure_runtime()
         try:
-            from src.vendors.nonebot_plugin_multincm.data_source.song import SongSearcher
-
-            searcher = SongSearcher(keyword)
-            page = await searcher.get_page(1)
-            if not page:
-                return {"success": True, "message": "未找到任何结果", "data": {"results": []}}
-
-            # 如果返回单个歌曲
-            from src.vendors.nonebot_plugin_multincm.data_source.song import Song as SongModel
-
-            results = []
-            if isinstance(page, SongModel):
-                info = await page.get_info()
-                results.append(
-                    {
-                        "id": page.id,
-                        "name": info.display_name,
-                        "artists": info.display_artists,
-                        "duration": info.display_duration,
-                        "url": info.playable_url,
-                        "cover_url": info.cover_url,
+            if _NETEASE_MUSIC_LINK.search(query):
+                resolved = await self._resolve_music_link(query)
+                if resolved is None:
+                    return {
+                        "success": False,
+                        "message": "未能解析这个网易云音乐链接。",
+                        "not_submitted": True,
                     }
+                return await self._resolved_link_result(
+                    resolved,
+                    requested_kind=normalized_kind,
+                    query=query,
+                    page=page_number,
+                    limit=limit_number,
                 )
-            else:
-                if not isinstance(page.content, list):
-                    page.content = list(page.content)
-                cards = await page.transform_to_list_cards()
-                for raw_song, card in zip(page.content[:limit], cards[:limit]):
-                    results.append(
-                        {
-                            "id": raw_song.id,
-                            "title": card.title,
-                            "alias": card.alias,
-                            "album": getattr(getattr(raw_song, "al", None), "name", "") or "",
-                            "extras": card.extras,
-                            "small_extras": card.small_extras,
-                        }
-                    )
 
-            return {"success": True, "data": {"results": results}}
+            search_kind = "song" if normalized_kind == "auto" else normalized_kind
+            if query.isdigit() and search_kind in _COLLECTION_KINDS:
+                searcher = self._searcher_for_kind(search_kind, query)
+                resolved = await searcher.get_page(1)
+                if resolved is None:
+                    return {
+                        "success": True,
+                        "message": "未找到任何结果",
+                        "data": {
+                            "kind": search_kind,
+                            "query": query,
+                            "page": page_number,
+                            "limit": limit_number,
+                            "total": 0,
+                            "has_more": False,
+                            "next_page": None,
+                            "results": [],
+                        },
+                    }
+                if self._item_kind(resolved) in _COLLECTION_KINDS and hasattr(resolved, "get_page"):
+                    return await self._collection_page(
+                        resolved,
+                        search_kind,
+                        page=page_number,
+                        limit=limit_number,
+                        query=query,
+                    )
+                if not self._is_page_result(resolved):
+                    row = await self._serialize_single(resolved, search_kind)
+                    return {
+                        "success": True,
+                        "data": {
+                            "kind": search_kind,
+                            "query": query,
+                            "page": 1,
+                            "limit": limit_number,
+                            "total": 1,
+                            "has_more": False,
+                            "next_page": None,
+                            "results": [row],
+                        },
+                    }
+
+            searcher = self._searcher_for_kind(search_kind, query)
+            window = await self._page_window(
+                searcher,
+                page=page_number,
+                limit=limit_number,
+                kind=search_kind,
+            )
+            data = {
+                "kind": search_kind,
+                "query": query,
+                "page": page_number,
+                "limit": limit_number,
+                **window,
+            }
+            result = {"success": True, "data": data}
+            if not window["results"]:
+                result["message"] = "未找到任何结果"
+            return result
         except Exception as exc:
             return {"success": False, "message": f"点歌失败: {exc}"}
 
     @ai_tool(
         name="multincm_get_song_url",
-        desc="核对真实搜索结果的作品和版本后发音乐卡片。不要用改编曲、同作者其他作品替代。成功后不再确认，不上传群文件。",
+        desc=(
+            "核对真实歌曲或声音结果后交付：mode=card 发音乐卡片；mode=link 只返回页面和播放直链、不发送；"
+            "mode=lyrics 获取并发送歌词图片。不要用改编曲、同作者其他作品替代；上传群文件不要使用本工具。"
+        ),
         parameters={
             "type": "object",
             "properties": {
-                "song_id": {"type": "integer", "description": "歌曲 ID"},
+                "song_id": {"type": "integer", "description": "歌曲或声音 ID"},
+                "kind": {
+                    "type": "string",
+                    "enum": ["song", "program"],
+                    "description": "song 为歌曲，program 为网易声音",
+                    "default": "song",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["card", "link", "lyrics"],
+                    "description": "card 发卡片，link 仅取链接，lyrics 发歌词图片",
+                    "default": "card",
+                },
             },
             "required": ["song_id"],
         },
@@ -568,14 +1012,71 @@ class MultiNCMService(BaseService):
         user_id: int,
         group_id: int,
         song_id: int,
+        kind: str = "song",
+        mode: str = "card",
         **kwargs,
     ) -> dict:
         if not self.enabled:
             return {"success": False, "message": "点歌服务未开启"}
 
+        normalized_kind = self._normalize_music_kind(kind)
+        if normalized_kind == "auto":
+            normalized_kind = "song"
+        if normalized_kind in _COLLECTION_KINDS:
+            return {
+                "success": False,
+                "message": "专辑、歌单和电台不能直接播放，请先用 multincm_search_song 查看并选择其中条目。",
+                "parameter_error": True,
+                "not_submitted": True,
+            }
+        if normalized_kind not in {"song", "program"}:
+            return {
+                "success": False,
+                "message": f"不支持的音乐类型：{kind}",
+                "parameter_error": True,
+                "not_submitted": True,
+            }
+        mode_aliases = {
+            "card": "card",
+            "卡片": "card",
+            "link": "link",
+            "url": "link",
+            "链接": "link",
+            "直链": "link",
+            "lyrics": "lyrics",
+            "歌词": "lyrics",
+        }
+        normalized_mode = mode_aliases.get(str(mode or "card").strip().lower())
+        if normalized_mode is None:
+            return {
+                "success": False,
+                "message": f"不支持的交付方式：{mode}",
+                "parameter_error": True,
+                "not_submitted": True,
+            }
         await self._ensure_runtime()
+        if normalized_mode == "lyrics":
+            return await self._get_lyrics_result(song_id, normalized_kind)
+
         try:
-            song, info = await self._get_song_and_info(song_id)
+            song, info = await self._get_playable_and_info(song_id, normalized_kind)
+            base_data = {
+                "id": song.id,
+                "kind": normalized_kind,
+                "name": info.display_name,
+                "artists": info.display_artists,
+                "duration": info.display_duration,
+                "url": info.playable_url,
+                "page_url": info.url,
+                "cover_url": info.cover_url,
+            }
+            if normalized_mode == "link":
+                return {
+                    "success": True,
+                    "message": "已取得歌曲直链，未发送音乐卡片。",
+                    "delivered": False,
+                    "data": {**base_data, "playable_url": info.playable_url},
+                }
             card_sent = True
             try:
                 await self._send_song_card_message(info)
@@ -588,13 +1089,7 @@ class MultiNCMService(BaseService):
                 "message": "已发送音乐卡片" if card_sent else "音乐卡片发送失败，已改为发送文本链接",
                 "delivered": True,
                 "data": {
-                    "id": song.id,
-                    "name": info.display_name,
-                    "artists": info.display_artists,
-                    "duration": info.display_duration,
-                    "url": info.playable_url,
-                    "page_url": info.url,
-                    "cover_url": info.cover_url,
+                    **base_data,
                     "card_sent": card_sent,
                 },
             }

@@ -4,6 +4,7 @@ import re
 import threading
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -443,6 +444,51 @@ class Audio2MidiService(BaseService):
         folder = await self.group.get_folder("扒谱结果")
         await self.group.upload_file(midi_path, midi_name, folder)
 
+    @staticmethod
+    def _confirmation_event(
+        kwargs: dict[str, Any],
+        *,
+        user_id: int = 0,
+        group_id: int = 0,
+    ):
+        event = kwargs.get("event")
+        if event is not None:
+            return event
+        context = kwargs.get("_tool_context")
+        if isinstance(context, dict) and context.get("event") is not None:
+            return context["event"]
+        self_id = kwargs.get("self_id")
+        message_id = kwargs.get("message_id")
+        if self_id and group_id and user_id and message_id:
+            text = str(kwargs.get("message") or "")
+            return SimpleNamespace(
+                self_id=int(self_id),
+                group_id=int(group_id),
+                user_id=int(user_id),
+                message_id=int(message_id),
+                message_type="group",
+                reply=None,
+                get_message=lambda: Message(text),
+            )
+        try:
+            # 直接 @ai_tool 调用优先使用受信消息字段；没有字段时再取当前
+            # nonebot 事件，后台任务缺少真实消息时必须失败关闭。
+            from nonebot.matcher import current_event
+
+            return current_event.get(None)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _remove_temp_file(path: Path | None) -> None:
+        if not path:
+            return
+        try:
+            if Path(path).exists():
+                Path(path).unlink()
+        except OSError:
+            pass
+
     async def _transcribe_and_upload(
         self,
         *,
@@ -454,11 +500,18 @@ class Audio2MidiService(BaseService):
         tempo_bpm: int = 120,
         min_note_length: int = 2,
         threshold: float = 0.1,
+        confirm_upload: bool = True,
     ) -> dict[str, Any]:
         try:
             await asyncio.to_thread(self._ensure_audio2midi_available)
         except RuntimeError as exc:
             return {"success": False, "message": str(exc)}
+        if confirm_upload and event is None:
+            return {
+                "success": False,
+                "terminal": True,
+                "message": "缺少真实消息，无法确认是否上传 MIDI。",
+            }
 
         source = await self._resolve_audio_source(
             user_id=user_id,
@@ -476,6 +529,7 @@ class Audio2MidiService(BaseService):
         audio_path = None
         midi_path = None
         cleanup_audio = False
+        handed_off = False
         try:
             audio_path, cleanup_audio = await self._prepare_audio_file(source)
             midi_path, midi_name, backend = await self._generate_midi_file(
@@ -485,23 +539,67 @@ class Audio2MidiService(BaseService):
                 min_note_length=min_note_length,
                 threshold=threshold,
             )
-            await self._upload_midi_file(midi_path, midi_name)
-            return {
-                "success": True,
-                "message": "扒谱完成，MIDI 已上传到群文件",
-                "data": {
-                    "file_name": midi_name,
-                    "source_name": str(source.get("name") or audio_path.name),
-                    "backend": backend,
-                },
-            }
+            if not confirm_upload:
+                await self._upload_midi_file(midi_path, midi_name)
+                return {
+                    "success": True,
+                    "message": "扒谱完成，MIDI 已上传到群文件",
+                    "data": {
+                        "file_name": midi_name,
+                        "source_name": str(source.get("name") or audio_path.name),
+                        "backend": backend,
+                    },
+                }
+
+            from src.support.authorization import offer
+
+            async def execute_upload():
+                try:
+                    if not self.enabled:
+                        return {
+                            "success": False,
+                            "message": "扒谱服务未开启，未上传 MIDI。",
+                        }
+                    try:
+                        await self._upload_midi_file(midi_path, midi_name)
+                    except Exception as exc:
+                        return {
+                            "success": False,
+                            "message": f"MIDI 上传失败：{exc}",
+                        }
+                    return {
+                        "success": True,
+                        "message": "扒谱完成，MIDI 已上传到群文件",
+                        "data": {
+                            "file_name": midi_name,
+                            "source_name": str(source.get("name") or audio_path.name),
+                            "backend": backend,
+                        },
+                    }
+                finally:
+                    self._remove_temp_file(Path(midi_path))
+
+            offered = await offer(
+                self.group,
+                event,
+                "上传扒谱 MIDI 到群文件",
+                (
+                    f"群 {getattr(event, 'group_id', 0)} · 操作者 {getattr(event, 'user_id', 0)}\n"
+                    f"将 {midi_name} 上传到群文件「扒谱结果」"
+                ),
+                execute_upload,
+                cancel=lambda: self._remove_temp_file(Path(midi_path)),
+            )
+            if isinstance(offered, dict) and offered.get("pending"):
+                handed_off = True
+            return offered
         finally:
             if cleanup_audio and audio_path and audio_path.exists():
                 try:
                     audio_path.unlink()
                 except OSError:
                     pass
-            if midi_path and Path(midi_path).exists():
+            if not handed_off and midi_path and Path(midi_path).exists():
                 try:
                     Path(midi_path).unlink()
                 except OSError:
@@ -524,8 +622,12 @@ class Audio2MidiService(BaseService):
             user_id=event.user_id,
             event=event,
             source_url=source_url,
+            confirm_upload=True,
         )
+        if result.get("pending"):
+            return result
         await self.group.send_msg(("✅ " if result["success"] else "❌ ") + result["message"])
+        return result
 
     @ai_tool(
         name="audio2midi_transcribe",
@@ -564,12 +666,19 @@ class Audio2MidiService(BaseService):
         if not self.enabled:
             return {"success": False, "message": "扒谱服务未开启"}
 
+        confirmation_event = self._confirmation_event(
+            kwargs,
+            user_id=user_id,
+            group_id=group_id,
+        )
         return await self._transcribe_and_upload(
             user_id=user_id,
+            event=confirmation_event,
             source_url=source_url,
             reply_message_id=reply_message_id,
             reply_message_obj=kwargs.get("reply_message_obj"),
             tempo_bpm=tempo_bpm,
+            confirm_upload=True,
         )
 
 

@@ -314,6 +314,78 @@ def test_window_followup_after_direct_chat_counts_chat_progress(system):
         store.close()
 
 
+def test_game_request_does_not_add_chat_affinity_or_achievement(system):
+    from src.support import achievements
+
+    asyncio.run(runtime.handle_group_message(
+        system.service,
+        event(1, '雪豹，开一局狼人杀', user=7001),
+    ))
+    assert system.requests
+    assert system.db.get_affinity_score(user_id=7001) == 50
+    store = achievements.AchievementStore()
+    try:
+        assert not store.has_unlock(7001, 'snow_leopard_friend')
+        assert store.get_progress(7001, 'chat_count') == 0
+    finally:
+        store.close()
+
+
+def test_game_record_is_loaded_only_for_game_related_chat(system, monkeypatch):
+    from src.services import game_records
+
+    record = [{
+        "record_id": "g1",
+        "game": "werewolf",
+        "created_at": "2026-12-27T12:00:00+08:00",
+        "mode": "标准模式",
+        "player_count": 9,
+        "result": {"winner": "雪豹阵营"},
+        "participants": [{"seat": 1, "role": "牢大(猎人)", "winner": True}],
+        "key_events": ["猎人带走了最后一狼"],
+    }]
+    monkeypatch.setattr(
+        game_records,
+        "peek_recent_game_context",
+        lambda **kwargs: list(record) if kwargs.get("group_id") == 123 else [],
+    )
+    asyncio.run(runtime.handle_group_message(
+        system.service,
+        event(1, '雪豹，上一把牢大怎么带走的'),
+    ))
+    assert system.configs[-1]['_recent_game_record'] == record
+    from src.services._ai.group_reply import _conversation_background
+    background = _conversation_background(system.configs[-1])
+    assert background['recent_game_record'] == record
+
+    asyncio.run(runtime.handle_group_message(
+        system.service,
+        event(2, '雪豹，今天吃什么'),
+    ))
+    assert system.configs[-1]['_recent_game_record'] == []
+
+
+def test_window_judgement_does_not_call_model_without_send_capacity(system, monkeypatch):
+    state = system.state
+    state.group_id = 123
+    state.summon(7, 1)
+    record = state.observe(event(2, '那为什么呢'))
+    for _ in range(3):
+        state.record_ordinary_delivery(7, 123)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('没有普通聊天发送额度时不应消耗模型调用')
+
+    monkeypatch.setattr(runtime, 'create_completion', unexpected)
+    result = asyncio.run(runtime._judge_and_reply(
+        system.assistant,
+        state,
+        record,
+        'window',
+    ))
+    assert result == {'text': '', 'delivered': False}
+
+
 def test_ordinary_chat_collects_same_user_supplement_into_one_request(system, monkeypatch):
     monkeypatch.setattr(state_module, 'COLLECTION_IDLE_SECONDS', 0.05)
 
@@ -327,6 +399,62 @@ def test_ordinary_chat_collects_same_user_supplement_into_one_request(system, mo
     assert system.snapshots == [[]]
     assert len(system.requests) == 1
     assert system.state.tasks[-1]['source_message_ids'] == [1, 2]
+
+
+def test_messages_during_processing_merge_into_one_pending_batch(system, monkeypatch):
+    state = system.state
+    state.group_id = 123
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    received = []
+    original_reply = system.assistant.reply
+
+    async def delayed_reply(event, config):
+        received.append((
+            list(config['_current_conversation_record']['source_message_ids']),
+            config['_current_conversation_record']['text'],
+        ))
+        if len(received) == 1:
+            started.set()
+            await gate.wait()
+        return await original_reply(event, config)
+
+    monkeypatch.setattr(system.assistant, 'reply', delayed_reply)
+
+    async def run():
+        first = asyncio.create_task(runtime.handle_group_message(
+            system.service,
+            event(1, '雪豹第一个问题'),
+        ))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        second = asyncio.create_task(runtime.handle_group_message(
+            system.service,
+            event(2, '雪豹补充问题'),
+        ))
+        for _ in range(100):
+            if 7 in state.pending_collections:
+                break
+            await asyncio.sleep(0)
+        assert 7 in state.pending_collections
+        await runtime.handle_group_message(system.service, event(3, '再补充一'))
+        await runtime.handle_group_message(system.service, event(4, '再补充二'))
+        gate.set()
+        done, pending = await asyncio.wait({first, second}, timeout=3)
+        assert not pending, [
+            (
+                task.done(),
+                repr(task.exception()) if task.done() and not task.cancelled() else None,
+            )
+            for task in (first, second)
+        ]
+        for task in done:
+            task.result()
+
+    asyncio.run(run())
+    assert len(system.requests) == 2
+    assert [task['source_message_ids'] for task in state.tasks] == [[1], [2, 3, 4]]
+    assert [item[0] for item in received] == [[1], [2, 3, 4]]
+    assert '再补充一' in received[1][1] and '再补充二' in received[1][1]
 
 
 def test_ordinary_chat_allows_only_three_started_rounds_per_user_in_ten_seconds(system):

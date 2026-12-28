@@ -3165,3 +3165,314 @@ def test_two_wolf_commits_cannot_kill_twice_during_private_receipts(runtime, mon
     second.notice = AsyncMock()
     asyncio.run(run())
     assert victim1.dead and not victim2.dead
+
+
+def test_ai_speech_prompt_accepts_over_80_without_counting_name_prefix(
+        runtime, monkeypatch):
+    body = '甲' * 119 + '。'
+    complete = AsyncMock(return_value=json.dumps({
+        'speech': body,
+        'commands': ['完毕'],
+    }))
+    pm, ai = make_players(
+        runtime,
+        monkeypatch,
+        [runtime.Role.VILLAGER, runtime.Role.WEREWOLF],
+        ai_indexes=(0,),
+        complete=complete,
+    )
+    actor = pm.all_players[0]
+    actor.name = '这是一个不应占用发言正文额度的玩家名字'
+    system_prompt = ai.request(
+        actor,
+        runtime.Phase.MORNING,
+        manager=pm,
+    )[0]['content']
+    assert '普通目标不超过80字' in system_prompt
+    assert '程序硬上限160字' in system_prompt
+
+    async def run():
+        await pm.set_players_able_to_act([actor], runtime.Phase.MORNING)
+        await ai.act_pending(pm, runtime.Phase.MORNING)
+
+    asyncio.run(run())
+    assert actor.handled
+    assert complete.await_count == 1
+    speech_messages = [
+        str(call.args[0])
+        for call in runtime.tx.send.call_args_list
+        if body in str(call.args[0])
+    ]
+    assert len(speech_messages) == 1
+    prefix, separator, sent_body = speech_messages[0].partition('：')
+    assert separator
+    assert actor.name in prefix and '🤖' in prefix
+    assert len(prefix) > 20
+    assert sent_body == body and len(sent_body) == 120
+
+
+def test_ai_overlong_speech_keeps_complete_sentences_without_extra_model_call(
+        runtime, monkeypatch):
+    first = '甲' * 99 + '。'
+    second = '乙' * 79 + '！'
+    body = first + second
+    complete = AsyncMock(return_value=json.dumps({
+        'speech': body,
+        'commands': ['完毕'],
+    }))
+    pm, ai = make_players(
+        runtime,
+        monkeypatch,
+        [runtime.Role.VILLAGER, runtime.Role.WEREWOLF],
+        ai_indexes=(0,),
+        complete=complete,
+    )
+    actor = pm.all_players[0]
+
+    async def run():
+        await pm.set_players_able_to_act([actor], runtime.Phase.MORNING)
+        await ai.act_pending(pm, runtime.Phase.MORNING)
+
+    asyncio.run(run())
+    assert complete.await_count == 1
+    speech_messages = [
+        str(call.args[0])
+        for call in runtime.tx.send.call_args_list
+        if first in str(call.args[0])
+    ]
+    assert len(speech_messages) == 1
+    assert speech_messages[0].endswith(f'：{first}')
+    assert second not in speech_messages[0]
+    assert runtime.AIPlayers._bounded_speech('无' * 200) == '无' * 160
+    assert runtime.AIPlayers._bounded_speech('长' * 170 + '。短句。') == '长' * 160
+
+
+@pytest.mark.parametrize(
+    'shoot_last_wolf, expected_winner',
+    [
+        (True, 'VILLAGER'),
+        (False, 'WEREWOLF'),
+    ],
+)
+def test_standard_last_god_hunter_finishes_shot_or_skip_before_victory(
+        runtime, monkeypatch, shoot_last_wolf, expected_winner):
+    pm, _ = make_players(
+        runtime,
+        monkeypatch,
+        [
+            runtime.Role.HUNTER,
+            runtime.Role.SEER,
+            runtime.Role.VILLAGER,
+            runtime.Role.VILLAGER,
+            runtime.Role.WEREWOLF,
+        ],
+        ai_indexes=(),
+    )
+    hunter, seer, _, _, wolf = pm.all_players
+    seer.set_dead(True, 'wolf')
+    hunter.set_dead(True, 'vote')
+    config = runtime.game.GameMode(runtime.Mode.STANDARD, 5)
+    assert config.check_victory(pm) == (
+        True,
+        runtime.player.Kind.WEREWOLF,
+    )
+    machine = runtime.game.StateMachine(config, runtime.tx, pm)
+    acted = []
+
+    async def action(*args, **kwargs):
+        actor = pm.players_able_to_act[0]
+        acted.append(actor)
+        funcs = {
+            'get_target_player': pm.get_target_player,
+            'get_target_players': pm.get_target_players,
+            'get_chat_room': lambda: pm.chat_room,
+        }
+        command = (
+            f'肘击{pm.all_players.index(wolf) + 1}'
+            if shoot_last_wolf
+            else '跳过'
+        )
+        await actor.handle_command(command, runtime.Phase.DUSK, funcs)
+
+    monkeypatch.setattr(machine, 'wait_and_notify', action)
+    asyncio.run(machine.begin_dusk())
+    assert acted == [hunter]
+    assert machine.check_game_end()
+    assert machine.winner == getattr(runtime.player.Kind, expected_winner)
+    assert wolf.dead is shoot_last_wolf
+
+
+@pytest.mark.parametrize(
+    'with_villagers, expected_winner',
+    [
+        (
+            True,
+            'VILLAGER',
+        ),
+        (
+            False,
+            'NONE',
+        ),
+    ],
+)
+def test_standard_night_finishes_witch_poison_and_last_wolf_before_victory(
+        runtime, monkeypatch, with_villagers, expected_winner):
+    roles = [
+        runtime.Role.WEREWOLF,
+        runtime.Role.WITCH,
+    ]
+    if with_villagers:
+        roles.extend([runtime.Role.VILLAGER] * 3)
+    pm, _ = make_players(
+        runtime,
+        monkeypatch,
+        roles,
+        ai_indexes=tuple(range(len(roles))),
+    )
+    wolf, witch = pm.all_players[:2]
+    config = runtime.game.GameMode(runtime.Mode.STANDARD, 5)
+    machine = runtime.game.StateMachine(config, runtime.tx, pm)
+    turns = []
+    temporary_results = []
+
+    async def action(*args, **kwargs):
+        actor = pm.players_able_to_act[0]
+        turns.append(actor)
+        if actor is witch:
+            temporary_results.append(config.check_victory(pm))
+        funcs = {
+            'get_target_player': pm.get_target_player,
+            'get_target_players': pm.get_target_players,
+            'get_chat_room': lambda: pm.chat_room,
+        }
+        command = '杀害2' if actor is wolf else '毒害1'
+        await actor.handle_command(command, runtime.Phase.NIGHT, funcs)
+
+    monkeypatch.setattr(machine, 'wait_and_notify', action)
+    asyncio.run(machine.begin_night())
+    assert turns == [wolf, witch]
+    assert temporary_results == [(
+        True,
+        runtime.player.Kind.WEREWOLF,
+    )]
+    assert wolf.dead and witch.dead
+    assert machine.check_game_end()
+    expected = (
+        'None'
+        if expected_winner == 'NONE'
+        else getattr(runtime.player.Kind, expected_winner)
+    )
+    assert machine.winner == expected
+
+
+def test_quota_exhaustion_terminates_whole_game_once_with_notice_and_refund(
+        runtime, monkeypatch):
+    import src.services.werewolf as service
+    from src.vendors.nonebot_plugin_werewolf import player_manager
+
+    class QuotaExceededError(Exception):
+        status_code = 402
+
+    complete = AsyncMock(side_effect=QuotaExceededError('Insufficient Balance'))
+    tx = runtime.tx
+    tx.transform_in = AsyncMock()
+    tx.transform_out = AsyncMock()
+    player_db = SimpleNamespace(
+        update_db=AsyncMock(),
+        get_player_name=lambda player_id: f'原名{player_id}',
+    )
+    monkeypatch.setattr(runtime.game, 'PlayerDatabase', lambda *args: player_db)
+    monkeypatch.setattr(player_manager, 'PlayerDatabase', lambda: player_db)
+    monkeypatch.setattr(runtime.game.random, 'shuffle', lambda values: None)
+    points_db = SimpleNamespace(
+        refund_points_cost=Mock(return_value=8),
+    )
+    created = []
+    fixed_roles = [
+        runtime.Role.VILLAGER,
+        runtime.Role.WEREWOLF,
+        runtime.Role.VILLAGER,
+        runtime.Role.SEER,
+        runtime.Role.WITCH,
+    ]
+
+    def create_game(*args, **kwargs):
+        game = runtime.game.Game(*args, **kwargs)
+        game.game_mode.generate_role_list = lambda: fixed_roles.copy()
+        created.append(game)
+        return game
+
+    async def charge_ai_assistance(game):
+        game.ai_assist_charge_key = 'quota-test-charge'
+        game.ai_assist_charged = 8
+        return 8
+
+    async def join_now(game, game_mode, group_id):
+        await game.initialize_game(
+            game_mode,
+            group_id,
+            {'真人': 7},
+        )
+
+    async def wait_ai_task(machine, wait_time):
+        if machine.ai_task is not None:
+            await machine.ai_task
+        return False
+
+    monkeypatch.setattr(
+        runtime.game.Game,
+        'charge_ai_assistance',
+        charge_ai_assistance,
+    )
+    monkeypatch.setattr(runtime.game.Game, 'join_game', join_now)
+    monkeypatch.setattr(
+        runtime.game.StateMachine,
+        'wait_for_player_action',
+        wait_ai_task,
+    )
+    monkeypatch.setattr(service, 'Game', create_game)
+    monkeypatch.setattr(service, 'Transmitter', lambda group_id: tx)
+    monkeypatch.setattr(
+        service,
+        'wait_for',
+        AsyncMock(side_effect=['1', '5', '1']),
+    )
+    monkeypatch.setattr(
+        service,
+        '_ai_completion',
+        lambda *args, **kwargs: complete,
+    )
+    monkeypatch.setattr(service.traceback, 'print_exc', lambda: None)
+    handler = service._WerewolfCommandHandler(
+        SimpleNamespace(send=AsyncMock()),
+        SimpleNamespace(group_id=123, user_id=7),
+        '',
+        points_db=points_db,
+    )
+
+    asyncio.run(handler._start_game())
+
+    assert len(created) == 1
+    game = created[0]
+    assert complete.await_count == 1
+    assert points_db.refund_points_cost.call_count == 1
+    assert game.ai_assist_charged == 0
+    assert game.refund_ai_assistance() == 0
+    assert points_db.refund_points_cost.call_count == 1
+    assert game.state_machine.state == 'Night'
+    assert game.ai_players.provider_blocked_reason == 'AI 额度不足'
+    termination_messages = [
+        str(call.args[0])
+        for call in tx.send.call_args_list
+        if '游戏异常终止' in str(call.args[0])
+    ]
+    assert len(termination_messages) == 1
+    assert termination_messages[0].count('AI 额度不足') == 1
+    quota_messages = [
+        str(call.args[0])
+        for call in tx.send.call_args_list
+        if 'AI 额度不足' in str(call.args[0])
+    ]
+    assert len(quota_messages) == 1
+    assert tx.transform_out.await_count == 1
+    assert 123 not in runtime.registry.games_info

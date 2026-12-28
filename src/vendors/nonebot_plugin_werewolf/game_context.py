@@ -187,6 +187,18 @@ class GameContext:
         text = re.sub(r'^\d+\s*(?:号|[.．、])\s*', '', text)
         return text.lstrip('🤖👤').strip()
 
+    @staticmethod
+    def _normalize_phase(value):
+        if isinstance(value, Phase):
+            return value.value
+        text = str(value or '').strip()
+        if not text:
+            return ''
+        for phase in Phase:
+            if text == phase.value or text.casefold() == phase.name.casefold():
+                return phase.value
+        return text
+
     def record_action(
         self,
         player_id,
@@ -200,6 +212,7 @@ class GameContext:
         target_name='',
     ):
         action = {
+            'event_id': self._event_sequence,
             'phase': phase.value,
             'round_id': self._round_sequence,
             'command': str(command)[:300],
@@ -597,6 +610,7 @@ class GameContext:
         if player_id not in self.messages:
             return []
         keyword = str(query or '').strip().lower()
+        phase_value = self._normalize_phase(phase)
         before = (
             int(before_event_id)
             if before_event_id not in (None, '')
@@ -606,11 +620,22 @@ class GameContext:
         for item in self.messages[player_id]:
             if before is not None and int(item.get('event_id') or 0) >= before:
                 continue
+            if (
+                phase_value
+                and self._normalize_phase(item.get('phase')) != phase_value
+            ):
+                continue
             if keyword and keyword not in item.get('text', '').lower():
                 continue
             selected.append(dict(item))
         for action in self.actions.get(player_id, []):
-            if phase and action.get('phase') != phase:
+            action_event_id = int(action.get('event_id') or 0)
+            if before is not None and action_event_id >= before:
+                continue
+            if (
+                phase_value
+                and self._normalize_phase(action.get('phase')) != phase_value
+            ):
                 continue
             text = f"{action.get('command', '')} {action.get('detail', '')}".strip()
             if keyword and keyword not in text.lower():
@@ -618,7 +643,7 @@ class GameContext:
             selected.append({
                 'channel': 'own_action',
                 'text': json.dumps(action, ensure_ascii=False),
-                'event_id': 0,
+                'event_id': action_event_id,
             })
         return selected[-max(1, min(30, int(limit or 12))):]
 

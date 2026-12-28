@@ -86,6 +86,19 @@ def _untrusted_reported_speech(text):
 
 _SUMMARY_IMPORTANT = re.compile(r"重要|长期|约定|承诺|决定|纪念日|生日|必须记住|长期保留")
 _SUMMARY_TEMPORARY = re.compile(r"临时|暂定|待定|还没定|未决定|回头再|改天|稍后再|还在考虑|先不决定|尚未决定")
+_SENSITIVE_CREDENTIAL_CODE = re.compile(
+    r"(?i)((?:(?:好友)?(?:验证码|验证密码)|验证消息(?:填写)?|密码|口令|"
+    r"verification[\s_-]*code|password)\s*(?:填写|为|是|[:：=])?\s*)"
+    r"([A-Z0-9]{8})(?![A-Z0-9])"
+)
+
+
+def _redact_sensitive_credential_codes(text):
+    return _SENSITIVE_CREDENTIAL_CODE.sub(r"\1[已脱敏]", str(text or ""))
+
+
+def _has_sensitive_credential_code(text):
+    return bool(_SENSITIVE_CREDENTIAL_CODE.search(str(text or "")))
 
 
 def summary_lifecycle(summary, existing=None, now=None):
@@ -324,9 +337,11 @@ class MemoryDatabase:
         current = now or datetime.now(BOT_TIMEZONE)
         if expires is not None and current.tzinfo is not None and expires.tzinfo is not None and expires <= current:
             return {}
+        result["summary"] = _redact_sensitive_credential_codes(result.get("summary"))
         return result
 
     def save_summary(self, bot_id, scope_type, scope_id, summary, boundary, *, importance=None, expires_at=None, now=None):
+        summary = _redact_sensitive_credential_codes(summary)
         existing = self.get_summary(bot_id, scope_type, scope_id, now=now)
         if importance is None or expires_at is None:
             computed_importance, computed_expiry = summary_lifecycle(summary, existing, now=now)
@@ -447,8 +462,8 @@ class MemoryDatabase:
             )
 
     def append_summary_input(self, bot_id, scope_type, scope_id, text, reply, message_id=0):
-        normalized_text = str(text or "").strip()[:4000]
-        normalized_reply = str(reply or "").strip()[:4000]
+        normalized_text = _redact_sensitive_credential_codes(text).strip()[:4000]
+        normalized_reply = _redact_sensitive_credential_codes(reply).strip()[:4000]
         if not normalized_text and not normalized_reply:
             return
         with self.lock, self.conn:
@@ -489,7 +504,7 @@ class MemoryDatabase:
             )
 
     def append_turn(self, bot_id, scope_type, scope_id, role, text, message_id=0, attachments=None):
-        normalized = str(text or "").strip()[:4000]
+        normalized = _redact_sensitive_credential_codes(text).strip()[:4000]
         handles = []
         for item in attachments or []:
             if isinstance(item, dict) and item.get("type") in {"image", "video"} and item.get("count"):
@@ -691,6 +706,8 @@ async def remember_memory(content, kind, subject_user_id, context):
     normalized = " ".join(str(content or "").split())
     if not normalized:
         return reject("记忆内容为空。")
+    if _has_sensitive_credential_code(normalized):
+        return reject("验证码、密码等敏感凭据不能写入长期记忆。")
     if re.search(r"(本局|这局|当前身份|我的身份是|他.*是.*(狼人|卧底|预言家))", normalized):
         return reject("游戏身份、推理猜测和临时角色不能写入长期记忆。")
     if _untrusted_reported_speech(normalized):
@@ -747,8 +764,13 @@ async def search_memories(query, limit, context):
     except Exception:
         _quality(bot_id, scope_type, scope_id, "failure")
         raise
-    results = [{"memory_id": item.key, **item.value} for item in items
-               if not blocked(context.get("group_db"), bot_id, current_user, item.value.get("content", ""))]
+    results = []
+    for item in items:
+        if blocked(context.get("group_db"), bot_id, current_user, item.value.get("content", "")):
+            continue
+        value = dict(item.value)
+        value["content"] = _redact_sensitive_credential_codes(value.get("content"))
+        results.append({"memory_id": item.key, **value})
     _quality(bot_id, scope_type, scope_id, "retrieval")
     if results:
         _quality(bot_id, scope_type, scope_id, "retrieval_hit")
@@ -780,6 +802,9 @@ async def update_memory(memory_id, content, context):
     if not normalized:
         _quality(bot_id, scope_type, scope_id, "rejection")
         return {"success": False, "message": "记忆内容为空。"}
+    if _has_sensitive_credential_code(normalized):
+        _quality(bot_id, scope_type, scope_id, "rejection")
+        return {"success": False, "message": "验证码、密码等敏感凭据不能写入长期记忆。"}
     if re.search(r"(本局|这局|当前身份|我的身份是|他.*是.*(狼人|卧底|预言家))", normalized):
         _quality(bot_id, scope_type, scope_id, "rejection")
         return {"success": False, "message": "游戏身份不能写入记忆。"}
@@ -900,10 +925,10 @@ def _records_to_messages(records, existing_summary):
     if existing_summary:
         messages.append(SystemMessage(content=f"已有摘要：{existing_summary}"))
     for record in records:
-        text = str(record.get("text") or "").strip()
+        text = _redact_sensitive_credential_codes(record.get("text")).strip()
         if text:
             messages.append(HumanMessage(content=text[:4000]))
-        reply = str(record.get("reply") or "").strip()
+        reply = _redact_sensitive_credential_codes(record.get("reply")).strip()
         if reply:
             messages.append(AIMessage(content=reply[:4000]))
     return messages
@@ -1016,7 +1041,10 @@ async def maybe_update_summary(
             scope_type=scope_type,
             scope_id=scope_id,
         )
-        summary = truncate_tokens(result.get("summary", ""), SUMMARY_TOKEN_LIMIT)
+        summary = truncate_tokens(
+            _redact_sensitive_credential_codes(result.get("summary", "")),
+            SUMMARY_TOKEN_LIMIT,
+        )
         if not summary:
             raise ValueError("empty summary")
         boundary = json.dumps(
@@ -1364,7 +1392,10 @@ def build_memory_context(assistant, query, *, user_id=None, token_limit=MEMORY_I
     summary = (
         ""
         if refresh_request or paused
-        else truncate_tokens(summary_row.get("summary", ""), SUMMARY_TOKEN_LIMIT)
+        else truncate_tokens(
+            _redact_sensitive_credential_codes(summary_row.get("summary", "")),
+            SUMMARY_TOKEN_LIMIT,
+        )
     )
     subject = int(user_id or (scope_id if scope_type == "private" and scope_id.isdigit() else 0))
     overview = refresh_request or bool(
@@ -1420,7 +1451,9 @@ def build_memory_context(assistant, query, *, user_id=None, token_limit=MEMORY_I
             logging.getLogger(__name__).warning("共用称呼不可用")
         try:
             for item in shared_preferences(bot_id, subject, scope_id):
-                content = str(item.value.get("content") or "").strip()
+                content = _redact_sensitive_credential_codes(
+                    item.value.get("content")
+                ).strip()
                 if not content or blocked(state.db, bot_id, subject, content):
                     continue
                 label = f"本人明确指定可在此共用的非敏感偏好：{content}。仅在本群范围使用。"
@@ -1462,7 +1495,9 @@ def build_memory_context(assistant, query, *, user_id=None, token_limit=MEMORY_I
                 selected.append(usage)
                 used += cost
     for item in items if not paused else ():
-        content = str(item.value.get("content") or "").strip()
+        content = _redact_sensitive_credential_codes(
+            item.value.get("content")
+        ).strip()
         if not content or blocked(getattr(state, "db", None), bot_id, subject, content):
             continue
         cost = count_tokens(content)

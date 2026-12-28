@@ -240,6 +240,40 @@ def _is_game_start_request(text):
     )
 
 
+_GAME_RECORD_TERMS = (
+    "狼人杀",
+    "雪豹杀",
+    "上一把",
+    "上一局",
+    "上把",
+    "上局",
+    "刚才那局",
+    "刚才这局",
+    "牢大",
+    "猎人",
+    "乌云盖雪",
+    "女巫",
+    "傻豹",
+    "白痴",
+    "猎豹人",
+    "狼人",
+    "训豹师",
+    "预言家",
+    "黑豹",
+    "骑士",
+    "白狼王",
+    "猎豹人之王",
+    "警长",
+    "守卫",
+    "寻宝士",
+)
+
+
+def _game_record_requested(text):
+    value = str(text or "")
+    return any(term in value for term in _GAME_RECORD_TERMS)
+
+
 def _soup_review(text, reference, previous_puzzle_id, group_id, self_id):
     """只给明确的复盘请求读取已公开的汤底，不把旧局放回群会话状态。"""
     from src.vendors.nonebot_plugin_sp.solo import public_game_state
@@ -346,6 +380,8 @@ async def _addressed_to_bot(assistant, state, record):
 
 
 async def _judge_and_reply(assistant, state, record, flow, *, before_send=None):
+    if not state.can_start_ordinary_reply(record['user_id'], state.group_id):
+        return {'text': '', 'delivered': False}
     window = state.active_window()
     window_root = window['root_id'] if window else None
     candidates = [dict(item) for item in state.recent if item['order'] <= record['order']
@@ -560,16 +596,24 @@ async def handle_group_message(service, event, bot=None):
     business = functional(text)
     explicit = explicit or business
     game_request = business or is_turtle_soup_request(text) or _is_game_start_request(text)
-    collecting_supplement = event.user_id in state.collection_batches
+    collecting_supplement = (
+        event.user_id in state.collection_batches
+        or event.user_id in state.pending_collections
+        or event.user_id in state.processing_ordinary
+    )
+    ordinary_turn_token = None
     if (explicit or mentioned or collecting_supplement) and not game_request:
         if not state.can_start_ordinary_reply(event.user_id, event.group_id):
             return
         collected = await state.collect_ordinary(record)
         if collected.get('limited') or collected.get('follower'):
             return
+        ordinary_turn_token = collected.get('ordinary_turn_token')
         record = collected['record']
         text = record['text']
     if not game_request and (explicit or mentioned) and not state.can_start_ordinary_reply(event.user_id, event.group_id):
+        if ordinary_turn_token is not None:
+            state.finish_ordinary_processing(event.user_id, ordinary_turn_token)
         return
     def merge_records(*groups):
         merged = {}
@@ -599,7 +643,7 @@ async def handle_group_message(service, event, bot=None):
     if explicit:
         state.summon(event.user_id, record['message_id'], direct=direct_address)
         flow = 'normal'
-        achievement_eligible = direct_address
+        achievement_eligible = direct_address and not game_request
     elif mentioned:
         flow = 'mention'
     else:
@@ -607,8 +651,11 @@ async def handle_group_message(service, event, bot=None):
             return
         flow = 'window' if state.window_candidate(record) else 'interject'
         if flow == 'window':
-            achievement_eligible = state.window_is_direct(event.user_id)
+            achievement_eligible = state.window_is_direct(event.user_id) and not game_request
         if flow == 'interject':
+            if ordinary_turn_token is not None:
+                state.finish_ordinary_processing(event.user_id, ordinary_turn_token)
+                ordinary_turn_token = None
             candidate = state.queue_interjection_candidate(
                 record,
                 task_id=task_id_for_event('chat', event),
@@ -623,9 +670,15 @@ async def handle_group_message(service, event, bot=None):
                 return
     async with state.lock:
         if record['message_id'] in state.finished:
+            if ordinary_turn_token is not None:
+                state.finish_ordinary_processing(event.user_id, ordinary_turn_token)
             return
         if flow == 'window' and not state.window_candidate(record):
+            if ordinary_turn_token is not None:
+                state.finish_ordinary_processing(event.user_id, ordinary_turn_token)
             return
+        if ordinary_turn_token is None and flow == 'window' and not game_request:
+            ordinary_turn_token = state.begin_ordinary_processing(event.user_id)
         # 对话历史只由队列里的当前轮次改动；其他消息继续进入结构化近期记录。
         assistant._turn_active = True
         from src.vendors.nonebot_plugin_sp.solo import chat_game_state
@@ -665,7 +718,7 @@ async def handle_group_message(service, event, bot=None):
                 if flow == 'mention':
                     if not await _addressed_to_bot(assistant, state, record):
                         return
-                    achievement_eligible = True
+                    achievement_eligible = not game_request
                     state.summon(event.user_id, record['message_id'])
                 if tool_followup:
                     run.defer_task_state = True
@@ -800,6 +853,18 @@ async def handle_group_message(service, event, bot=None):
                         )
                     except Exception:
                         recent_games = []
+                    recent_game_record = []
+                    if _game_record_requested(text):
+                        try:
+                            from src.services.game_records import peek_recent_game_context
+                            recent_game_record = peek_recent_game_context(
+                                bot_id=str(event.self_id),
+                                group_id=event.group_id,
+                                limit=1,
+                            )
+                        except Exception:
+                            recent_game_record = []
+                    service_config['_recent_game_record'] = recent_game_record
                     try:
                         from src.support.authorization import pending_for_scope
                         pending_confirmations = pending_for_scope(event, limit=6)
@@ -890,7 +955,7 @@ async def handle_group_message(service, event, bot=None):
                 marker in error_text
                 for marker in ('rate limit', 'too many requests', '频繁', '限流', '发送过快', '429')
             ):
-                state.note_ordinary_rate_limit()
+                state.note_ordinary_rate_limit(exc)
                 result = {'text': '', 'delivered': False}
                 return
             if flow == 'normal':
@@ -941,3 +1006,6 @@ async def handle_group_message(service, event, bot=None):
                     except Exception:
                         pass
             run.finish(sent=sent)
+            if ordinary_turn_token is not None:
+                state.finish_ordinary_processing(event.user_id, ordinary_turn_token)
+                ordinary_turn_token = None

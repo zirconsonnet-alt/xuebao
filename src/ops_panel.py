@@ -39,8 +39,6 @@ ISO_TIME_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}T[0-9:.]+Z?")
 LOCAL_TIME_PATTERN = re.compile(r"\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
 AI_MODEL_DEFAULTS = {
     "llm_models": [DEFAULT_LLM_MODEL],
-    "vision_models": ["moonshotai/Kimi-K2.5"],
-    "image_generation_models": ["Tongyi-MAI/Z-Image-Turbo"],
 }
 AI_MODEL_CATEGORY_LABELS = {
     "llm_models": "语言模型",
@@ -341,6 +339,8 @@ def _normalize_base_url(url: str) -> str:
 
 
 def _model_list(chains: dict[str, Any], key: str) -> tuple[list[str], str]:
+    if key not in {"llm_models"}:
+        return [], "自动目录"
     raw_models = chains.get(key)
     if isinstance(raw_models, list):
         models = []
@@ -354,7 +354,10 @@ def _model_list(chains: dict[str, Any], key: str) -> tuple[list[str], str]:
                 models.append(model)
         if models:
             return models, "配置"
-    return list(AI_MODEL_DEFAULTS[key]), "默认"
+    defaults = AI_MODEL_DEFAULTS.get(key)
+    if defaults:
+        return list(defaults), "默认"
+    return [], "自动目录"
 
 
 def _upstream_snapshot(secrets: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -415,7 +418,14 @@ def _latest_model_log(logs: str, model: str) -> dict[str, Any]:
     )
 
 
-def _model_status(model: str, *, source: str, upstream: dict[str, Any], logs: str) -> dict[str, Any]:
+def _model_status(
+    model: str,
+    *,
+    source: str,
+    upstream: dict[str, Any],
+    logs: str,
+    selected: bool = False,
+) -> dict[str, Any]:
     latest_error = _latest_model_log(logs, model)
     upstream_ready = bool(upstream.get("key_configured") and upstream.get("base_url"))
     status = "ok" if upstream_ready else "bad"
@@ -434,6 +444,7 @@ def _model_status(model: str, *, source: str, upstream: dict[str, Any], logs: st
         "upstream_key_configured": bool(upstream.get("key_configured")),
         "upstream_base_url": upstream.get("base_url", ""),
         "last_error": latest_error if latest_error["index"] >= 0 else None,
+        "selected": selected,
     }
 
 
@@ -463,18 +474,30 @@ def _build_model_status(bot_logs: str) -> dict[str, Any]:
         catalog_items = [
             item for item in catalog.get("models", [])
             if isinstance(item, dict)
+            and item.get("source") != "bootstrap-config"
             and catalog_capabilities
             and catalog_capabilities.intersection(item.get("capabilities", []))
         ]
         if catalog_items:
             catalog_items.sort(
                 key=lambda item: (
-                    (item.get("health") or {}).get("status") == "healthy",
+                    {
+                        "healthy": 2,
+                        "unknown": 1,
+                        "degraded": 0,
+                        "unavailable": -1,
+                    }.get((item.get("health") or {}).get("status"), 0),
                     int(item.get("downloads") or 0),
                     int(item.get("created") or 0),
                 ),
                 reverse=True,
             )
+            selected_names = [
+                str(item.get("model") or "")
+                for item in catalog_items
+                if (item.get("health") or {}).get("status") != "unavailable"
+                and str(item.get("model") or "")
+            ][:3]
             models = []
             for item in catalog_items[:20]:
                 model_name = str(item.get("model") or "")
@@ -496,11 +519,13 @@ def _build_model_status(bot_logs: str) -> dict[str, Any]:
                     downloads=int(item.get("downloads") or 0),
                     created=int(item.get("created") or 0),
                     health=health,
+                    selected=model_name in selected_names,
                 )
                 models.append(status)
             source = "自动目录"
         else:
             model_names, source = _model_list(chains, key)
+            selected_names = []
             models = [
                 _model_status(
                     model,
@@ -515,6 +540,8 @@ def _build_model_status(bot_logs: str) -> dict[str, Any]:
                 "key": key,
                 "label": label,
                 "models": models,
+                "selected": selected_names,
+                "source": source,
                 "summary": _category_summary(models),
             }
         )
@@ -533,7 +560,15 @@ def _build_model_status(bot_logs: str) -> dict[str, Any]:
             "upstream": fallback_upstream.get("label", ""),
         },
         "checked_at": _now_iso(),
-        "mode": "auto_catalog_and_logs" if catalog.get("models") else "config_and_logs",
+        "mode": (
+            "auto_catalog_and_logs"
+            if any(
+                isinstance(item, dict)
+                and item.get("source") != "bootstrap-config"
+                for item in catalog.get("models", [])
+            )
+            else "config_and_logs"
+        ),
         "catalog_checked_at": catalog.get("checked_at", ""),
         "catalog_error": catalog.get("last_error", ""),
     }
@@ -1734,6 +1769,7 @@ OPS_PANEL_HTML = """<!doctype html>
           const detailParts = [];
           detailParts.push(item.source || "");
           detailParts.push(item.upstream || "未知上游");
+          if (item.selected) detailParts.push("优先候选");
           if (item.capabilities && item.capabilities.length) detailParts.push(`能力 ${item.capabilities.join("/")}`);
           if (item.downloads) detailParts.push(`下载 ${item.downloads}`);
           if (item.upstream_base_url) detailParts.push(item.upstream_base_url);

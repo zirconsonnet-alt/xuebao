@@ -15,7 +15,10 @@ PROPOSAL_FIELDS = {"action_type": "类型", "target": "目标", "content": "内�
 
 QUERY = set("查看议题 声望 群管理 好感度 个人中心 雪豹成就 查看定时任务 词云每日定时发送状态 查看限频 表情包列表 表情包搜索 表情包详情 表情库 表情库搜索 提醒状态 任务查看 Suno额度 我的农场 农场地块 农场详述 种子商店 我的种子 我的作物 农场帮助 B话榜 看看B话 我的活动".split())
 QUERY.update(prefix + item for item in ("词云", "B话榜") for prefix in ("今日", "昨日", "本周", "上周", "本月", "上月", "年度", "历史"))
-INSTANT = set("说 签到 塔罗牌 今日运势 塔罗牌解读 塔罗占卜 表情库发送 表情包 随机表情包 识别图片 B站搜索 B站下载 扒谱 生成音乐 生成纯音乐 写歌词 支持换届 支持结束争议".split())
+INSTANT = set("说 签到 塔罗牌 今日运势 塔罗牌解读 塔罗占卜 表情库发送 表情包 随机表情包 识别图片 B站搜索 B站下载 写歌词 支持换届 支持结束争议".split())
+# 生成或处理音频后必然尝试写入群文件的操作由业务方法在最终提交点复用 offer 预演，
+# 避免分发层重复确认，也允许方法先核实音频源等条件。
+SELF_CONFIRMING_PUBLIC_FILE_COMMANDS = {"生成音乐", "生成纯音乐", "扒谱"}
 PLAY = set("雪豹杀 24点 海龟汤 谁是卧底 报名卧底 开始卧底 逻辑Bingo 汉字Wordle 英语Wordle 农场".split())
 PERSONAL = set("设置头衔 佩戴成就 卸下成就 佩戴声望头衔 我要参加 报名活动 问题解决 日志 任务收集 目标".split())
 PUBLIC = set("整理文件 删除重名文件 修改文件服务背景 设置欢迎内容 设置入群答案 创建活动申请 审批活动 发起活动 通过活动 发起议题 竞选管理员 管理员禁言 管理员放逐 设置头衔等级门槛 重置点赞列表 设置词云形状 删除词云形状 开启词云每日定时发送 关闭词云每日定时发送 重置对话 语音开关 BGM开关 聊天模式 工具开关 思考模式 限频开关 设置限频 拉黑 解除黑名单 表情库添加 表情库删除 设置好感度 绑定提醒用户 下载歌曲 结束卧底".split())
@@ -44,6 +47,8 @@ BOUND = {
 
 def category(cmd, action="", arg=""):
     if action in {"enable_service", "disable_service"}:
+        return 6
+    if cmd in SELF_CONFIRMING_PUBLIC_FILE_COMMANDS:
         return 6
     if cmd in QUERY or action == "service_entry":
         return 1
@@ -229,7 +234,12 @@ async def register_preview(service, event, meta, action, kwargs, execute):
             if service.store.load(event.group_id, mode) != snapshot:
                 return {"message": "对局已变化，请重新确认。"}
             return await end()
-    if risk not in {4, 6} or cmd in SPECIAL or cmd in {"创建活动申请", "发起活动", "设置欢迎内容", "日志", "任务收集", "问题解决", "设置词云形状", "修改文件服务背景"}:
+    if (
+        risk not in {4, 6}
+        or cmd in SPECIAL
+        or cmd in SELF_CONFIRMING_PUBLIC_FILE_COMMANDS
+        or cmd in {"创建活动申请", "发起活动", "设置欢迎内容", "日志", "任务收集", "问题解决", "设置词云形状", "修改文件服务背景"}
+    ):
         return None
     if action in {"enable_service", "disable_service"} and bool(service.enabled) == (action == "enable_service"):
         await service.group.send_msg("当前已是目标状态，无需变更。")

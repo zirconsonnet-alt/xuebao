@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -1599,6 +1600,161 @@ class SunoService(BaseService):
         except Exception as exc:
             print(f"[Suno] 已上传，记录音乐上下文失败: {exc}")
 
+    @staticmethod
+    def _generation_confirmation_preview(
+        event,
+        *,
+        prompt: str,
+        make_instrumental: bool,
+        title: str = "",
+        tags: str = "",
+        negative_tags: str = "",
+    ) -> str:
+        kind = "纯音乐" if make_instrumental else "音乐"
+        lines = [
+            f"群 {getattr(event, 'group_id', 0)} · 操作者 {getattr(event, 'user_id', 0)}",
+            f"调用 Suno 生成{kind}，完成后上传到群文件「{_SUNO_UPLOAD_FOLDER}」：{prompt}",
+        ]
+        if title:
+            lines.append(f"标题：{title}")
+        if tags:
+            lines.append(f"曲风：{tags}")
+        if negative_tags:
+            lines.append(f"排除曲风：{negative_tags}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _confirmation_event(
+        context: dict[str, Any],
+        kwargs: dict[str, Any],
+        *,
+        user_id: int = 0,
+        group_id: int = 0,
+    ):
+        event = context.get("event") if isinstance(context, dict) else None
+        if event is not None:
+            return event
+        self_id = kwargs.get("self_id")
+        message_id = kwargs.get("message_id")
+        # 只使用 bridge 注入的受信身份字段绑定原消息，不接受模型填写的身份字段。
+        if self_id and group_id and user_id and message_id:
+            text = str(kwargs.get("message") or "")
+            return SimpleNamespace(
+                self_id=int(self_id),
+                group_id=int(group_id),
+                user_id=int(user_id),
+                message_id=int(message_id),
+                message_type="group",
+                reply=None,
+                get_message=lambda: Message(text),
+            )
+        try:
+            from nonebot.matcher import current_event
+
+            return current_event.get(None)
+        except Exception:
+            return None
+
+    async def _offer_music_generation(
+        self,
+        event,
+        *,
+        prompt: str,
+        make_instrumental: bool = False,
+        title: str = "",
+        tags: str = "",
+        negative_tags: str = "",
+        request_context: dict[str, Any] | None = None,
+        remember_prompt: str = "",
+    ) -> dict[str, Any]:
+        normalized_prompt = str(prompt or "").strip()
+        if not normalized_prompt:
+            return {"success": False, "message": "请输入音乐描述"}
+        if event is None:
+            return {
+                "success": False,
+                "terminal": True,
+                "message": "缺少真实消息，无法确认生成并上传群文件。",
+            }
+
+        from src.support.authorization import offer
+
+        frozen_context = dict(request_context or {})
+        preview = self._generation_confirmation_preview(
+            event,
+            prompt=normalized_prompt,
+            make_instrumental=bool(make_instrumental),
+            title=str(title or "").strip(),
+            tags=str(tags or "").strip(),
+            negative_tags=str(negative_tags or "").strip(),
+        )
+
+        async def execute():
+            if not self.enabled:
+                return {
+                    "success": False,
+                    "delivered": False,
+                    "terminal": True,
+                    "message": "Suno音乐服务未开启。",
+                }
+            await self.group.send_msg(
+                "正在调用 Suno 生成纯音乐，完成后会上传到群文件，请稍等..."
+                if make_instrumental
+                else "正在调用 Suno 生成音乐，完成后会上传到群文件，请稍等..."
+            )
+            try:
+                result = await self._generate_music_request(
+                    prompt=normalized_prompt,
+                    make_instrumental=bool(make_instrumental),
+                    title=title,
+                    tags=tags,
+                    negative_tags=negative_tags,
+                    send_output=True,
+                    request_context=frozen_context,
+                )
+            except Exception as exc:
+                message = (
+                    f"生成纯音乐失败：{exc}"
+                    if make_instrumental
+                    else f"生成音乐失败：{exc}"
+                )
+                await self.group.send_msg(message)
+                return {
+                    "success": False,
+                    "delivered": True,
+                    "terminal": True,
+                    "message": message,
+                }
+
+            if not isinstance(result, dict):
+                return result
+            result = dict(result)
+            result_data = result.get("data")
+            status = str(result_data.get("status") or "") if isinstance(result_data, dict) else ""
+            if not result.get("delivered") and status in {
+                "submitting",
+                "submission_unknown",
+                "uploading",
+            }:
+                if result.get("message"):
+                    await self.group.send_msg(str(result["message"]))
+            # send_output=True 已由生成流程发送进度、交付或失败回执；避免授权层重复补发。
+            result["delivered"] = True
+            self._remember_music(
+                event,
+                remember_prompt or normalized_prompt,
+                result,
+            )
+            return result
+
+        return await offer(
+            self.group,
+            event,
+            "生成音乐并上传群文件",
+            preview,
+            execute,
+        )
+
     def _remember_generation_job(self, job_id: str) -> None:
         job = self._load_generation_job(job_id)
         if not job or job.get("conversation_recorded") or not job.get("uploaded"):
@@ -1660,17 +1816,37 @@ class SunoService(BaseService):
         if not self.enabled:
             return {"success": False, "message": "Suno音乐服务未开启"}
         context = kwargs.get("_tool_context") or {}
-        result = await self._generate_music_request(
+        if not isinstance(context, dict):
+            context = {}
+        event = self._confirmation_event(
+            context,
+            kwargs,
+            user_id=user_id,
+            group_id=group_id,
+        )
+        if not event:
+            return {
+                "success": False,
+                "terminal": True,
+                "message": "缺少真实消息，无法确认生成并上传群文件。",
+            }
+        request_context = dict(context)
+        request_context.setdefault("event", event)
+        request_context.setdefault("self_id", kwargs.get("self_id", getattr(event, "self_id", 0)))
+        request_context.setdefault("group_id", group_id)
+        request_context.setdefault("user_id", user_id)
+        request_context.setdefault("message_id", kwargs.get("message_id", getattr(event, "message_id", 0)))
+        request_context.setdefault("message", kwargs.get("message", prompt))
+        return await self._offer_music_generation(
+            event,
             prompt=prompt,
             make_instrumental=make_instrumental,
             title=title,
             tags=tags,
             negative_tags=negative_tags,
-            send_output=True,
-            request_context=context,
+            request_context=request_context,
+            remember_prompt=str(context.get("message") or kwargs.get("message") or prompt),
         )
-        self._remember_music(context.get("event"), context.get("message") or prompt, result)
-        return result
 
     @ai_tool(
         name="suno_get_generation_progress",
@@ -1800,23 +1976,19 @@ class SunoService(BaseService):
         if not prompt:
             await self.group.send_msg("请输入音乐描述。")
             return
-        await self.group.send_msg("正在调用 Suno 生成音乐，完成后会上传到群文件，请稍等...")
-        try:
-            result = await self._generate_music_request(
-                prompt=prompt,
-                send_output=True,
-                request_context={
-                    "event": event,
-                    "self_id": getattr(event, "self_id", 0),
-                    "group_id": getattr(event, "group_id", 0),
-                    "user_id": getattr(event, "user_id", 0),
-                    "message_id": getattr(event, "message_id", 0),
-                    "message": prompt,
-                },
-            )
-            self._remember_music(event, prompt, result)
-        except Exception as exc:
-            await self.group.send_msg(f"生成音乐失败：{exc}")
+        return await self._offer_music_generation(
+            event,
+            prompt=prompt,
+            request_context={
+                "event": event,
+                "self_id": getattr(event, "self_id", 0),
+                "group_id": getattr(event, "group_id", 0),
+                "user_id": getattr(event, "user_id", 0),
+                "message_id": getattr(event, "message_id", 0),
+                "message": prompt,
+            },
+            remember_prompt=prompt,
+        )
 
     @service_action(
         cmd="生成纯音乐",
@@ -1832,24 +2004,20 @@ class SunoService(BaseService):
         if not prompt:
             await self.group.send_msg("请输入纯音乐描述。")
             return
-        await self.group.send_msg("正在调用 Suno 生成纯音乐，完成后会上传到群文件，请稍等...")
-        try:
-            result = await self._generate_music_request(
-                prompt=prompt,
-                make_instrumental=True,
-                send_output=True,
-                request_context={
-                    "event": event,
-                    "self_id": getattr(event, "self_id", 0),
-                    "group_id": getattr(event, "group_id", 0),
-                    "user_id": getattr(event, "user_id", 0),
-                    "message_id": getattr(event, "message_id", 0),
-                    "message": prompt,
-                },
-            )
-            self._remember_music(event, "纯音乐：" + prompt, result)
-        except Exception as exc:
-            await self.group.send_msg(f"生成纯音乐失败：{exc}")
+        return await self._offer_music_generation(
+            event,
+            prompt=prompt,
+            make_instrumental=True,
+            request_context={
+                "event": event,
+                "self_id": getattr(event, "self_id", 0),
+                "group_id": getattr(event, "group_id", 0),
+                "user_id": getattr(event, "user_id", 0),
+                "message_id": getattr(event, "message_id", 0),
+                "message": prompt,
+            },
+            remember_prompt="纯音乐：" + prompt,
+        )
 
     @service_action(
         cmd="写歌词",

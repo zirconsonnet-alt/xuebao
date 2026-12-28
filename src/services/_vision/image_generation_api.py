@@ -13,7 +13,7 @@ from src.support.model_cost import CostLedger
 from src.services._ai.model_requests import current_model_run
 
 from .model_catalog import classify_upstream_error, ensure_candidates, mark_model_result
-from .runtime_stats import estimate_call, record_call
+from .runtime_stats import estimate_call, image_variant, record_call
 
 
 def _image_cost_ledger(job, run):
@@ -91,6 +91,104 @@ def _finish_image_observation(
         pass
 
 
+def _record_model_call(*args, **kwargs):
+    try:
+        return record_call(*args, **kwargs)
+    except Exception as exc:
+        print(f"[图片生成] 耗时统计写入失败: {exc}")
+        return None
+
+
+def _mark_model_health(model, **kwargs):
+    try:
+        return mark_model_result(model, **kwargs)
+    except Exception as exc:
+        print(f"[图片生成] 模型健康状态写入失败: {exc}")
+        return None
+
+
+class _CatalogRefreshBudget:
+    def __init__(self, used=False):
+        self.catalog_refresh_used = bool(used)
+
+    def reserve_catalog_refresh(self):
+        if self.catalog_refresh_used:
+            return False
+        self.catalog_refresh_used = True
+        return True
+
+
+def _image_result_variant(result, fallback=""):
+    result = result if isinstance(result, dict) else {}
+    output = result.get("output") if isinstance(result.get("output"), dict) else {}
+    size = (
+        result.get("size")
+        or result.get("image_size")
+        or result.get("resolution")
+        or output.get("size")
+        or output.get("image_size")
+    )
+    count = None
+    for container in (result, output):
+        for key in ("output_images", "images", "data", "results"):
+            value = container.get(key)
+            if isinstance(value, list) and value:
+                count = len(value)
+                break
+        if count is not None:
+            break
+    if count is None:
+        for container in (result, output):
+            for key in ("n", "image_count", "count"):
+                if container.get(key):
+                    count = container.get(key)
+                    break
+            if count is not None:
+                break
+    if size or count:
+        return image_variant(size=size, count=count or 1)
+    return str(fallback or image_variant())
+
+
+def _complete_image_success(
+    job,
+    model_name,
+    image_url,
+    result,
+    elapsed,
+    stages,
+):
+    variant = _image_result_variant(
+        result,
+        job.data.get("variant") if job is not None else "",
+    )
+    if job is not None:
+        job.update(
+            status="ready",
+            image_url=image_url,
+            provider_model=model_name,
+            provider_status="SUCCEEDED",
+            variant=variant,
+            generation_finished_at=time.time(),
+            model_stats={
+                "model": model_name,
+                "variant": variant,
+                "elapsed": max(0.0, float(elapsed or 0)),
+                "stages": dict(stages or {}),
+            },
+        )
+    _record_model_call(
+        model_name,
+        "image_generation",
+        elapsed,
+        outcome="success",
+        variant=variant,
+        stages=stages,
+    )
+    _mark_model_health(model_name, status="healthy")
+    return variant
+
+
 class ImageGenerationApiMixin:
     async def _generate_image_api(self, prompt: str) -> tuple[bool, str]:
         import json as json_module
@@ -99,52 +197,144 @@ class ImageGenerationApiMixin:
 
         last_error = "未配置可用的画图模型"
         run = current_model_run()
+        catalog_budget = run or _CatalogRefreshBudget(
+            bool(job.data.get("catalog_refresh_used")) if job is not None else False
+        )
+
+        async def load_candidates():
+            ordered = []
+            for capability in ("text_to_image", "image_edit"):
+                values = await ensure_candidates(
+                    capability,
+                    run=catalog_budget,
+                    limit=3,
+                )
+                for model_name in values:
+                    if model_name not in ordered:
+                        ordered.append(model_name)
+            return ordered
+
         try:
             async with aiohttp.ClientSession() as session:
                 if job is not None and job.data.get('provider_task_id'):
                     model_name = str(job.data.get('provider_model') or "")
+                    if not model_name or not has_upstream_for_model(model_name):
+                        return False, f"模型 {model_name or 'unknown'} 未配置可用上游"
                     upstream = get_upstream_context(model_name)
                     ledger, native = _start_image_observation(job, run, model_name)
+                    base_stages = dict(job.data.get("stats_timing") or {})
+                    accepted_at = float(
+                        job.data.get("stats_accepted_at")
+                        or job.data.get("submitted_at")
+                        or job.data.get("started_at")
+                        or time.time()
+                    )
                     try:
-                        success, value = await self._poll_image_generation(
+                        success, value, result = await self._poll_image_generation_with_result(
                             session,
                             upstream.base_url,
                             upstream.headers,
                             job.data['provider_task_id'],
                         )
+                        stages = {
+                            **base_stages,
+                            "generation": max(0.0, time.time() - accepted_at),
+                        }
+                        elapsed = sum(float(stage or 0) for stage in stages.values())
+                        if success:
+                            _complete_image_success(
+                                job,
+                                model_name,
+                                value,
+                                result,
+                                elapsed,
+                                stages,
+                            )
+                            _finish_image_observation(
+                                ledger,
+                                native,
+                                "success",
+                                provider_job_id=str(job.data.get('provider_task_id') or ""),
+                                provider_request_id=str(
+                                    job.data.get("provider_request_id") or ""
+                                ),
+                            )
+                            native = None
+                            return True, value
+                        timed_out = "超时" in value
+                        _finish_image_observation(
+                            ledger,
+                            native,
+                            "timeout" if timed_out else "failed",
+                            provider_job_id=str(job.data.get('provider_task_id') or ""),
+                            provider_request_id=str(
+                                job.data.get("provider_request_id") or ""
+                            ),
+                            error_type="generation_timeout" if timed_out else "generation_failed",
+                        )
+                        native = None
+                        _record_model_call(
+                            model_name,
+                            "image_generation",
+                            elapsed,
+                            outcome="timeout" if timed_out else "failure",
+                            variant=str(job.data.get("variant") or image_variant()),
+                            stages=stages,
+                        )
+                        _mark_model_health(model_name, status="degraded", error=value)
+                        return False, value
                     except asyncio.TimeoutError as exc:
                         _finish_image_observation(
                             ledger, native, "timeout", error_type=type(exc).__name__,
                         )
-                        raise
+                        _record_model_call(
+                            model_name,
+                            "image_generation",
+                            time.time() - accepted_at,
+                            outcome="timeout",
+                            variant=str(job.data.get("variant") or image_variant()),
+                            stages=base_stages,
+                        )
+                        _mark_model_health(model_name, status="degraded", error="timeout")
+                        return False, "图片生成超时"
                     except Exception as exc:
                         _finish_image_observation(
                             ledger, native, "failed", error_type=type(exc).__name__,
                         )
-                        raise
-                    status = "success" if success else (
-                        "timeout" if "超时" in value else "failed"
-                    )
-                    _finish_image_observation(
-                        ledger,
-                        native,
-                        status,
-                        provider_job_id=job.data['provider_task_id'],
-                        error_type="" if success else "generation_failed",
-                    )
-                    return success, value
-                candidates = []
-                for capability in ("text_to_image", "image_edit"):
-                    values = await ensure_candidates(capability, run=run, limit=3)
-                    for model_name in values:
-                        if model_name not in candidates:
-                            candidates.append(model_name)
+                        _record_model_call(
+                            model_name,
+                            "image_generation",
+                            max(0.0, time.time() - accepted_at),
+                            outcome="failure",
+                            variant=str(job.data.get("variant") or image_variant()),
+                            stages=base_stages,
+                        )
+                        _mark_model_health(
+                            model_name,
+                            status="degraded",
+                            error=type(exc).__name__,
+                        )
+                        return False, f"图片生成失败: {exc}"
+                candidates = await load_candidates()
                 if not candidates:
                     return False, "未找到可在线调用且具备画图能力的模型。"
-                for model_name in candidates[:3]:
+
+                attempted = set()
+                while len(attempted) < 3:
+                    model_name = next(
+                        (item for item in candidates if item not in attempted),
+                        None,
+                    )
+                    if not model_name:
+                        break
+                    attempted.add(model_name)
                     if not has_upstream_for_model(model_name):
                         last_error = f"模型 {model_name} 未配置可用上游"
                         continue
+                    if job is not None:
+                        deadline = float(job.data.get("deadline") or 0)
+                        if deadline and time.time() >= deadline:
+                            return False, "图片生成超时"
                     started = time.perf_counter()
                     upstream = get_upstream_context(model_name)
                     headers = {
@@ -158,14 +348,34 @@ class ImageGenerationApiMixin:
                         },
                         ensure_ascii=False,
                     ).encode("utf-8")
-                    if job is not None: job.update(status='submitting', provider_model=model_name)
-                    timeout_seconds = estimate_call(
-                        model_name,
-                        "image_generation",
-                        cold_start=600,
-                        maximum=1800,
-                    )["timeout"]
+                    if job is not None:
+                        job.update(
+                            status='submitting',
+                            provider_model=model_name,
+                            provider_task_id="",
+                            provider_request_id="",
+                            provider_status="PREPARING",
+                            stats_timing={},
+                            stats_accepted_at=0,
+                        )
+                    try:
+                        timeout_seconds = estimate_call(
+                            model_name,
+                            "image_generation",
+                            cold_start=600,
+                            maximum=1800,
+                            variant=str(job.data.get("variant") or image_variant())
+                            if job is not None else "",
+                        )["timeout"]
+                    except Exception as exc:
+                        print(f"[图片生成] 耗时估计读取失败: {exc}")
+                        timeout_seconds = 600
+                    if job is not None:
+                        remaining = float(job.data.get("deadline") or 0) - time.time()
+                        if remaining > 0:
+                            timeout_seconds = min(float(timeout_seconds), remaining)
                     ledger, native = _start_image_observation(job, run, model_name)
+                    task_accepted = False
                     try:
                         async with session.post(
                             f"{upstream.base_url}/images/generations",
@@ -173,8 +383,10 @@ class ImageGenerationApiMixin:
                             data=request_body,
                             timeout=aiohttp.ClientTimeout(total=timeout_seconds),
                         ) as response:
+                            response_entered = time.perf_counter()
                             if response.status != 200:
                                 error_text = await response.text()
+                                body_at = time.perf_counter()
                                 last_error = f"请求失败: {response.status} - {error_text}"
                                 _finish_image_observation(
                                     ledger,
@@ -184,30 +396,54 @@ class ImageGenerationApiMixin:
                                 )
                                 native = None
                                 kind = classify_upstream_error(response.status, error_text)
-                                record_call(
+                                stages = {
+                                    "submit": response_entered - started,
+                                    "upstream": body_at - response_entered,
+                                }
+                                _record_model_call(
                                     model_name,
                                     "image_generation",
-                                    time.perf_counter() - started,
-                                    outcome="failure",
-                                    stages={"submit": time.perf_counter() - started},
+                                    body_at - started,
+                                    outcome="rate_limit" if kind == "rate_limit" else "failure",
+                                    variant=str(job.data.get("variant") or image_variant())
+                                    if job is not None else "",
+                                    stages=stages,
                                 )
-                                mark_model_result(
-                                    model_name,
-                                    status="unavailable"
-                                    if kind in {"model_unavailable", "model_quota"}
-                                    else "degraded",
-                                    error=kind,
-                                )
+                                if kind not in {"authentication", "account_quota", "input"}:
+                                    _mark_model_health(
+                                        model_name,
+                                        status="unavailable"
+                                        if kind in {"model_unavailable", "model_quota"}
+                                        else "degraded",
+                                        error=kind,
+                                    )
                                 if kind in {"authentication", "account_quota"}:
                                     return False, f"绘画配置或账号额度不可用：{error_text[:300]}"
                                 if kind == "input":
                                     return False, "绘画参数或输入无效，请先修正输入。"
+                                if kind in {"model_unavailable", "model_quota"}:
+                                    candidates = await load_candidates()
                                 continue
 
                             result = await response.json()
+                            payload_at = time.perf_counter()
                             print(f"[图片生成] 响应: {result}")
+                            base_stages = {
+                                "submit": response_entered - started,
+                                "upstream": payload_at - response_entered,
+                            }
                             image_url = self._extract_image_url(result)
                             if image_url:
+                                stages = {**base_stages, "generation": 0.0}
+                                elapsed = payload_at - started
+                                _complete_image_success(
+                                    job,
+                                    model_name,
+                                    image_url,
+                                    result,
+                                    elapsed,
+                                    stages,
+                                )
                                 _finish_image_observation(
                                     ledger,
                                     native,
@@ -218,33 +454,47 @@ class ImageGenerationApiMixin:
                                     ),
                                 )
                                 native = None
-                                record_call(
-                                    model_name,
-                                    "image_generation",
-                                    time.perf_counter() - started,
-                                    outcome="success",
-                                    stages={"submit": time.perf_counter() - started},
-                                )
-                                mark_model_result(model_name, status="healthy")
                                 return True, image_url
 
                             task_id = result.get("task_id")
                             request_id = result.get("request_id")
                             if task_id:
+                                task_accepted = True
+                                accepted_at = time.time()
                                 if job is not None:
                                     job.update(
                                         status='running',
                                         provider_task_id=task_id,
+                                        provider_request_id=str(request_id or ""),
                                         provider_status='SUBMITTED',
-                                        submitted_at=time.time(),
+                                        submitted_at=accepted_at,
+                                        stats_timing=base_stages,
+                                        stats_accepted_at=accepted_at,
                                     )
-                                success, value = await self._poll_image_generation(
+                                success, value, polled_result = await self._poll_image_generation_with_result(
                                     session,
                                     upstream.base_url,
                                     headers,
                                     task_id,
                                 )
+                                generation_seconds = max(
+                                    0.0,
+                                    time.perf_counter() - payload_at,
+                                )
+                                stages = {
+                                    **base_stages,
+                                    "generation": generation_seconds,
+                                }
+                                elapsed = time.perf_counter() - started
                                 if success:
+                                    _complete_image_success(
+                                        job,
+                                        model_name,
+                                        value,
+                                        polled_result or result,
+                                        elapsed,
+                                        stages,
+                                    )
                                     _finish_image_observation(
                                         ledger,
                                         native,
@@ -253,14 +503,6 @@ class ImageGenerationApiMixin:
                                         provider_request_id=str(request_id or ""),
                                     )
                                     native = None
-                                    record_call(
-                                        model_name,
-                                        "image_generation",
-                                        time.perf_counter() - started,
-                                        outcome="success",
-                                        stages={"generation": time.perf_counter() - started},
-                                    )
-                                    mark_model_result(model_name, status="healthy")
                                     return True, value
                                 last_error = value
                                 timed_out = "超时" in value
@@ -273,16 +515,27 @@ class ImageGenerationApiMixin:
                                     error_type="generation_timeout" if timed_out else "generation_failed",
                                 )
                                 native = None
-                                record_call(
+                                _record_model_call(
                                     model_name,
                                     "image_generation",
-                                    time.perf_counter() - started,
+                                    elapsed,
                                     outcome="timeout" if timed_out else "failure",
-                                    stages={"generation": time.perf_counter() - started},
+                                    variant=str(job.data.get("variant") or image_variant())
+                                    if job is not None else "",
+                                    stages=stages,
                                 )
-                                mark_model_result(model_name, status="degraded", error=value)
+                                _mark_model_health(model_name, status="degraded", error=value)
                                 if timed_out:
                                     return False, value
+                                if job is not None:
+                                    job.update(
+                                        status="submitting",
+                                        provider_task_id="",
+                                        provider_request_id="",
+                                        provider_status="",
+                                        stats_timing={},
+                                        stats_accepted_at=0,
+                                    )
                                 continue
                             if request_id:
                                 result2 = await self._fetch_task_result(
@@ -294,6 +547,22 @@ class ImageGenerationApiMixin:
                                 if result2:
                                     image_url = self._extract_image_url(result2)
                                     if image_url:
+                                        stages = {
+                                            **base_stages,
+                                            "generation": max(
+                                                0.0,
+                                                time.perf_counter() - payload_at,
+                                            ),
+                                        }
+                                        elapsed = time.perf_counter() - started
+                                        _complete_image_success(
+                                            job,
+                                            model_name,
+                                            image_url,
+                                            result2,
+                                            elapsed,
+                                            stages,
+                                        )
                                         _finish_image_observation(
                                             ledger,
                                             native,
@@ -301,15 +570,8 @@ class ImageGenerationApiMixin:
                                             provider_request_id=str(request_id),
                                         )
                                         native = None
-                                        record_call(
-                                            model_name,
-                                            "image_generation",
-                                            time.perf_counter() - started,
-                                            outcome="success",
-                                            stages={"generation": time.perf_counter() - started},
-                                        )
-                                        mark_model_result(model_name, status="healthy")
                                         return True, image_url
+                            stages = {**base_stages, "generation": 0.0}
                             _finish_image_observation(
                                 ledger,
                                 native,
@@ -318,17 +580,90 @@ class ImageGenerationApiMixin:
                                 error_type="result_unavailable",
                             )
                             native = None
+                            _record_model_call(
+                                model_name,
+                                "image_generation",
+                                time.perf_counter() - started,
+                                outcome="failure",
+                                variant=str(job.data.get("variant") or image_variant())
+                                if job is not None else "",
+                                stages=stages,
+                            )
+                            _mark_model_health(
+                                model_name,
+                                status="degraded",
+                                error="result_unavailable",
+                            )
                             last_error = f"未能获取图片: {result}"
                     except asyncio.TimeoutError as exc:
                         _finish_image_observation(
                             ledger, native, "timeout", error_type=type(exc).__name__,
+                        )
+                        elapsed = time.perf_counter() - started
+                        _record_model_call(
+                            model_name,
+                            "image_generation",
+                            elapsed,
+                            outcome="timeout",
+                            variant=str(job.data.get("variant") or image_variant())
+                            if job is not None else "",
+                            stages={"submit": elapsed},
+                        )
+                        _mark_model_health(model_name, status="degraded", error="timeout")
+                        if task_accepted or (
+                            job is not None
+                            and float(job.data.get("deadline") or 0)
+                            and time.time() >= float(job.data.get("deadline") or 0)
+                        ):
+                            return False, "图片生成超时"
+                        last_error = f"图片生成请求超时: {exc}"
+                        if job is not None:
+                            job.update(
+                                status="submitting",
+                                provider_task_id="",
+                                provider_request_id="",
+                                provider_status="",
+                                stats_timing={},
+                                stats_accepted_at=0,
+                            )
+                        continue
+                    except asyncio.CancelledError:
+                        _finish_image_observation(
+                            ledger, native, "failed", error_type="CancelledError",
                         )
                         raise
                     except Exception as exc:
                         _finish_image_observation(
                             ledger, native, "failed", error_type=type(exc).__name__,
                         )
-                        raise
+                        elapsed = time.perf_counter() - started
+                        _record_model_call(
+                            model_name,
+                            "image_generation",
+                            elapsed,
+                            outcome="failure",
+                            variant=str(job.data.get("variant") or image_variant())
+                            if job is not None else "",
+                            stages={"submit": elapsed},
+                        )
+                        _mark_model_health(
+                            model_name,
+                            status="degraded",
+                            error=type(exc).__name__,
+                        )
+                        last_error = f"图片生成失败: {exc}"
+                        if task_accepted:
+                            return False, last_error
+                        if job is not None:
+                            job.update(
+                                status="submitting",
+                                provider_task_id="",
+                                provider_request_id="",
+                                provider_status="",
+                                stats_timing={},
+                                stats_accepted_at=0,
+                            )
+                        continue
         except Exception as exc:
             print(f"[图片生成] 失败: {exc}")
             traceback.print_exc()
@@ -390,13 +725,13 @@ class ImageGenerationApiMixin:
             return result["image_url"]
         return None
 
-    async def _poll_image_generation(
+    async def _poll_image_generation_with_result(
         self,
         session: aiohttp.ClientSession,
         base_url: str,
         headers: dict,
         task_id: str,
-    ) -> tuple[bool, str]:
+    ) -> tuple[bool, str, dict]:
         start_time = time.time()
         from .image_jobs import current_image_job
         job = current_image_job()
@@ -430,7 +765,7 @@ class ImageGenerationApiMixin:
                         if "task not found" in error_msg.lower():
                             await asyncio.sleep(config.image_gen_poll_interval)
                             continue
-                        return False, f"服务器错误: {error_msg}"
+                        return False, f"服务器错误: {error_msg}", result
 
                     status = result.get("status") or result.get("task_status")
                     if job is not None and job.data.get('provider_status') != status:
@@ -447,17 +782,32 @@ class ImageGenerationApiMixin:
                     if status in ("SUCCEED", "SUCCEEDED", "SUCCESS"):
                         image_url = self._extract_image_url(result)
                         if image_url:
-                            return True, image_url
-                        return False, f"任务完成但未获取到图片 URL: {result}"
+                            return True, image_url, result
+                        return False, f"任务完成但未获取到图片 URL: {result}", result
                     if status in {"FAILED", "CANCELLED", "CANCELED", "EXPIRED"}:
                         error_msg = errors.get("message") if isinstance(errors, dict) else None
                         error_msg = error_msg or result.get("message", result.get("error", "未知错误"))
-                        return False, f"生成失败: {error_msg}"
+                        return False, f"生成失败: {error_msg}", result
                     await asyncio.sleep(config.image_gen_poll_interval)
             except Exception as exc:
                 print(f"[图片生成] 轮询错误: {exc}")
                 await asyncio.sleep(config.image_gen_poll_interval)
-        return False, "图片生成超时"
+        return False, "图片生成超时", {}
+
+    async def _poll_image_generation(
+        self,
+        session: aiohttp.ClientSession,
+        base_url: str,
+        headers: dict,
+        task_id: str,
+    ) -> tuple[bool, str]:
+        success, value, _result = await self._poll_image_generation_with_result(
+            session,
+            base_url,
+            headers,
+            task_id,
+        )
+        return success, value
 
 
 __all__ = ["ImageGenerationApiMixin"]

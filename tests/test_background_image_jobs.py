@@ -101,13 +101,24 @@ def test_real_entry_acknowledges_then_delivers_or_refunds(system, monkeypatch, e
                 return await service.generate_image_core(user_id=7, group_id=123, self_id=99, message_id=42, _tool_context=context, **args)
             registry.register(ToolDefinition(name='generate_image', description='画图', parameters={}, handler=handler, points_cost=1))
             result = await authorized_tool(registry, 'generate_image', {'prompt': '雨后的走廊'}, {'group_id': 123, 'user_id': 7, 'message_id': 42, 'group_db': system.db})
-        assert result['success'] and result['pending'] and len(system.sent) == 1
+        expected_before = 1 if entry == 'command' else 0
+        assert result['success'] and result['pending']
+        assert len(system.sent) == expected_before
+        assert result['data']['status'] == 'queued'
+        if entry == 'tool':
+            assert result['delivered'] is False
+            assert result['message'] == ''
+            assert '绘画任务已接收' not in json.dumps(result, ensure_ascii=False)
+        else:
+            assert '绘画任务已接收' in result['message']
         assert system.db.get_balance(user_id=7, currency='points') == 4
         await drain()
     asyncio.run(run())
     success = failure in {None, 'cache'}
-    assert len(system.sent) == 2
-    assert system.sent[1][0].type == 'reply' and system.sent[1][0].data['id'] == '101'
+    assert len(system.sent) == (2 if entry == 'command' else 1)
+    final_message = system.sent[-1]
+    expected_reply_id = '101' if entry == 'command' else '42'
+    assert final_message[0].type == 'reply' and final_message[0].data['id'] == expected_reply_id
     assert ('image' in [s.type for s in system.sent[-1]]) is success
     assert system.db.get_balance(user_id=7, currency='points') == (4 if success else 5)
     assert rows(system)[0]['value']['status'] == ('succeeded' if success else 'failed')
@@ -157,6 +168,8 @@ def test_running_task_survives_old_timeout_and_restore_never_posts_again(system,
         def post(self, *args, **kwargs): posts.append(1); pytest.fail('恢复同一个已提交任务，禁止再次 POST')
     monkeypatch.setattr(api.aiohttp, 'ClientSession', Session)
     monkeypatch.setattr(api, 'get_upstream_context', lambda model: SimpleNamespace(base_url='https://example.invalid', headers={}))
+    monkeypatch.setattr(api, 'record_call', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(api, 'mark_model_result', lambda *_args, **_kwargs: None)
     clock = iter([0, 121, 242, 363, 484])
     monkeypatch.setattr(api, 'time', SimpleNamespace(time=lambda: next(clock, 999)))
     original_sleep = asyncio.sleep
@@ -207,16 +220,25 @@ def test_autonomous_drawing_always_quotes_real_source_or_sends_nothing(system, m
         run = ModelRun(SimpleNamespace(), 'window')
         run.quote_message_id = 42
         with model_run(run):
-            await jobs.submit_image_job(system.group, user_id=7, self_id=99, message_id=42, prompt='cat', charge_key='quoted', generate=generate)
+            await jobs.submit_image_job(
+                system.group,
+                user_id=7,
+                self_id=99,
+                message_id=42,
+                prompt='cat',
+                charge_key='quoted',
+                generate=generate,
+                submission={},
+            )
         await drain()
     asyncio.run(run())
-    assert len(system.sent) == (1 if source_disappears else 2)
+    assert len(system.sent) == (0 if source_disappears else 1)
     assert all(message[0].type == 'reply' and message[0].data['id'] == '42' for message in system.sent)
     assert system.db.get_balance(user_id=7, currency='points') == (5 if source_disappears else 4)
 
 
 @pytest.mark.parametrize('text,expected', [('雪豹帮我画雨后的走廊', 1), ('雪豹帮我画两张图', 2)])
-def test_duplicate_calls_do_not_multiply_jobs_and_requested_two_images_share_ack(system, monkeypatch, text, expected):
+def test_duplicate_calls_do_not_multiply_jobs_or_send_program_ack(system, monkeypatch, text, expected):
     class Runtime(execution.ToolExecutionMixin):
         msg_list = []
         def add_messages(self, messages): self.msg_list.extend(messages)
@@ -241,8 +263,213 @@ def test_duplicate_calls_do_not_multiply_jobs_and_requested_two_images_share_ack
              'event': source(text, user_id=7, message_id=42), 'self_id': 99, 'service_manager': manager})
         assert not system.sent and preview.await_count == 1
         assert await respond(source("确认", user_id=7, message_id=43))
-        assert len(system.sent) == 1
+        assert len(system.sent) == 0
         await drain()
     asyncio.run(run())
-    assert len(rows(system)) == expected and len(system.sent) == expected + 1
+    assert len(rows(system)) == expected and len(system.sent) == expected
     assert system.db.get_balance(user_id=7, currency='points') == 5 - expected
+
+
+def test_duplicate_submission_is_idempotent_without_program_ack(system):
+    generated = []
+
+    async def generate(prompt):
+        generated.append(prompt)
+        return True, 'https://example.invalid/image'
+
+    async def run():
+        first = await jobs.submit_image_job(
+            system.group,
+            user_id=7,
+            self_id=99,
+            message_id=42,
+            prompt='cat',
+            charge_key='same-charge',
+            generate=generate,
+            submission={},
+        )
+        second = await jobs.submit_image_job(
+            system.group,
+            user_id=7,
+            self_id=99,
+            message_id=42,
+            prompt='cat',
+            charge_key='same-charge',
+            generate=generate,
+            submission={},
+        )
+        assert first['pending'] and second['pending']
+        assert first['message'] == '' and second['message'] == ''
+        assert not system.sent
+        await drain()
+
+    asyncio.run(run())
+    assert generated == ['cat']
+    assert len(rows(system)) == 1
+    assert len(system.sent) == 1
+    assert 'image' in [part.type for part in system.sent[0]]
+
+
+@pytest.mark.parametrize('status', ['running', 'ready'])
+def test_restore_expired_job_stops_locally_and_refunds_without_late_delivery(
+    system,
+    monkeypatch,
+    status,
+):
+    import time
+    import src.services._vision.image_generation_api as api
+
+    system.db.apply_points_cost(
+        user_id=7,
+        cost_points=1,
+        reason='image',
+        idempotency_key='expired-job',
+    )
+    now = time.time()
+    data = {
+        'status': status,
+        'provider_task_id': 'old-task' if status == 'running' else '',
+        'provider_model': 'test-model',
+        'prompt': 'rain',
+        'user_id': 7,
+        'self_id': 99,
+        'message_id': 42,
+        'ack_id': 42,
+        'charge_key': 'expired-job',
+        'started_at': now - 2000,
+        'deadline': now - 200,
+        'variant': 'size=1024x1024;count=1',
+    }
+    if status == 'ready':
+        data['image_url'] = 'https://example.invalid/late.png'
+    system.db.upsert_service_state_entry('vision', 'image_jobs', 'expired', data)
+
+    async def forbidden(*_args, **_kwargs):
+        pytest.fail('已超过上限的任务不应继续轮询、下载或发送成图')
+
+    monkeypatch.setattr(api.aiohttp, 'ClientSession', forbidden)
+    monkeypatch.setattr(jobs, 'download_generated_image', forbidden)
+    manager = SimpleNamespace(
+        get_group=lambda *args, **kwargs: system.group,
+        get_service=forbidden,
+    )
+
+    async def run():
+        await jobs.restore_image_jobs(SimpleNamespace(self_id=99), manager, [123])
+        await drain()
+
+    asyncio.run(run())
+    stored = rows(system)[0]['value']
+    assert stored['status'] == 'timed_out'
+    assert stored['points_refunded'] == 1
+    assert system.db.get_balance(user_id=7, currency='points') == 5
+    assert len(system.sent) == 1
+    text = str(system.sent[0])
+    assert '30 分钟' in text and '上游任务状态无法确认' in text
+    assert '已取消' not in text
+    assert 'image' not in [part.type for part in system.sent[0]]
+
+
+def test_progress_tool_returns_insufficient_and_over_expected_evidence(
+    system,
+    monkeypatch,
+):
+    import time
+
+    service = VisionToolMixin()
+    service.group = system.group
+    now = time.time()
+    job = {
+        'job_id': 'progress-job',
+        'status': 'running',
+        'provider_status': 'RUNNING',
+        'provider_model': 'demo-model',
+        'variant': 'size=1024x1024;count=1',
+        'started_at': now - 30,
+        'deadline': now + 600,
+    }
+    monkeypatch.setattr(jobs, 'get_image_job_progress', lambda **_kwargs: job)
+    monkeypatch.setattr(
+        jobs,
+        'estimate_call',
+        lambda *_args, **_kwargs: {
+            'samples': 0,
+            'known': False,
+            'low': None,
+            'high': None,
+            'timeout': 600,
+        },
+    )
+    insufficient = asyncio.run(
+        service.get_image_generation_progress_core(
+            user_id=7,
+            group_id=123,
+            self_id=99,
+        )
+    )
+    assert insufficient['success']
+    assert insufficient['message'] == ''
+    assert insufficient['data']['estimate_status'] == 'insufficient_samples'
+    assert insufficient['data']['remaining_estimate'] is None
+    assert '样本不足' in insufficient['data']['estimate_note']
+
+    monkeypatch.setattr(
+        jobs,
+        'estimate_call',
+        lambda *_args, **_kwargs: {
+            'samples': 5,
+            'known': True,
+            'low': 10,
+            'high': 20,
+            'timeout': 60,
+        },
+    )
+    over = asyncio.run(
+        service.get_image_generation_progress_core(
+            user_id=7,
+            group_id=123,
+            self_id=99,
+        )
+    )
+    assert over['data']['estimate_status'] == 'over_expected'
+    assert over['data']['over_expected'] is True
+    assert over['data']['remaining_estimate'] is None
+    assert '超过历史预计' in over['data']['estimate_note']
+
+
+def test_job_records_delivery_stage_once_after_send(system, monkeypatch):
+    recorded = []
+
+    def delivery(*args, **kwargs):
+        recorded.append((args, kwargs))
+        return True
+
+    async def generate(prompt):
+        jobs.current_image_job().update(
+            provider_model='demo-model',
+            variant='size=1024x1024;count=1',
+        )
+        return True, 'https://example.invalid/image'
+
+    monkeypatch.setattr(jobs, 'record_delivery', delivery)
+
+    async def run():
+        await jobs.submit_image_job(
+            system.group,
+            user_id=7,
+            self_id=99,
+            message_id=42,
+            prompt='cat',
+            charge_key='delivery-stage',
+            generate=generate,
+            submission={},
+        )
+        await drain()
+
+    asyncio.run(run())
+    assert len(recorded) == 1
+    args, kwargs = recorded[0]
+    assert args[0] == 'demo-model' and args[1] == 'image_generation'
+    assert kwargs['variant'] == 'size=1024x1024;count=1'
+    assert kwargs['outcome'] == 'success'
+    assert float(args[2]) >= 0

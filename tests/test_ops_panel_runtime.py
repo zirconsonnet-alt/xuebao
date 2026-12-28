@@ -267,8 +267,9 @@ def test_ops_panel_models_reports_upstream_status_without_secrets(monkeypatch, t
     assert llm_models[0]["model"] == "deepseek-chat"
     assert llm_models[0]["status"] == "ok"
     assert len(llm_models) == 1
-    assert payload["categories"][1]["models"][0]["status"] == "ok"
-    assert payload["categories"][2]["models"][0]["status"] == "ok"
+    # 视觉/画图只展示自动目录；目录为空时不再回退旧的 ai_model_chains 手工列表。
+    assert payload["categories"][1]["models"] == []
+    assert payload["categories"][2]["models"] == []
 
 
 def test_ops_panel_logs_can_filter_by_level_and_query(monkeypatch) -> None:

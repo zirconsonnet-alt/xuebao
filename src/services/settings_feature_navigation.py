@@ -2,6 +2,33 @@
 
 from src.support.core import Services
 from .feature_catalog import FEATURES, CATEGORIES, feature_enabled, feature_status, set_feature_enabled
+from ._ai.common import CHARACTER_SWITCHING_ENABLED
+
+
+def _more_sections():
+    sections = [
+        ("voice", "语音"),
+        ("rate", "限频"),
+        ("display", "菜单显示"),
+        ("options", "其他配置"),
+        ("usage", "用量记录"),
+    ]
+    if CHARACTER_SWITCHING_ENABLED:
+        sections.insert(0, ("characters", "人格"))
+    return tuple(sections)
+
+
+def _apply_character_switch(assistant, name):
+    if not CHARACTER_SWITCHING_ENABLED:
+        return False
+    character = getattr(assistant, "character_dict", {}).get(name)
+    if character is None:
+        return False
+    previous = getattr(getattr(assistant, "character", None), "name", None)
+    assistant.set_character(character, previous)
+    assistant._config["current_character"] = name
+    assistant._save_config()
+    return True
 
 
 async def navigate(manager, group, origin, initial_service=None, cleanup=None):
@@ -34,7 +61,7 @@ async def navigate(manager, group, origin, initial_service=None, cleanup=None):
                 entries = [{'title': item.title, 'status': feature_status(group, item, manager)['label']} for item in choices]
         elif section == 'more':
             title, path = '更多设置', ['更多设置']
-            entries = [{'title': name} for name in ('人格', '语音', '限频', '菜单显示', '其他配置', '用量记录')]
+            entries = [{'title': name} for _, name in _more_sections()]
         elif section == 'characters':
             title, path = '人格', ['更多设置', '人格']
             assistant = ai.get_ai_assistant(origin)
@@ -117,7 +144,9 @@ async def navigate(manager, group, origin, initial_service=None, cleanup=None):
                 changed, notice = await set_entry_enabled(manager, group, selected, entry, not feature_enabled(group, feature, manager))
                 if changed and cleanup is not None: cleanup.save_result(('feature', feature.key), notice)
         elif section == 'more':
-            if index == 5:
+            more_sections = _more_sections()
+            selected_section = more_sections[index][0]
+            if selected_section == 'usage':
                 from ._ai.conversation_state import get_conversation_state
                 state = get_conversation_state(group, origin.self_id)
                 lines = [f'📊 今日模型用量（{state.day()}）']
@@ -127,22 +156,26 @@ async def navigate(manager, group, origin, initial_service=None, cleanup=None):
                     if value.get('missing_usage'): lines.append(f'其中 {value["missing_usage"]} 次请求未返回 token 用量，未计入 token 合计。')
                 await group.send_msg('\n'.join(lines))
                 return
-            section = ('characters', 'voice', 'rate', 'display', 'options')[index]
+            section = selected_section
         elif section == 'display':
             if not await authorize("菜单显示 → " + entries[index]["title"]):
                 continue
             notice = ui.set_output_mode(group, selected, index)
             if cleanup is not None: cleanup.save_result('menu_display', notice)
         elif section == 'characters':
+            if not CHARACTER_SWITCHING_ENABLED:
+                notice = '人格切换已锁定。'
+                continue
             from ._ai.conversation_state import get_conversation_state
             if not await authorize("人格 → " + characters[index]):
                 continue
             state = get_conversation_state(group, origin.self_id)
             async with state.lock:
                 name = characters[index]
-                assistant.set_character(assistant.character_dict[name], assistant.character.name)
-                assistant._config['current_character'] = name
-                assistant._save_config()
+                switched = _apply_character_switch(assistant, name)
+            if not switched:
+                notice = '人格切换已锁定。'
+                continue
             notice = f'人格已切换为：{name}'
             if cleanup is not None: cleanup.save_result('character', notice)
         elif section == 'options' and selected_service is None:

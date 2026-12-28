@@ -75,12 +75,14 @@ class GameRewardCoordinator:
 
     def _used_amount(self, *, bot_id, user_id, reward_date, game=None):
         if game is None:
+            game_placeholders = ", ".join("?" for _ in GAME_REWARDS)
             row = self.conn.execute(
-                """SELECT COALESCE(SUM(awarded_amount), 0)
+                f"""SELECT COALESCE(SUM(awarded_amount), 0)
                 FROM game_reward_settlements
                 WHERE bot_id = ? AND user_id = ? AND reward_date = ?
+                  AND game IN ({game_placeholders})
                   AND status IN ('reserved', 'delivered')""",
-                (bot_id, user_id, reward_date),
+                (bot_id, user_id, reward_date, *GAME_REWARDS),
             ).fetchone()
         else:
             row = self.conn.execute(

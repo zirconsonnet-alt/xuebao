@@ -123,7 +123,7 @@ def test_settings_keep_one_final_confirmation_and_remove_selection_steps(monkeyp
     group.get_group_member_info = AsyncMock(return_value={"role": "owner"})
     saved = {}
     group.db.upsert_service_state_entry = lambda *args: saved.__setitem__(args[:-1], args[-1])
-    choices = iter([event("3", 2), event("4", 3), event("1", 4), event("0", 5), event("0", 6), event("0", 7)])
+    choices = iter([event("3", 2), event("3", 3), event("1", 4), event("0", 5), event("0", 6), event("0", 7)])
     async def wait(*args, **kwargs): return next(choices, None)
     monkeypatch.setattr(settings, "wait_menu_event", wait)
     manager = SimpleNamespace(get_group=lambda *args, **kwargs: group)

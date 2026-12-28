@@ -1366,7 +1366,25 @@ def _is_spy_private_vote_event(event):
     game = get_spy_manager().voting_game_for_user(event.user_id)
     if game is None:
         return False
-    return _looks_like_spy_vote(_event_plaintext(event))
+    text = _event_plaintext(event)
+    if not _looks_like_spy_vote(text):
+        return False
+    try:
+        from .private_votes import has_active_private_vote, parse_private_vote_message
+
+        governance_phrase = re.match(
+            r"^\s*(?:投票|表决|我投票给)\s*(?:\d{5,12}\s+)?\d+\s*$",
+            text,
+        )
+        if (
+            has_active_private_vote()
+            and governance_phrase
+            and parse_private_vote_message(text) is not None
+        ):
+            return False
+    except Exception:
+        pass
+    return True
 
 
 async def handle_private_spy_vote(event: PrivateMessageEvent):

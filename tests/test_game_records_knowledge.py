@@ -71,3 +71,62 @@ def test_recent_game_context_keeps_roles_and_compact_result(tmp_path, monkeypatc
         assert "肘击" in context[0]["key_events"][0]
     finally:
         store.close()
+
+
+def test_peek_recent_game_context_is_read_only_scoped_and_compact(tmp_path):
+    from src.services.game_records import peek_recent_game_context
+
+    path = tmp_path / "records.db"
+    assert peek_recent_game_context(bot_id="99", group_id=123, path=path) == []
+    assert not path.exists()
+    store = _GameRecordStore(path)
+    try:
+        store.save(
+            record_id="werewolf-readonly",
+            bot_id="99",
+            group_id="123",
+            game="werewolf",
+            payload={
+                "participants": [{
+                    "seat": 1,
+                    "name": "群友",
+                    "role": "牢大(猎人)",
+                    "camp": "雪豹阵营",
+                    "winner": True,
+                }],
+                "result": {"winner": "雪豹阵营"},
+                "key_events": ["猎人带走了最后一狼"],
+                "details": {"mode": "标准模式", "players": 9},
+            },
+            now=100,
+        )
+        record = peek_recent_game_context(
+            bot_id="99",
+            group_id="123",
+            now=101,
+            path=path,
+        )
+        assert record == [{
+            "record_id": "werewolf-readonly",
+            "game": "werewolf",
+            "created_at": "1970-01-01T08:01:40+08:00",
+            "mode": "标准模式",
+            "player_count": 9,
+            "result": {"winner": "雪豹阵营"},
+            "participants": [{
+                "seat": 1,
+                "name": "群友",
+                "role": "牢大(猎人)",
+                "camp": "雪豹阵营",
+                "winner": True,
+            }],
+            "key_events": ["猎人带走了最后一狼"],
+        }]
+        assert peek_recent_game_context(
+            bot_id="99", group_id="456", now=101, path=path,
+        ) == []
+        assert peek_recent_game_context(
+            bot_id="99", group_id="123", now=100 + 24 * 3600, path=path,
+        ) == []
+    finally:
+        store.close()

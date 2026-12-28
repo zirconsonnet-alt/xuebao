@@ -1,7 +1,6 @@
 """视觉工具方法。"""
 
 import asyncio
-import time
 from typing import Any, Awaitable, Callable, Dict
 
 import aiohttp
@@ -18,7 +17,6 @@ from src.support.group import Group
 from src.support.points import IMAGE_GENERATION_POINTS_COST
 
 from .api import VisionApiMixin
-from .runtime_stats import estimate_call
 
 
 class VisionToolMixin(VisionApiMixin):
@@ -381,7 +379,11 @@ class VisionToolMixin(VisionApiMixin):
 
     @ai_tool(
         name="get_image_generation_progress",
-        desc="查询本次画图任务的真实状态和大致剩余时间。用户询问“还要多久”或确认进度时调用；不得重新生成或编造百分比。",
+        desc=(
+            "查询本次画图任务的真实状态和耗时估计。用户询问“还要多久”或确认进度时调用。"
+            "estimate_status=insufficient_samples 时明确估不准；limited_samples 的区间仅供参考；"
+            "over_expected 时说明本次变慢、剩余暂不确定。不得重新生成、重复提交或编造百分比。"
+        ),
         parameters={
             "type": "object",
             "properties": {
@@ -399,7 +401,7 @@ class VisionToolMixin(VisionApiMixin):
         message_id: int = 0,
         **kwargs,
     ) -> Dict[str, Any]:
-        from .image_jobs import get_image_job_progress
+        from .image_jobs import get_image_job_progress, image_job_progress
 
         context = kwargs.get("_tool_context") or {}
         target_message_id = int(message_id or 0)
@@ -415,34 +417,13 @@ class VisionToolMixin(VisionApiMixin):
                 "success": False,
                 "message": "当前没有找到与这条请求对应的画图任务。",
             }
-        provider_model = str(job.get("provider_model") or "")
-        elapsed = max(0.0, time.time() - float(job.get("started_at") or time.time()))
-        estimate = estimate_call(
-            provider_model or "unknown",
-            "image_generation",
-            cold_start=600,
-            maximum=1800,
-        )
-        remaining = None
-        if estimate.get("known"):
-            remaining = {
-                "low": max(0.0, float(estimate["low"]) - elapsed),
-                "high": max(0.0, float(estimate["high"]) - elapsed),
-            }
         return {
             "success": True,
-            "message": "已读取同一画图任务的真实状态，不会重新生成。",
-            "data": {
-                "job_id": job.get("job_id"),
-                "status": job.get("status"),
-                "provider_status": job.get("provider_status"),
-                "provider_model": provider_model,
-                "elapsed_seconds": round(elapsed, 1),
-                "remaining_estimate": remaining,
-                "samples": estimate.get("samples", 0),
-                "estimate_known": bool(estimate.get("known")),
-                "deadline": job.get("deadline"),
-            },
+            "message": "",
+            "data": image_job_progress(
+                job.get("job_id") or "",
+                job,
+            ),
         }
 
 

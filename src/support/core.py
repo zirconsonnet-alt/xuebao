@@ -716,7 +716,7 @@ class ToolRegistry:
     ) -> List[Dict[str, Any]]:
         exclude_categories = exclude_categories or []
         exclude_tool_names = set(exclude_tool_names or [])
-        return [
+        schemas = [
             {
                 "type": "function",
                 "function": {
@@ -728,6 +728,7 @@ class ToolRegistry:
             for tool in self.tools.values()
             if tool.category not in exclude_categories and tool.name not in exclude_tool_names
         ]
+        return sort_openai_tool_schemas(schemas)
 
     async def check_permission(self, tool: ToolDefinition, context: Dict[str, Any]) -> tuple[bool, str]:
         if not tool.require_admin and not tool.require_owner:
@@ -958,6 +959,21 @@ class ToolRegistry:
 
 
 tool_registry = ToolRegistry()
+
+
+def sort_openai_tool_schemas(tools: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """固定工具定义顺序，保证跨进程和 MCP 返回顺序下可复用同一提示前缀。"""
+
+    def sort_key(item: Dict[str, Any]):
+        function = item.get("function") if isinstance(item, dict) else {}
+        if not isinstance(function, dict):
+            function = {}
+        return (
+            str(function.get("name") or ""),
+            str((item or {}).get("type") or "") if isinstance(item, dict) else "",
+        )
+
+    return sorted(list(tools or []), key=sort_key)
 
 
 def tool_parameters_from_model(model_cls: Optional[type]) -> Optional[Dict[str, Any]]:

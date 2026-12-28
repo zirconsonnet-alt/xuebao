@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 from datetime import datetime
+import re
 import time
 import json
 
@@ -37,6 +38,30 @@ _ordinary_pause = {'account': {}}
 _ordinary_backoff = {'account': {}}
 
 
+def _explicit_retry_after_seconds(value):
+    if isinstance(value, (int, float)):
+        return float(value) if float(value) > 0 else None
+    text = str(value or '')
+    if not text:
+        return None
+    patterns = (
+        r'retry[-_\s]*after\s*[:=]?\s*(\d+(?:\.\d+)?)',
+        r'(?:wait|等待)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:s|sec(?:onds?)?|秒)',
+        r'(\d+(?:\.\d+)?)\s*(?:s|sec(?:onds?)?|秒)\s*(?:后|再)',
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.I)
+        if not match:
+            continue
+        try:
+            seconds = float(match.group(1))
+        except (TypeError, ValueError):
+            continue
+        if seconds > 0:
+            return int(seconds) if seconds.is_integer() else seconds
+    return None
+
+
 class ConversationState:
     def __init__(self, db, self_id, *, clock=time.time, group_id=0):
         self.db, self.self_id, self.clock = db, int(self_id), clock
@@ -61,6 +86,8 @@ class ConversationState:
         self.next_order = max((item.get('order', 0) for item in self.recent), default=0) + 1
         self.chat_rounds = {}
         self.collection_batches = {}
+        self.pending_collections = {}
+        self.processing_ordinary = {}
         self.math24 = None
         self._interjection_recovery_task = None
         self.interject_candidates = self._load_interjection_candidates()
@@ -663,8 +690,58 @@ class ConversationState:
         starts.append(now)
         return True
 
+    def begin_ordinary_processing(self, user_id):
+        token = object()
+        self.processing_ordinary[int(user_id)] = {
+            'event': asyncio.Event(),
+            'token': token,
+        }
+        return token
+
+    def finish_ordinary_processing(self, user_id, token=None):
+        user_id = int(user_id)
+        current = self.processing_ordinary.get(user_id)
+        if current is None:
+            return
+        if token is not None and current.get('token') is not token:
+            return
+        current['event'].set()
+        if user_id not in self.pending_collections:
+            self.processing_ordinary.pop(user_id, None)
+
+    def _merged_collection_record(self, ids, fallback):
+        selected = set(ids)
+        records = [dict(item) for item in self.recent if item['message_id'] in selected]
+        records.sort(key=lambda item: item.get('order', 0))
+        return self._merge_collection_records(records or [fallback])
+
     async def collect_ordinary(self, record):
         user_id = int(record['user_id'])
+        pending = self.pending_collections.get(user_id)
+        if pending is not None:
+            pending['ids'].append(record['message_id'])
+            return {'limited': False, 'follower': True, 'record': None}
+        if user_id in self.processing_ordinary:
+            if not self.reserve_chat_round(user_id):
+                return {'limited': True, 'follower': False, 'record': None}
+            pending = {
+                'started': self.clock(),
+                'ids': [record['message_id']],
+            }
+            self.pending_collections[user_id] = pending
+            while True:
+                current = self.processing_ordinary.get(user_id)
+                if current is None or current['event'].is_set():
+                    break
+                await current['event'].wait()
+            pending = self.pending_collections.pop(user_id, None) or pending
+            token = self.begin_ordinary_processing(user_id)
+            return {
+                'limited': False,
+                'follower': False,
+                'record': self._merged_collection_record(pending['ids'], record),
+                'ordinary_turn_token': token,
+            }
         batch = self.collection_batches.get(user_id)
         leader = batch is None
         if leader:
@@ -698,10 +775,14 @@ class ConversationState:
                     break
         finally:
             self.collection_batches.pop(user_id, None)
-        records = [dict(item) for item in self.recent if item['message_id'] in set(batch['ids'])]
-        records.sort(key=lambda item: item.get('order', 0))
-        merged = self._merge_collection_records(records or [record])
-        return {'limited': False, 'follower': False, 'record': merged}
+        merged = self._merged_collection_record(batch['ids'], record)
+        token = self.begin_ordinary_processing(user_id)
+        return {
+            'limited': False,
+            'follower': False,
+            'record': merged,
+            'ordinary_turn_token': token,
+        }
 
     @staticmethod
     def _merge_collection_records(records):
@@ -780,8 +861,14 @@ class ConversationState:
         _ordinary_backoff['account'][keys['account']] = 0
         _ordinary_pause['account'][keys['account']] = 0
 
-    def note_ordinary_rate_limit(self):
+    def note_ordinary_rate_limit(self, message=None, *, wait_seconds=None):
         key = str(self.self_id)
+        explicit_wait = _explicit_retry_after_seconds(
+            wait_seconds if wait_seconds is not None else message,
+        )
+        if explicit_wait is not None:
+            _ordinary_pause['account'][key] = self.clock() + explicit_wait
+            return explicit_wait
         step = int(_ordinary_backoff['account'].get(key, 0) or 0)
         delay = (30, 60, 120, 240, 300)[min(step, 4)]
         _ordinary_pause['account'][key] = self.clock() + delay

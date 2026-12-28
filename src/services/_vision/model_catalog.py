@@ -178,7 +178,11 @@ def _normalize_model(item, detail=None):
 def _model_sort_key(item):
     health = item.get("health") or {}
     status = health.get("status")
-    health_rank = 2 if status == "healthy" else (1 if status in {"unknown", "degraded"} else 0)
+    health_rank = {
+        "healthy": 2,
+        "unknown": 1,
+        "degraded": 0,
+    }.get(status, 0)
     return (
         health_rank,
         int(item.get("downloads") or 0),
@@ -188,7 +192,10 @@ def _model_sort_key(item):
 
 def get_catalog_snapshot(capability=""):
     catalog = _read_catalog()
-    models = list(catalog.get("models") or [])
+    models = [
+        item for item in (catalog.get("models") or [])
+        if isinstance(item, dict) and item.get("source") != "bootstrap-config"
+    ]
     if capability:
         models = [
             item for item in models
@@ -285,34 +292,8 @@ async def refresh_catalog(*, force=False, reason=""):
             _normalize_model(item, details.get(str(item.get("id"))))
             for item in listed
         ]
-        online_names = {item["model"] for item in models}
-        models.extend(
-            item for item in previous.get("models", [])
-            if isinstance(item, dict)
-            and item.get("source") == "bootstrap-config"
-            and item.get("model") not in online_names
-        )
         for item in models:
             item["health"] = old_health.get(item["model"], item["health"])
-        if not previous.get("bootstrap_migrated"):
-            configured = _bootstrap_models()
-            existing = {item["model"] for item in models}
-            for model_id in configured:
-                if model_id in existing:
-                    continue
-                try:
-                    async with aiohttp.ClientSession() as session:
-                        detail = await _fetch_detail(session, model_id, headers)
-                except Exception:
-                    detail = {}
-                bootstrap = _normalize_model(
-                    {"id": model_id, "created": detail.get("CreatedTime", 0)},
-                    detail,
-                )
-                if bootstrap["capabilities"]:
-                    bootstrap["source"] = "bootstrap-config"
-                    models.append(bootstrap)
-                    existing.add(model_id)
         catalog = {
             "generated_at": _now(),
             "last_attempt": _now(),
@@ -320,49 +301,30 @@ async def refresh_catalog(*, force=False, reason=""):
             "reason": reason,
             "models": models,
             "last_error": "",
-            "bootstrap_migrated": True,
+            "refresh_needed": False,
         }
         _write_catalog(catalog)
         return get_catalog_snapshot()
 
 
-def _bootstrap_models():
-    path = Path("config") / "ai_model_chains.json"
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    return [
-        str(item).strip()
-        for key in ("vision_models", "image_generation_models")
-        for item in (value.get(key) or [])
-        if "/" in str(item)
-    ][:10]
-
-
 async def ensure_candidates(capability, run=None, limit=3):
     limit = max(1, int(limit or 3))
     values = get_candidates(capability, limit=limit)
-    if len(values) >= limit:
+    refresh_needed = bool(_read_catalog().get("refresh_needed"))
+    if len(values) >= limit and not refresh_needed:
         return values
     if run is None:
         await refresh_catalog()
         values = get_candidates(capability, limit=limit)
     elif run.reserve_catalog_refresh():
-        await refresh_catalog(force=True, reason=f"候选不足：{capability}")
-        values = get_candidates(capability, limit=limit)
-    if values:
-        return values
-    # 首次部署尚无自动目录时，用当前配置完成一次迁移；目录一旦生成便不再作为选择入口。
-    if not CATALOG_PATH.exists():
-        from src.support.ai.model_chains import (
-            get_image_generation_model_chain,
-            get_vision_model_chain,
+        reason = (
+            f"候选不足：{capability}"
+            if len(values) < limit
+            else f"模型失效需要刷新：{capability}"
         )
-        if capability in {"image_understanding", "video_understanding"}:
-            return get_vision_model_chain()[:limit]
-        return get_image_generation_model_chain()[:limit]
-    return []
+        await refresh_catalog(force=True, reason=reason)
+        values = get_candidates(capability, limit=limit)
+    return values
 
 
 def mark_model_result(model, *, status, error="", capability=""):
@@ -384,6 +346,8 @@ def mark_model_result(model, *, status, error="", capability=""):
                 health["status"] = "unavailable"
                 health["consecutive_failures"] = int(health.get("consecutive_failures") or 0) + 1
                 health["failures"] = int(health.get("failures") or 0) + 1
+                catalog["refresh_needed"] = True
+                catalog["refresh_reason"] = "模型不可用或当日额度耗尽"
             else:
                 health["consecutive_failures"] = int(health.get("consecutive_failures") or 0) + 1
                 health["failures"] = int(health.get("failures") or 0) + 1

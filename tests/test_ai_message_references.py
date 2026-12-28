@@ -458,6 +458,70 @@ def test_ordinary_chat_merges_segments_when_rate_budget_is_low():
     assert assistant._merge_ordinary_messages(messages, capacity) == ['一。 二。 三。']
 
 
+def test_ordinary_chat_partial_send_failure_does_not_retry_or_send_tail():
+    conversation_state_module.reset_ordinary_rate_limits()
+    try:
+        state = ConversationState(MemoryDB(), 99, group_id=123)
+        question = event(12, '雪豹，分三点说')
+        current = state.observe(question)
+        assistant = Assistant(Bot())
+        assistant._conversation_state = state
+        calls = []
+
+        async def send(text, *args, **kwargs):
+            calls.append(text)
+            return {'message_id': 1} if len(calls) == 1 else None
+
+        async def no_wait(_group_id):
+            return None
+
+        assistant.send = send
+        state.wait_ordinary_send_gap = no_wait
+        sent, receipts = asyncio.run(assistant._send_ordinary_messages(
+            response='<msg>第一点。</msg><msg>第二点。</msg><msg>第三点。</msg>',
+            event=question,
+            quote_id=0,
+            source_record=current,
+        ))
+        assert sent == ['第一点。']
+        assert len(receipts) == 1 and len(calls) == 2
+    finally:
+        conversation_state_module.reset_ordinary_rate_limits()
+
+
+def test_ordinary_chat_user_cancellation_stops_remaining_segments():
+    conversation_state_module.reset_ordinary_rate_limits()
+    try:
+        state = ConversationState(MemoryDB(), 99, group_id=123)
+        question = event(12, '雪豹，分三点说')
+        current = state.observe(question)
+        assistant = Assistant(Bot())
+        assistant._conversation_state = state
+        calls = []
+
+        async def send(text, *args, **kwargs):
+            calls.append(text)
+            if len(calls) == 1:
+                state.observe(event(13, '不用回复了', user=7))
+            return {'message_id': len(calls)}
+
+        async def no_wait(_group_id):
+            return None
+
+        assistant.send = send
+        state.wait_ordinary_send_gap = no_wait
+        sent, receipts = asyncio.run(assistant._send_ordinary_messages(
+            response='<msg>第一点。</msg><msg>第二点。</msg><msg>第三点。</msg>',
+            event=question,
+            quote_id=0,
+            source_record=current,
+        ))
+        assert sent == ['第一点。']
+        assert len(receipts) == 1 and len(calls) == 1
+    finally:
+        conversation_state_module.reset_ordinary_rate_limits()
+
+
 def test_help_me_look_at_his_picture_uses_sender_filter_not_mine():
     from src.services._ai.context_retrieval import find_messages
     state = ConversationState(MemoryDB(), 99, group_id=123)

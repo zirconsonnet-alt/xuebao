@@ -140,7 +140,7 @@ def test_permission_is_rechecked_before_mutation(runtime, monkeypatch):
 
 
 def test_settings_display_switch_controls_both_entries(runtime, monkeypatch):
-    cards = install(monkeypatch, ["3", "4", "2", "0", "0", "0"])
+    cards = install(monkeypatch, ["3", "3", "2", "0", "0", "0"])
     run(runtime)
     assert len(runtime.sent) == 7
     assert len(cards) == 3

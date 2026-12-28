@@ -138,6 +138,44 @@ def test_ordinary_segment_waits_until_previous_send_is_1_5_seconds_old(runtime, 
     assert sleeps == [pytest.approx(1.0)]
 
 
+def test_ordinary_collection_hard_cap_is_not_extended_by_new_input(tmp_path, monkeypatch):
+    db = GroupDatabase(group_id=123, data_root=tmp_path)
+    now = [0.0]
+    state = ConversationState(db, 99, clock=lambda: now[0], group_id=123)
+    monkeypatch.setattr(conversation_state_module, "COLLECTION_IDLE_SECONDS", 1.0)
+    monkeypatch.setattr(conversation_state_module, "COLLECTION_MAX_SECONDS", 2.0)
+    count = [0]
+
+    async def fake_wait_for(awaitable, timeout):
+        awaitable.close()
+        count[0] += 1
+        assert count[0] <= 25, "持续补充不应无限延长收集窗口"
+        now[0] = round(now[0] + 0.1, 6)
+        record = state.observe(event(100 + count[0], f"补充{count[0]}"))
+        state.collection_batches[7]["ids"].append(record["message_id"])
+        return True
+
+    async def run():
+        first = state.observe(event(1, "雪豹，开始补充"))
+        return await state.collect_ordinary(first)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                conversation_state_module,
+                "asyncio",
+                SimpleNamespace(wait_for=fake_wait_for, Event=asyncio.Event),
+            )
+            result = asyncio.run(run())
+        assert result["follower"] is False
+        assert result["ordinary_turn_token"] is not None
+        assert count[0] == 20
+        assert len(result["record"]["source_message_ids"]) == 21
+        state.finish_ordinary_processing(7, result["ordinary_turn_token"])
+    finally:
+        db.conn.close()
+
+
 def test_platform_rate_limit_uses_bounded_account_backoff_and_success_resets(runtime):
     state, now, _ = runtime
     assert state.note_ordinary_rate_limit() == 30
@@ -146,6 +184,26 @@ def test_platform_rate_limit_uses_bounded_account_backoff_and_success_resets(run
     assert state.can_start_ordinary_reply(7, 123)
     assert state.note_ordinary_rate_limit() == 60
     state.record_ordinary_delivery(7, 123)
+    assert state.note_ordinary_rate_limit() == 30
+
+
+@pytest.mark.parametrize(
+    "message, seconds",
+    [
+        ("429 retry after 75", 75),
+        ("Retry-After: 90", 90),
+        ("平台提示请等待 45 秒后再试", 45),
+        ("please wait 20 seconds", 20),
+    ],
+)
+def test_platform_explicit_retry_after_is_obeyed(runtime, message, seconds):
+    state, now, _ = runtime
+    assert state.note_ordinary_rate_limit(message) == seconds
+    assert not state.can_start_ordinary_reply(7, 123)
+    now[0] += seconds - 1
+    assert not state.can_start_ordinary_reply(7, 123)
+    now[0] += 1
+    assert state.can_start_ordinary_reply(7, 123)
     assert state.note_ordinary_rate_limit() == 30
 
 

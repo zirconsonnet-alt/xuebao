@@ -11,9 +11,16 @@ from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from src.services._ai.model_requests import detached_model_run
 from src.support.tool_delivery import capture_delivery
 
+from .runtime_stats import (
+    estimate_call,
+    image_variant,
+    progress_estimate,
+    record_delivery,
+)
 
 _current_job = ContextVar('xuebao_image_job', default=None)
 _workers = {}
+IMAGE_JOB_MAX_WAIT_SECONDS = 1800
 
 
 def current_image_job():
@@ -24,7 +31,11 @@ class ImageJob:
     def __init__(self, group, job_id, data):
         self.group, self.job_id, self.data = group, job_id, dict(data)
         self.data.setdefault("started_at", time.time())
-        self.data.setdefault("deadline", float(self.data["started_at"]) + 1800)
+        self.data.setdefault("variant", image_variant())
+        self.data.setdefault(
+            "deadline",
+            float(self.data["started_at"]) + IMAGE_JOB_MAX_WAIT_SECONDS,
+        )
 
     def update(self, **values):
         self.data.update(values, updated_at=time.time())
@@ -62,6 +73,35 @@ class ImageJob:
         self.update(status='failed', notification=message, notify_pending=True, request_text='')
         await self.notify()
 
+    async def expire(self):
+        print(f'[后台画图] 超过等待上限: job={self.job_id}')
+        try:
+            amount = self.refund()
+            if amount:
+                message = (
+                    f'画图已超过 30 分钟等待上限，已停止本地追踪并退回 {amount} 积分；'
+                    '上游任务状态无法确认。'
+                )
+            else:
+                message = (
+                    '画图已超过 30 分钟等待上限，已停止本地追踪；'
+                    '没有可退回的机器人积分，上游任务状态无法确认。'
+                )
+        except Exception as exc:
+            print(f'[后台画图] 超时退分失败: {exc}')
+            message = (
+                '画图已超过 30 分钟等待上限，已停止本地追踪；'
+                '积分退回失败，请联系管理员。上游任务状态无法确认。'
+            )
+        self.update(
+            status='timed_out',
+            notification=message,
+            notify_pending=True,
+            request_text='',
+            timed_out_at=time.time(),
+        )
+        await self.notify()
+
     async def notify(self):
         try:
             receipt = await self.send(self.data['notification'])
@@ -87,17 +127,27 @@ async def _work(job, generate):
                 ok, image_url = True, job.data['image_url']
             else:
                 ok, image_url = await generate(job.data['prompt'])
+            deadline = float(job.data.get('deadline') or 0)
+            if deadline and time.time() >= deadline:
+                await job.expire()
+                return
             if not ok:
                 await job.fail(image_url)
                 return
             job.update(status='ready', image_url=image_url, generation_finished_at=time.time())
-            image = await download_generated_image(image_url)
             delivery_started = time.time()
-            # 发送前先持久化 delivering：进程若在发送后崩溃，恢复时不会把 ready 再交付一次。
-            job.update(status='delivering', delivery_started_at=delivery_started)
-            receipt = await job.send(image=image)
+            try:
+                image = await download_generated_image(image_url)
+                # 发送前先持久化 delivering：进程若在发送后崩溃，恢复时不会把 ready 再交付一次。
+                job.update(status='delivering', delivery_started_at=delivery_started)
+                receipt = await job.send(image=image)
+            except BaseException:
+                _record_job_delivery(job, time.time() - delivery_started, outcome="failure")
+                raise
             from src.services._ai.message_bridge import _extract_message_id
             request_text = job.data.get('request_text')
+            delivery_seconds = round(time.time() - delivery_started, 3)
+            _record_job_delivery(job, delivery_seconds, outcome="success")
             try:
                 job.update(
                     status='succeeded',
@@ -106,7 +156,7 @@ async def _work(job, generate):
                     notify_pending=False,
                     result_message_id=_extract_message_id(receipt),
                     delivered_at=time.time(),
-                    delivery_seconds=round(time.time() - delivery_started, 3),
+                    delivery_seconds=delivery_seconds,
                 )
             except Exception as exc:
                 # 图片已经真实发出，不能因为状态写入失败进入失败退款或重复发送分支。
@@ -145,6 +195,69 @@ async def _work(job, generate):
         _current_job.reset(token)
 
 
+def _record_job_delivery(job, elapsed, *, outcome):
+    model = str(job.data.get("provider_model") or "")
+    if not model:
+        return
+    try:
+        record_delivery(
+            model,
+            "image_generation",
+            elapsed,
+            variant=str(job.data.get("variant") or image_variant()),
+            outcome=outcome,
+        )
+    except Exception as exc:
+        print(f'[后台画图] 交付耗时记录失败: {exc}')
+
+
+def image_job_progress(job_id, data):
+    data = dict(data or {})
+    now = time.time()
+    started_at = float(data.get("started_at") or now)
+    elapsed = max(0.0, now - started_at)
+    provider_model = str(data.get("provider_model") or "")
+    variant = str(data.get("variant") or image_variant())
+    estimate = estimate_call(
+        provider_model or "unknown",
+        "image_generation",
+        cold_start=600,
+        maximum=IMAGE_JOB_MAX_WAIT_SECONDS,
+        variant=variant,
+        fallback_any=variant.startswith("size=unknown"),
+    )
+    progress = progress_estimate(estimate, elapsed)
+    deadline = float(data.get("deadline") or 0)
+    status = str(data.get("status") or "")
+    terminal = status in {"succeeded", "failed", "timed_out", "delivery_unknown"}
+    return {
+        "job_id": str(job_id or ""),
+        "status": status,
+        "provider_status": data.get("provider_status"),
+        "provider_model": provider_model,
+        "variant": variant,
+        "elapsed_seconds": round(elapsed, 1),
+        "samples": progress["samples"],
+        "estimate_known": progress["known"],
+        "estimate_reliable": progress["reliable"],
+        "estimate_status": "finished" if terminal else progress["status"],
+        "estimate_note": "" if terminal else progress["note"],
+        "expected_total_seconds": (
+            {"low": estimate["low"], "high": estimate["high"]}
+            if estimate.get("known")
+            else None
+        ),
+        "remaining_estimate": None if terminal else progress["remaining"],
+        "remaining_unknown": bool(progress["remaining_unknown"] and not terminal),
+        "over_expected": bool(progress["over_expected"] and not terminal),
+        "deadline": deadline or None,
+        "deadline_remaining_seconds": (
+            round(max(0.0, deadline - now), 1) if deadline and not terminal else 0.0
+        ),
+        "delivery_seconds": data.get("delivery_seconds"),
+    }
+
+
 def _launch(job, generate):
     key = (job.data['self_id'], job.group.group_id, job.job_id)
     previous = _workers.get(key)
@@ -164,13 +277,37 @@ async def download_generated_image(image_url):
             return await response.read()
 
 
-async def submit_image_job(group, *, user_id, self_id, message_id, prompt, charge_key, generate, submission=None, request_text=''):
+async def submit_image_job(
+    group,
+    *,
+    user_id,
+    self_id,
+    message_id,
+    prompt,
+    charge_key,
+    generate,
+    submission=None,
+    request_text='',
+    variant='',
+):
     if not str(prompt).strip():
         raise ValueError('未提供图片描述')
     job_id = hashlib.sha256(charge_key.encode()).hexdigest()[:32]
     existing = group.db.get_service_state_entry('vision', 'image_jobs', job_id)
     if isinstance(existing, dict):
-        return {'success': True, 'delivered': True, 'pending': existing['status'] in {'queued', 'submitting', 'running', 'ready'}, 'message': '这笔绘画请求已经接收，不重复生成或扣分。', 'job_id': job_id}
+        pending = existing.get('status') in {
+            'queued', 'submitting', 'running', 'ready', 'delivering',
+        }
+        ordinary_chat = submission is not None
+        return {
+            'success': True,
+            'delivered': False if ordinary_chat else not pending,
+            'pending': pending,
+            'delivery_kind': 'pending' if pending else str(existing.get('status') or ''),
+            'message': '' if ordinary_chat else '这笔绘画请求已经处理，不重复生成或扣分。',
+            'job_id': job_id,
+            'data': image_job_progress(job_id, existing),
+        }
     from src.services._ai.model_requests import (
         current_model_run,
         current_task_id,
@@ -188,8 +325,10 @@ async def submit_image_job(group, *, user_id, self_id, message_id, prompt, charg
         status='queued',
         autonomous=bool(getattr(run, 'quote_message_id', None)),
         started_at=now,
-        deadline=now + 1800,
+        deadline=now + IMAGE_JOB_MAX_WAIT_SECONDS,
         ack_id=int(message_id or 0),
+        variant=str(variant or image_variant()),
+        catalog_refresh_used=bool(getattr(run, 'catalog_refresh_used', False)),
         task_id=str(
             current_task_id()
             or task_id_for_message(
@@ -203,23 +342,39 @@ async def submit_image_job(group, *, user_id, self_id, message_id, prompt, charg
         ),
     ))
     job.update()
+    ordinary_chat = submission is not None
     try:
-        if submission is None or not submission.get("ack_sent"):
+        if not ordinary_chat:
             receipt = await job.send("绘画任务已接收。", acknowledgement=True)
             from src.services._ai.message_bridge import _extract_message_id
             ack_id = _extract_message_id(receipt)
             job.update(ack_id=ack_id)
-            if submission is not None:
-                submission.update(ack_sent=True, ack_id=ack_id)
-        elif submission.get("ack_id"):
-            job.update(ack_id=submission["ack_id"])
-        if submission is not None:
+        else:
             submission["submitted"] = True
     except BaseException:
         job.update(status="failed", notify_pending=False)
         raise
     _launch(job, generate)
-    return {'success': True, 'delivered': True, 'pending': True, 'delivery_kind': 'pending', 'message': '绘画任务已接收，仍在生成，尚未发送成图；完成后回复原请求。', 'job_id': job_id}
+    data = image_job_progress(job_id, job.data)
+    if ordinary_chat:
+        return {
+            'success': True,
+            'delivered': False,
+            'pending': True,
+            'delivery_kind': 'pending',
+            'message': '',
+            'job_id': job_id,
+            'data': data,
+        }
+    return {
+        'success': True,
+        'delivered': True,
+        'pending': True,
+        'delivery_kind': 'pending',
+        'message': '绘画任务已接收，仍在生成，尚未发送成图；完成后回复原请求。',
+        'job_id': job_id,
+        'data': data,
+    }
 
 
 def get_image_job_progress(*, self_id, group_id, user_id=0, message_id=0, job_id=""):
@@ -235,7 +390,11 @@ def get_image_job_progress(*, self_id, group_id, user_id=0, message_id=0, job_id
             data = None
         if not isinstance(data, dict):
             return None
-        return dict(data, locally_tracked=bool(task and not task.done()))
+        return dict(
+            data,
+            job_id=str(job_id),
+            locally_tracked=bool(task and not task.done()),
+        )
     try:
         from src.support.group import GroupManager
         group = GroupManager.get_group(group_id, self_id=self_id)
@@ -263,6 +422,11 @@ async def restore_image_jobs(bot, manager, group_ids):
             job = ImageJob(group, row['entry_key'], data)
             if data.get('notify_pending'):
                 await job.notify()
+            elif (
+                data.get('status') in {'queued', 'submitting', 'running', 'ready'}
+                and float(job.data.get('deadline') or 0) <= time.time()
+            ):
+                await job.expire()
             elif data.get('status') in {'queued', 'running', 'ready'}:
                 service = await manager.get_service(group_id, Services.Vision, self_id=bot.self_id)
                 _launch(job, service._generate_image_api)
