@@ -67,6 +67,46 @@ class ChatService(BaseService):
         self._liked_users.clear()
         await self.group.send_msg("点赞列表已重置")
 
+    @service_action(
+        cmd="自动表情回复",
+        aliases={"自动表情", "自动贴表情"},
+        desc="切换是否自动给群消息点表情",
+        require_admin=True,
+        allow_when_disabled=True,
+    )
+    async def toggle_auto_emoji(self, desired: bool | None = None):
+        current = bool(self.auto_emoji_enabled)
+        target = desired if isinstance(desired, bool) else not current
+        if current == target:
+            await self.group.send_msg(
+                f"自动表情回复已经是{'开启' if target else '关闭'}状态。"
+            )
+            return
+        self.auto_emoji_enabled = target
+        await self.group.send_msg(
+            f"自动表情回复已{'开启' if target else '关闭'}。"
+        )
+
+    @service_action(
+        cmd="自动点赞",
+        aliases={"自动点赞开关"},
+        desc="切换是否自动给好友点赞",
+        require_admin=True,
+        allow_when_disabled=True,
+    )
+    async def toggle_auto_like(self, desired: bool | None = None):
+        current = bool(self.auto_like_enabled)
+        target = desired if isinstance(desired, bool) else not current
+        if current == target:
+            await self.group.send_msg(
+                f"自动点赞已经是{'开启' if target else '关闭'}状态。"
+            )
+            return
+        self.auto_like_enabled = target
+        await self.group.send_msg(
+            f"自动点赞已{'开启' if target else '关闭'}。"
+        )
+
     @service_action(cmd="聊天互动服务")
     async def chat_service_menu(self):
         if not self.enabled:

@@ -713,8 +713,12 @@ async def run_service(
                 return preview
 
         desired = kwargs.pop("_desired", None)
-        if action == "toggle_thinking" and getattr(service, "thinking_enable", None) == "auto":
-            kwargs["desired"] = desired if isinstance(desired, bool) else True
+        action_params = inspect.signature(method).parameters
+        if action.startswith("toggle_") and "desired" in action_params:
+            if isinstance(desired, bool):
+                kwargs["desired"] = desired
+            elif action == "toggle_thinking" and getattr(service, "thinking_enable", None) == "auto":
+                kwargs["desired"] = True
         has_points, points_error = await _check_action_points_cost(
             service,
             action=action,

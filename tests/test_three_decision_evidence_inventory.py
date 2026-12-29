@@ -14,7 +14,7 @@ LEDGER_MD = DOCS / "acceptance-evidence-ledger-20261228.md"
 LEDGER_CSV = DOCS / "acceptance-evidence-ledger-20261228.csv"
 
 ONLINE_270_LEVEL_HASH = (
-    "646da62c7bcdb4d129f44fd21d019c01e33e9e83c4978a1654dd4b2f099ebd0f"
+    "ae4bb8dae68f77afcf69b18b8956d8b44930e49dce1932f7a5cf570c6a1f31f8"
 )
 REQUIRED_COLUMNS = {
     "spec_id",
@@ -187,8 +187,8 @@ def test_online_feedback_270_levels_match_current_evidence():
     ]
     assert len(online) == 270
     assert Counter(row["level"] for row in online) == {
-        "隔离验证": 266,
-        "已有基础": 4,
+        "隔离验证": 269,
+        "已有基础": 1,
     }
     canonical = "\n".join(
         f"{row['spec_id']}={row['level']}"
