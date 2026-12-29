@@ -556,6 +556,27 @@ def test_v04_affinity_adjustment_rejects_member_and_persists_for_admin(
         db.conn.close()
 
 
+def test_v04_candidate_fee_query_is_read_only(tmp_path):
+    from src.services.game_knowledge import search_game_knowledge
+
+    db = GroupDatabase(group_id=123, data_root=tmp_path)
+    db.insert_ledger(
+        user_id=7,
+        currency="points",
+        delta=10,
+        reason="seed",
+        idempotency_key="fee-query-seed",
+    )
+    try:
+        result = search_game_knowledge("werewolf", "费用")
+        assert result["success"]
+        content = str(result["data"]["content"])
+        assert "积分" in content or "费用" in content
+        assert db.get_balance(user_id=7, currency="points") == 10
+    finally:
+        db.conn.close()
+
+
 def test_v09_werewolf_roster_change_during_confirmation_never_charges(
     tmp_path,
     monkeypatch,

@@ -23,10 +23,10 @@
 
 ## 汇总
 
-- pytest 收集到的去重测试节点：**2737**（按节点 ID 去重）
+- pytest 收集到的去重测试节点：**2738**（按节点 ID 去重）
 - 台账条目（原始规范编号）：**389**
 - 有效规范编号（`canonical_id` 去重）：**387**
-- 总证据等级：**已有基础 1 / 本地实现 22 / 隔离验证 366 / 外部实测 0 / 线上复核 0**
+- 总证据等级：**已有基础 1 / 本地实现 21 / 隔离验证 367 / 外部实测 0 / 线上复核 0**
 
 | 范围 | 条目数 | 已有基础 | 本地实现 | 隔离验证 | 外部实测 | 线上复核 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -36,8 +36,8 @@
 | 自然语言决定 D | 20 | 0 | 4 | 16 | 0 | 0 |
 | 自然语言决定 C | 12 | 0 | 2 | 10 | 0 | 0 |
 | 自然语言决定 S | 6 | 0 | 0 | 6 | 0 | 0 |
-| 验收场景 V | 22 | 0 | 12 | 10 | 0 | 0 |
-| 合计 | 389 | 1 | 22 | 366 | 0 | 0 |
+| 验收场景 V | 22 | 0 | 11 | 11 | 0 | 0 |
+| 合计 | 389 | 1 | 21 | 367 | 0 | 0 |
 
 ## 待裁决事项（不计入冻结与评级）
 
@@ -467,7 +467,7 @@ CSV 的 `evidence` 保存当前 `pytest --collect-only -q` 接受的原始节点
 | V01 | V01 | 有效 | docs/planning-artifacts/natural-language-interaction-decisions-20261224.md:317 | 验收场景-V｜同一功能从指令、菜单、自然语言进入，分别测试允许、关闭子功能、权限不足、依赖失败 | C06; D03 | 指令/菜单/自然语言同功能/关闭与权限与依赖失败 | tests/test_operation_authorization.py::test_discovery_and_execution_use_native_service <br> tests/test_natural_command_inventory.py::test_switch_already_at_target_and_permission_change <br> tests/test_service_tree_navigation.py::test_sequential_numbers_execute_leaf_through_existing_dispatch[image] <br> tests/test_service_tree_navigation.py::test_sequential_numbers_execute_leaf_through_existing_dispatch[text] <br> …共 5 个节点，完整值见 CSV | 本地实现 | 实现存在，缺完整隔离断言 | 代表性入口资格、确认和业务结果已测；192 条入口矩阵多为分发边界，缺少所有入口的统一真实状态对照。 |
 | V02 | V02 | 有效 | docs/planning-artifacts/natural-language-interaction-decisions-20261224.md:318 | 验收场景-V｜「怎么关闭词云」「先别关」「他说要关」「帮我关闭」「再关一次」 | C01 | 询问/否定/转述不执行/明确请求先验权确认/已关闭不反向打开 | tests/test_operation_authorization.py::test_dynamic_risk_and_reserved_fields <br> tests/test_natural_command_inventory.py::test_no_local_dispatch[/开通农场] <br> tests/test_natural_command_inventory.py::test_no_local_dispatch[他说想开一局狼人杀] <br> tests/test_natural_command_inventory.py::test_no_local_dispatch[帮我查看关闭语音] <br> …共 14 个节点，完整值见 CSV | 隔离验证 | 隔离断言已核对 | 询问、否定、转述、已关闭不反向和权限复核已测；个别精确口语变体仍由真实群语料补齐。 |
 | V03 | V03 | 有效 | docs/planning-artifacts/natural-language-interaction-decisions-20261224.md:319 | 验收场景-V｜安静模式下「帮我签到」、群友互聊、AI 关闭后要求恢复 | D15; D16 | 安静模式/明确功能可达/AI 关闭本地恢复/不调已关模型 | tests/test_conversation_queue_runtime.py::test_quiet_mode_only_replies_to_explicit_summons <br> tests/test_operation_authorization.py::test_disable_then_recover_only_after_real_admin_approval <br> tests/test_sign_in_use_case.py::test_sign_in_is_idempotent_per_day <br> tests/test_d16_recovery_runtime.py::test_disabled_ai_recovery_uses_real_confirmation_and_never_calls_model <br> …共 5 个节点，完整值见 CSV | 隔离验证 | 隔离断言已核对 | 安静模式、明确功能、AI/工具关闭恢复的真实确认与零模型调用已测；真实群端到端仍待外部复核。 |
-| V04 | V04 | 有效 | docs/planning-artifacts/natural-language-interaction-decisions-20261224.md:320 | 验收场景-V｜查询积分能否负担候补、免费签到、佩戴成就、修改好感度 | C02; C04 | 只查不花费/免费签到直办/头衔前后值/调整好感度权限 | tests/test_operation_authorization.py::test_lookup_does_not_claim_signin[/签到-] <br> tests/test_operation_authorization.py::test_lookup_does_not_claim_signin[帮我看看我的余额-我的余额] <br> tests/test_operation_authorization.py::test_lookup_does_not_claim_signin[我想看看签到状态-个人中心] <br> tests/test_operation_authorization.py::test_lookup_does_not_claim_signin[雪豹帮我签到吧-签到] <br> …共 11 个节点，完整值见 CSV | 本地实现 | 实现存在，缺完整隔离断言 | 只查不签到、免费签到、成就绑定与管理员调分已测；候补费用只读查询的完整跨入口链路未见单一验收。 |
+| V04 | V04 | 有效 | docs/planning-artifacts/natural-language-interaction-decisions-20261224.md:320 | 验收场景-V｜查询积分能否负担候补、免费签到、佩戴成就、修改好感度 | C02; C04 | 只查不花费/免费签到直办/头衔前后值/调整好感度权限 | tests/test_operation_authorization.py::test_lookup_does_not_claim_signin[/签到-] <br> tests/test_operation_authorization.py::test_lookup_does_not_claim_signin[帮我看看我的余额-我的余额] <br> tests/test_operation_authorization.py::test_lookup_does_not_claim_signin[我想看看签到状态-个人中心] <br> tests/test_operation_authorization.py::test_lookup_does_not_claim_signin[雪豹帮我签到吧-签到] <br> …共 12 个节点，完整值见 CSV | 隔离验证 | 隔离断言已核对 | 只查不签到、免费签到、头衔预演、管理员调分和候补费用只读查询已测；真实群语料仍待外部复核。 |
 | V05 | V05 | 有效 | docs/planning-artifacts/natural-language-interaction-decisions-20261224.md:321 | 验收场景-V｜「提醒我交作业」→「明天下午三点」→「改四点」→确认→「取消刚才那个」 | C03 | 提醒补时间/改时间/一次确认/已建任务删除再确认 | tests/test_operation_authorization.py::test_reminder_one_plan_revise_then_delete <br> tests/test_recent_reminder_persistence_runtime.py::test_recent_reminder_survives_restart_for_followup_delete | 隔离验证 | 隔离断言已核对 | 未执行方案修改、确认后只建一个及重启后删除再确认已测；真实平台通知失败仍待外部复核。 |
 | V06 | V06 | 有效 | docs/planning-artifacts/natural-language-interaction-decisions-20261224.md:322 | 验收场景-V｜同名任务、无创建者旧任务、他人尝试删除、每周文字任务、调整周期和暂停恢复 | D08; D10 | 同名任务/无创建者旧任务/他人删除/每周/暂停恢复 | tests/test_operation_authorization.py::test_legacy_schedule_requires_manager <br> tests/test_natural_command_real_state_runtime.py::test_schedule_toggle_delete_requires_confirmation_and_owner <br> tests/test_natural_command_real_state_runtime.py::test_schedule_add_confirmation_list_and_task_persistence | 本地实现 | 实现存在，缺完整隔离断言 | 任务归属与部分生命周期已测；同名冲突、无创建者历史计划、每周文字任务及恢复权限仍缺逐项测试。 |
 | V07 | V07 | 有效 | docs/planning-artifacts/natural-language-interaction-decisions-20261224.md:323 | 验收场景-V｜定时点歌、定时收费画图、超限或过期、自动签到、定时农场或群处罚 | C12; D10 | 定时点歌/收费画图/超限过期/自动签到/农场/群处罚 | tests/test_operation_authorization.py::test_schedule_allowlist_and_budget <br> tests/test_operation_authorization.py::test_expired_or_cancelled_cannot_charge <br> tests/test_farm_runtime.py::test_once_confirm_and_replay[changed] <br> tests/test_farm_runtime.py::test_once_confirm_and_replay[late] <br> …共 8 个节点，完整值见 CSV | 本地实现 | 实现存在，缺完整隔离断言 | 允许表、预算/过期与一次性农场有测；定时点歌、收费画图、群处罚和多类禁用的统一矩阵仍不完整。 |
